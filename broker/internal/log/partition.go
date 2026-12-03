@@ -195,6 +195,36 @@ func (p *PartitionLog) ReadSegmentBytes(base int64, kind SegmentKind, offset int
 func (p *PartitionLog) Append(r proto.Record) (int64, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	return p.appendLocked(r)
+}
+
+// ErrOffsetMismatch signals AppendAt refused to write because
+// expectedOffset did not match the partition's next-to-append. The
+// caller (storage.FileStore.AppendAt) wraps this into
+// storage.ErrOffsetMismatch for the Store-interface contract.
+var ErrOffsetMismatch = errors.New("log: offset mismatch")
+
+// AppendAt atomically checks that the partition's next-to-append is
+// expectedOffset and, if so, writes r. Returns ErrOffsetMismatch
+// without mutating state if the check fails. This closes the
+// race between a separate HighWater() read and a subsequent
+// Append() under concurrent writers.
+func (p *PartitionLog) AppendAt(expectedOffset int64, r proto.Record) (int64, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	next := int64(0)
+	if n := len(p.segments); n > 0 {
+		next = p.segments[n-1].highWater
+	}
+	if expectedOffset != next {
+		return 0, fmt.Errorf("%w: want %d, got %d", ErrOffsetMismatch, next, expectedOffset)
+	}
+	return p.appendLocked(r)
+}
+
+// appendLocked runs the shared segment-append + rollover logic for
+// callers that already hold p.mu.
+func (p *PartitionLog) appendLocked(r proto.Record) (int64, error) {
 	if len(p.segments) == 0 {
 		return 0, errors.New("log: no active segment")
 	}

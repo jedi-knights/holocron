@@ -254,11 +254,7 @@ wrong-position replay records.
 The fix isn't a tweak to the cutover — it's a Store-interface
 addition. Three changes the original design didn't account for:
 
-1. **Offset-aware writes.** Add `AppendAt(p, expectedOffset, r)` to
-   the `Store` interface, fail if `expectedOffset != next-to-append`.
-   Implement on `MemoryStore` and `FileStore` (the latter via
-   `PartitionLog`). FSM.applyAppend uses `AppendAt` when
-   `cmd.Offset != OffsetUnstamped`.
+1. **Offset-aware writes.** ✅ Shipped as `storage.Store.AppendAt(p, expectedOffset, r)` with `ErrOffsetMismatch` on mismatch. Implemented on `MemoryStore` and `FileStore` (the latter via a new `PartitionLog.AppendAt` that closes the race between a separate `HighWater` read and `Append`). FSM.applyAppend has **not** yet been switched over — the sync-before-replay ordering below is the gating item.
 2. **Sync-before-replay ordering.** Even with `AppendAt`, the
    ordering matters: `SyncFromLeader` has to fill 0-49 BEFORE
    Raft replays log entries 30-49 (which would otherwise fail

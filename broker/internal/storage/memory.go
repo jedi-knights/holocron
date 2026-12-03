@@ -47,6 +47,27 @@ func (s *MemoryStore) Append(ctx context.Context, p proto.PartitionRef, r proto.
 	return r.Offset, nil
 }
 
+// AppendAt persists r at expectedOffset or returns ErrOffsetMismatch
+// without mutating state. See the Store interface comment.
+func (s *MemoryStore) AppendAt(ctx context.Context, p proto.PartitionRef, expectedOffset int64, r proto.Record) (int64, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	part := s.getOrCreate(p)
+	part.mu.Lock()
+	defer part.mu.Unlock()
+	next := int64(len(part.records))
+	if expectedOffset != next {
+		return 0, fmt.Errorf("%w: partition %v want offset %d, got %d", ErrOffsetMismatch, p, next, expectedOffset)
+	}
+	r.Offset = next
+	if r.Timestamp == 0 {
+		r.Timestamp = time.Now().UnixNano()
+	}
+	part.records = append(part.records, r)
+	return r.Offset, nil
+}
+
 // Read returns up to maxRecords records starting at fromOffset (inclusive).
 // An empty slice is returned at end-of-log; an error is returned only for
 // invalid input.
