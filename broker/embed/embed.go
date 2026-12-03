@@ -446,10 +446,11 @@ func (b *Broker) WaitForLeader(timeout time.Duration) error {
 type ListenOption func(*listenOpts)
 
 type listenOpts struct {
-	tlsConfig *tls.Config
-	apiKeys   []string
-	verifier  auth.TokenVerifier
-	quotas    map[string]server.Quota
+	tlsConfig     *tls.Config
+	apiKeys       []string
+	verifier      auth.TokenVerifier
+	quotas        map[string]server.Quota
+	accountQuotas map[string]server.Quota
 }
 
 // WithTLS wraps the broker's wire-protocol listener in TLS using the
@@ -499,6 +500,19 @@ func WithQuotas(quotas map[string]Quota) ListenOption {
 	return func(o *listenOpts) { o.quotas = quotas }
 }
 
+// WithAccountQuotas applies produce- and fetch-bandwidth limits keyed
+// by the authenticated Principal's holocron.account claim. All
+// connections sharing an account share the budget — the natural
+// shape for a multi-tenant deployment where a tenant provisions
+// multiple service tokens.
+//
+// Runs in addition to WithQuotas: a request must pass both limiters
+// to proceed. An empty account (operator / no-auth) matches no entry
+// and is not rate-limited by this axis.
+func WithAccountQuotas(quotas map[string]Quota) ListenOption {
+	return func(o *listenOpts) { o.accountQuotas = quotas }
+}
+
 // Listen starts a network listener on addr (":9092", ":0", etc.) so
 // remote producers and consumers can connect. The listener runs until
 // the Broker is Closed. Returns the bound address — useful when addr
@@ -538,6 +552,9 @@ func (b *Broker) Listen(addr string, opts ...ListenOption) (string, error) {
 	}
 	if len(cfg.quotas) > 0 {
 		srv.SetQuotas(cfg.quotas)
+	}
+	if len(cfg.accountQuotas) > 0 {
+		srv.SetAccountQuotas(cfg.accountQuotas)
 	}
 	b.srv = srv
 	b.mu.Unlock()

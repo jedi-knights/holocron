@@ -63,15 +63,17 @@ type Server struct {
 	ctx       context.Context
 	cancelCtx context.CancelFunc
 
-	mu            sync.Mutex
-	listener      net.Listener
-	conns         map[net.Conn]struct{}
-	closing       bool
-	wg            sync.WaitGroup
-	verifier      auth.TokenVerifier      // produces a Principal at handshake; defaults to AnonymousVerifier
-	authorizer    auth.Authorizer         // gates per-op actions; defaults to AllowAllAuthorizer
-	produceQuotas map[string]*tokenBucket // per-Principal-Subject produce limiter
-	fetchQuotas   map[string]*tokenBucket // per-Principal-Subject fetch limiter
+	mu                   sync.Mutex
+	listener             net.Listener
+	conns                map[net.Conn]struct{}
+	closing              bool
+	wg                   sync.WaitGroup
+	verifier             auth.TokenVerifier      // produces a Principal at handshake; defaults to AnonymousVerifier
+	authorizer           auth.Authorizer         // gates per-op actions; defaults to AllowAllAuthorizer
+	produceQuotas        map[string]*tokenBucket // per-Principal-Subject produce limiter
+	fetchQuotas          map[string]*tokenBucket // per-Principal-Subject fetch limiter
+	accountProduceQuotas map[string]*tokenBucket // per-Principal-Account produce limiter
+	accountFetchQuotas   map[string]*tokenBucket // per-Principal-Account fetch limiter
 }
 
 // Quota configures a per-API-key bandwidth limit. Produce quotas count
@@ -143,6 +145,67 @@ func (s *Server) fetchLimiterFor(apiKey string) *tokenBucket {
 		return nil
 	}
 	return s.fetchQuotas[apiKey]
+}
+
+// SetAccountQuotas installs per-account produce + fetch quotas. These
+// run in addition to the per-subject quotas installed by SetQuotas:
+// a request must pass both limiters to proceed. An empty account
+// (operator / no-auth) matches no entry and is not rate-limited by
+// this axis.
+func (s *Server) SetAccountQuotas(quotas map[string]Quota) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(quotas) == 0 {
+		s.accountProduceQuotas = nil
+		s.accountFetchQuotas = nil
+		return
+	}
+	s.accountProduceQuotas = make(map[string]*tokenBucket, len(quotas))
+	s.accountFetchQuotas = make(map[string]*tokenBucket, len(quotas))
+	for key, q := range quotas {
+		if q.ProduceBytesPerSec > 0 {
+			burst := q.ProduceBurstBytes
+			if burst <= 0 {
+				burst = q.ProduceBytesPerSec
+			}
+			s.accountProduceQuotas[key] = newTokenBucket(q.ProduceBytesPerSec, burst)
+		}
+		if q.FetchBytesPerSec > 0 {
+			burst := q.FetchBurstBytes
+			if burst <= 0 {
+				burst = q.FetchBytesPerSec
+			}
+			s.accountFetchQuotas[key] = newTokenBucket(q.FetchBytesPerSec, burst)
+		}
+	}
+}
+
+// accountLimiterFor returns the produce token bucket for the given
+// account, or nil when no per-account produce quota applies.
+func (s *Server) accountLimiterFor(account string) *tokenBucket {
+	if account == "" {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.accountProduceQuotas == nil {
+		return nil
+	}
+	return s.accountProduceQuotas[account]
+}
+
+// accountFetchLimiterFor returns the fetch token bucket for the given
+// account, or nil when no per-account fetch quota applies.
+func (s *Server) accountFetchLimiterFor(account string) *tokenBucket {
+	if account == "" {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.accountFetchQuotas == nil {
+		return nil
+	}
+	return s.accountFetchQuotas[account]
 }
 
 // SetAPIKeys configures the set of API keys this Server accepts. An
@@ -467,6 +530,12 @@ func (s *Server) handleProduce(p auth.Principal, body []byte, w io.Writer) error
 				"produce quota exceeded")
 		}
 	}
+	if limiter := s.accountLimiterFor(p.Account); limiter != nil {
+		if !limiter.take(int64(len(req.Record.Value))) {
+			return proto.WriteErrorResponse(w, proto.OpProduce, proto.StatusRateLimited,
+				"account produce quota exceeded")
+		}
+	}
 	pref := proto.PartitionRef{Topic: req.Topic, Index: req.Partition}
 	ctx := auth.WithPrincipal(context.Background(), p)
 	offset, err := s.core.Publish(ctx, pref, req.Record)
@@ -509,14 +578,22 @@ func (s *Server) handleFetch(p auth.Principal, body []byte, w io.Writer) error {
 			return proto.WriteErrorResponse(w, proto.OpFetch, classifyBrokerError(err), err.Error())
 		}
 		if len(records) > 0 || time.Now().After(deadline) {
-			if limiter := s.fetchLimiterFor(p.Subject); limiter != nil && len(records) > 0 {
+			if len(records) > 0 {
 				var bytes int64
 				for _, r := range records {
 					bytes += int64(len(r.Value))
 				}
-				if !limiter.take(bytes) {
-					return proto.WriteErrorResponse(w, proto.OpFetch, proto.StatusRateLimited,
-						"fetch quota exceeded")
+				if limiter := s.fetchLimiterFor(p.Subject); limiter != nil {
+					if !limiter.take(bytes) {
+						return proto.WriteErrorResponse(w, proto.OpFetch, proto.StatusRateLimited,
+							"fetch quota exceeded")
+					}
+				}
+				if limiter := s.accountFetchLimiterFor(p.Account); limiter != nil {
+					if !limiter.take(bytes) {
+						return proto.WriteErrorResponse(w, proto.OpFetch, proto.StatusRateLimited,
+							"account fetch quota exceeded")
+					}
 				}
 			}
 			// Pick a response codec the client accepts. LZ4 only pays
@@ -998,14 +1075,20 @@ func (s *Server) handleProduceBatch(p auth.Principal, body []byte, w io.Writer) 
 		return proto.WriteResponse(w, proto.OpProduceBatch, proto.StatusOK,
 			proto.ProduceBatchResponse{}.Encode())
 	}
+	var totalBytes int64
+	for _, r := range req.Records {
+		totalBytes += int64(len(r.Value))
+	}
 	if limiter := s.limiterFor(p.Subject); limiter != nil {
-		var totalBytes int64
-		for _, r := range req.Records {
-			totalBytes += int64(len(r.Value))
-		}
 		if !limiter.take(totalBytes) {
 			return proto.WriteErrorResponse(w, proto.OpProduceBatch, proto.StatusRateLimited,
 				"produce quota exceeded")
+		}
+	}
+	if limiter := s.accountLimiterFor(p.Account); limiter != nil {
+		if !limiter.take(totalBytes) {
+			return proto.WriteErrorResponse(w, proto.OpProduceBatch, proto.StatusRateLimited,
+				"account produce quota exceeded")
 		}
 	}
 	pref := proto.PartitionRef{Topic: req.Topic, Index: req.Partition}
