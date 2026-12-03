@@ -1,6 +1,6 @@
 # Holocron
 
-A single-binary, Go-native distributed log broker — NATS JetStream's operational simplicity with the per-partition ordering and Kafka-shaped log model JetStream lacks.
+A Go-native message broker for streams of events — your services publish records, Holocron stores them in order on disk, and any number of consumers read them back at their own pace. One binary. No JVM, no ZooKeeper, no operator.
 
 ![Maturity](https://img.shields.io/badge/maturity-pre--alpha-orange)
 ![Go](https://img.shields.io/badge/go-1.23+-00ADD8?logo=go)
@@ -24,9 +24,19 @@ A single-binary, Go-native distributed log broker — NATS JetStream's operation
 
 ## Overview
 
-Holocron is a **distributed log** — an append-only, replayable, partitioned event store that sits between your services. Producers publish records to topics; consumers subscribe and read them by offset, individually or as cooperating consumer groups.
+Modern applications are usually a handful of services that need to tell each other when things happen — *user signed up*, *order placed*, *sensor reading recorded*. Sending those messages reliably, in order, without losing them when a receiver is busy or restarting, is the job of a **message broker**.
 
-If "distributed log" doesn't already mean something to you, read [**What is event-driven architecture?**](docs/eda.md) first.
+Holocron is one such broker. A **producer** appends records (key + value bytes) to a named **topic**. The broker writes them to disk in arrival order. One or more **consumers** read those records back at whatever pace they want, can rewind to any past position, and a brand-new consumer can replay the entire history from the beginning. The producer never needs to know who is listening, and a slow consumer can't slow the producer down.
+
+```
+  producers ──▶  [ topic: orders ──▶ partition 0 ──▶ disk ]  ──▶  consumers
+                                  └▶ partition 1 ──▶ disk ─┘
+                                  └▶ partition 2 ──▶ disk ─┘
+```
+
+This shape — an append-only, replayable, partitioned log of events — is called a **distributed log**. It's the same category as **Apache Kafka**, **Redpanda**, and the JetStream layer of **NATS**. See [Why Holocron?](#why-holocron) below for how it differs from those.
+
+New to brokers, topics, and consumer groups? Read [**What is event-driven architecture?**](docs/eda.md) first — it's a 10-minute primer.
 
 ## Why Holocron?
 
