@@ -40,10 +40,10 @@ func TestEmbed_AccountVisibility_ListTopicsIsolatesTenants(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 
-	if err := alice.CreateTopic(ctx, "alpha", 1); err != nil {
+	if err := alice.CreateTopic(ctx, "alice.alpha", 1); err != nil {
 		t.Fatalf("alice CreateTopic alpha: %v", err)
 	}
-	if err := bob.CreateTopic(ctx, "beta", 1); err != nil {
+	if err := bob.CreateTopic(ctx, "bob.beta", 1); err != nil {
 		t.Fatalf("bob CreateTopic beta: %v", err)
 	}
 
@@ -58,10 +58,10 @@ func TestEmbed_AccountVisibility_ListTopicsIsolatesTenants(t *testing.T) {
 	}
 
 	// Assert: each tenant sees only their own topic.
-	if names := topicNames(aliceTopics); !equalSets(names, []string{"alpha"}) {
+	if names := topicNames(aliceTopics); !equalSets(names, []string{"alice.alpha"}) {
 		t.Errorf("alice ListTopics: got %v, want [alpha]", names)
 	}
-	if names := topicNames(bobTopics); !equalSets(names, []string{"beta"}) {
+	if names := topicNames(bobTopics); !equalSets(names, []string{"bob.beta"}) {
 		t.Errorf("bob ListTopics: got %v, want [beta]", names)
 	}
 }
@@ -81,12 +81,12 @@ func TestEmbed_AccountVisibility_MetadataDeniesCrossTenant(t *testing.T) {
 	defer alice.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	if err := bob.CreateTopic(ctx, "beta", 1); err != nil {
+	if err := bob.CreateTopic(ctx, "bob.beta", 1); err != nil {
 		t.Fatalf("bob CreateTopic beta: %v", err)
 	}
 
 	// Act: alice asks for metadata on bob's topic.
-	_, err = alice.PartitionsFor(ctx, "beta")
+	_, err = alice.PartitionsFor(ctx, "bob.beta")
 
 	// Assert: unknown-topic — never Forbidden, which would leak the
 	// topic's existence to the wrong tenant.

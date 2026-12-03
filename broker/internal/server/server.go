@@ -565,6 +565,22 @@ func accountVisibleTo(viewer, owner string) bool {
 	return viewer == owner
 }
 
+// enforceAccountNamespace returns an error if a tenant Principal tries
+// to create a topic outside its own namespace. A topic name must start
+// with "<account>." and have content after the dot. The operator
+// (account == "") may create any well-formed name — internal topics
+// and ops-owned shared topics live in the empty-account namespace.
+func enforceAccountNamespace(account, topicName string) error {
+	if account == "" {
+		return nil
+	}
+	prefix := account + "."
+	if !strings.HasPrefix(topicName, prefix) || len(topicName) == len(prefix) {
+		return fmt.Errorf("topic name must start with %q", prefix)
+	}
+	return nil
+}
+
 // handleClusterMembers reports the current Raft membership. Available
 // on every node — followers don't redirect.
 func (s *Server) handleClusterMembers(body []byte, w io.Writer) error {
@@ -656,6 +672,9 @@ func (s *Server) handleCreateTopic(p auth.Principal, body []byte, w io.Writer) e
 		return proto.WriteErrorResponse(w, proto.OpCreateTopic, proto.StatusInvalidRequest, err.Error())
 	}
 	if err := s.authorize(p, auth.ActionAdmin, req.Name); err != nil {
+		return proto.WriteErrorResponse(w, proto.OpCreateTopic, proto.StatusForbidden, err.Error())
+	}
+	if err := enforceAccountNamespace(p.Account, req.Name); err != nil {
 		return proto.WriteErrorResponse(w, proto.OpCreateTopic, proto.StatusForbidden, err.Error())
 	}
 	// Server-authoritative: the Principal's account claim owns the
