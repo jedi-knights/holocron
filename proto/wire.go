@@ -1268,6 +1268,7 @@ func (r ListTopicsResponse) Encode() []byte {
 		b = binary.BigEndian.AppendUint32(b, uint32(t.PartitionCount))
 		b = binary.BigEndian.AppendUint64(b, uint64(t.RetentionMs))
 		b = binary.BigEndian.AppendUint64(b, uint64(t.SegmentBytes))
+		b = encodeString(b, t.Account)
 	}
 	return b
 }
@@ -1288,13 +1289,22 @@ func DecodeListTopicsResponse(b []byte) (ListTopicsResponse, error) {
 		if len(b) < 20 {
 			return ListTopicsResponse{}, errors.New("proto: short ListTopicsResponse entry")
 		}
+		partitionCount := int32(binary.BigEndian.Uint32(b[0:4]))
+		retentionMs := int64(binary.BigEndian.Uint64(b[4:12]))
+		segmentBytes := int64(binary.BigEndian.Uint64(b[12:20]))
+		b = b[20:]
+		account, n, err := decodeString(b)
+		if err != nil {
+			return ListTopicsResponse{}, err
+		}
+		b = b[n:]
 		out = append(out, TopicConfig{
 			Name:           name,
-			PartitionCount: int32(binary.BigEndian.Uint32(b[0:4])),
-			RetentionMs:    int64(binary.BigEndian.Uint64(b[4:12])),
-			SegmentBytes:   int64(binary.BigEndian.Uint64(b[12:20])),
+			PartitionCount: partitionCount,
+			RetentionMs:    retentionMs,
+			SegmentBytes:   segmentBytes,
+			Account:        account,
 		})
-		b = b[20:]
 	}
 	return ListTopicsResponse{Topics: out}, nil
 }

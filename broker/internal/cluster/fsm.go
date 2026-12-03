@@ -111,6 +111,7 @@ func (f *FSM) applyCreateTopic(body []byte) any {
 		PartitionCount: cmd.PartitionCount,
 		RetentionMs:    cmd.RetentionMs,
 		SegmentBytes:   cmd.SegmentBytes,
+		Account:        cmd.Account,
 	})
 	// Idempotent for replays: a duplicate-topic error is fine after a
 	// snapshot restore or replay because the topic already exists.

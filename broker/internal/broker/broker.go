@@ -302,6 +302,7 @@ func (b *Broker) CreateTopic(spec topic.Spec) error {
 		PartitionCount: spec.PartitionCount,
 		RetentionMs:    spec.RetentionMs,
 		SegmentBytes:   spec.SegmentBytes,
+		Account:        spec.Account,
 	}))
 	return err
 }
