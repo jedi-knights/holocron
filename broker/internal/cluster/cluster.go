@@ -58,6 +58,7 @@ type Config struct {
 type Cluster struct {
 	cfg       Config
 	fsm       *FSM
+	gate      *ApplyGate
 	transport *raft.NetworkTransport
 	logStore  *raftboltdb.BoltStore
 	stable    *raftboltdb.BoltStore
@@ -146,7 +147,8 @@ func New(cfg Config, fsm *FSM) (*Cluster, error) {
 	// keep the threshold high so the Raft log isn't trimmed prematurely.
 	rcfg.SnapshotThreshold = 1 << 30
 
-	r, err := raft.NewRaft(rcfg, fsm, logStore, stable, snaps, transport)
+	gate := NewApplyGate(fsm)
+	r, err := raft.NewRaft(rcfg, gate, logStore, stable, snaps, transport)
 	if err != nil {
 		_ = transport.Close()
 		_ = logStore.Close()
@@ -161,6 +163,7 @@ func New(cfg Config, fsm *FSM) (*Cluster, error) {
 	c := &Cluster{
 		cfg:       cfg,
 		fsm:       fsm,
+		gate:      gate,
 		transport: transport,
 		logStore:  logStore,
 		stable:    stable,
@@ -334,6 +337,19 @@ func (c *Cluster) Members() []Peer {
 func (c *Cluster) Snapshot() error {
 	return c.raft.Snapshot().Error()
 }
+
+// StartSync tells the ApplyGate to begin buffering Raft Apply calls.
+// Callers running the stage-9 catch-up path invoke this before
+// filling the local Store via SyncFromLeader, then invoke
+// FinishSync to drain the buffered commands in commit order. See
+// ApplyGate for the full lifecycle.
+func (c *Cluster) StartSync() { c.gate.StartSync() }
+
+// FinishSync drains buffered Apply calls into the FSM and returns
+// the gate to pass-through. Idempotent when the gate is already
+// pass-through. Returns the first error the inner FSM produced
+// while draining.
+func (c *Cluster) FinishSync() error { return c.gate.FinishSync() }
 
 // Close shuts down Raft, the transport, and the bolt stores. After Close
 // the Cluster cannot be reused.

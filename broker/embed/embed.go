@@ -310,7 +310,7 @@ func (b *Broker) Topics() []proto.TopicConfig { return b.registry.List() }
 // didn't carry. The local broker doesn't have to be clustered:
 // the operation is a generic "sync this broker's records from a
 // peer," useful for migration and manual recovery as well.
-func (b *Broker) SyncFromLeader(ctx context.Context, peer cluster.SyncPeer) (int, error) {
+func (b *Broker) SyncFromLeader(ctx context.Context, peer cluster.SyncPeer) (total int, err error) {
 	if peer == nil {
 		return 0, errors.New("embed: SyncFromLeader requires a non-nil peer")
 	}
@@ -318,13 +318,26 @@ func (b *Broker) SyncFromLeader(ctx context.Context, peer cluster.SyncPeer) (int
 	if store == nil {
 		return 0, errors.New("embed: broker has no store")
 	}
-	total := 0
+	// Gate Raft Apply while the local Store catches up: a clustered
+	// broker buffers incoming Apply calls so a record produced after
+	// sync starts doesn't land in the local Store at offset zero.
+	// A non-clustered broker has no Apply stream to gate; the call
+	// is a no-op in that case.
+	cl := b.core.Cluster()
+	if cl != nil {
+		cl.StartSync()
+		defer func() {
+			if drainErr := cl.FinishSync(); drainErr != nil && err == nil {
+				err = fmt.Errorf("embed: drain buffered Apply calls after sync: %w", drainErr)
+			}
+		}()
+	}
 	for _, t := range b.registry.List() {
 		for i := int32(0); i < t.PartitionCount; i++ {
 			pref := proto.PartitionRef{Topic: t.Name, Index: i}
-			n, err := cluster.SyncPartitionFromPeer(ctx, peer, store, pref)
-			if err != nil {
-				return total, fmt.Errorf("embed: sync %v: %w", pref, err)
+			n, syncErr := cluster.SyncPartitionFromPeer(ctx, peer, store, pref)
+			if syncErr != nil {
+				return total, fmt.Errorf("embed: sync %v: %w", pref, syncErr)
 			}
 			total += n
 		}
