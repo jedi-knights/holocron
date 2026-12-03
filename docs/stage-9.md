@@ -258,10 +258,12 @@ addition. Three changes the original design didn't account for:
 2. **Sync-before-replay ordering.** Even with `AppendAt`, the
    ordering matters: `SyncFromLeader` has to fill 0-49 BEFORE
    Raft replays log entries 30-49 (which would otherwise fail
-   `AppendAt` on an empty store with `expectedOffset=30`). This
-   needs a "delay Apply" hook in the cluster lifecycle that
-   `hashicorp/raft` doesn't expose cleanly — likely requires a
-   custom FSM state machine that buffers Apply calls during catch-up.
+   `AppendAt` on an empty store with `expectedOffset=30`). The
+   chosen approach is an `ApplyGate` wrapper over `raft.FSM` that
+   buffers Apply calls in memory during a `StartSync`/`FinishSync`
+   window, then drains them in order. ✅ The gate primitive is
+   shipped (`cluster.ApplyGate`); wiring it into the cluster
+   lifecycle is the follow-up.
 3. **Leader-side offset stamping.** `publishClustered` has to
    predict the next offset under the partition lock and stamp the
    command before submitting to Raft. Doable, but the lock-hold
