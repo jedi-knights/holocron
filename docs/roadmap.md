@@ -20,7 +20,7 @@ The eight foundational stages plus the sustaining era are complete. Per-stage de
 
 Without these, no real production user can deploy Holocron. This wave is the gate to the first tagged release.
 
-- [ ] **Stage 9 — Fresh-follower record catch-up.** Currently paused after M4; offset-gap scenario tracked in [`stage-9.md`](stage-9.md).
+- [x] **Stage 9 — Fresh-follower record catch-up.** `embed.Broker.SyncFromLeader` gates Raft Apply on clustered brokers while the local Store catches up on records produced before the follower joined. See [`stage-9.md`](stage-9.md) for the design and the open follow-up (defensive loud-failure via `AppendAt`).
 - [x] **TLS** for client and intra-cluster traffic. Server TLS, optional/required mTLS for clients, mandatory mTLS for Raft. See [`tls.md`](tls.md).
 - [x] **Authentication** — Ed25519-signed JWT credentials, scoped tokens for producers and consumers, denylist with SIGHUP reload, `holocronctl auth issue` / `inspect`. See [`auth.md`](auth.md).
 - [x] **ACLs** — per-topic publish/subscribe + admin authorization driven by JWT `holocron.scopes` claims. Three verbs (produce/consume/admin), prefix wildcards, deny by default when auth is configured. See [`authorization.md`](authorization.md).

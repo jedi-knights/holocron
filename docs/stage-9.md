@@ -1,12 +1,14 @@
 # Stage 9 — Fresh-follower record catch-up
 
-> **Status: partial. M1–M4 shipped; M5+ deferred.** Implementation
-> uncovered an offset-alignment problem the original design didn't
-> address — see [Implementation status](#implementation-status) at
-> the bottom of this doc. The foundation pieces (wire format,
-> dedup guard, sync helper, orchestrator API) are in place; closing
-> the truncation gap requires a Store-interface refactor that's
-> larger than the original 2-week estimate.
+> **Status: wired. M1–M4 plus the stage-9 completion sub-slices
+> (Store.AppendAt, ApplyGate, cluster lifecycle hook) shipped
+> 2026-12-03.** `embed.Broker.SyncFromLeader` now gates Raft Apply
+> on clustered brokers for the duration of the sync, so a fresh
+> follower's local Store catches up without any Apply landing a
+> record at the wrong offset. The optional defensive loud-failure
+> path — leader-side offset stamping + `FSM.applyAppend` switch to
+> `AppendAt` — is a follow-up if Jepsen-grade invariant checking
+> becomes a priority.
 
 Stage 9 closes a gap in the Stage 5 cluster: a node joining a
 long-running cluster cannot reliably catch up on historical records
