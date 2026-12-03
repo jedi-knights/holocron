@@ -196,7 +196,22 @@ holocronctl topic create --addr broker.example.com:9092 \
 
 `--tls-cert` and `--tls-key` must be supplied together; the CLI rejects half-supplied client material before dialing.
 
+## Cert rotation
+
+The wire listener's cert is reloaded on `SIGHUP`. Rotate by writing the new cert and key into the same paths `--tls-cert` and `--tls-key` point at, then:
+
+```bash
+kill -HUP $(pgrep holocrond)
+```
+
+The daemon logs `holocrond: TLS cert reloaded` and every subsequent handshake uses the new cert. Already-established TLS sessions keep running on the old cert until they reconnect.
+
+A reload failure (file unreadable, bad PEM, mismatched key) is logged to stderr and leaves the previous cert in place — a half-written cert file cannot take the listener down. The client CA bundle (`--tls-client-ca`) is **not** currently reloaded on `SIGHUP`; CA rotation still requires a restart.
+
+Cluster TLS (`--cluster-tls-*`) is also **not** hot-reloaded — Raft connections are long-lived and their cert story is orthogonal. A planned follow-on if the operational need surfaces.
+
 ## Limitations and roadmap
 
-- **Cert rotation requires a restart.** Cert material is read once at startup; hot-reload on `SIGHUP` is the next planned follow-on.
+- **Client CA bundle rotation still requires a restart.** Only the server cert hot-reloads; `--tls-client-ca` is read once at startup.
+- **Cluster TLS (Raft) does not hot-reload.** Rotating `--cluster-tls-*` material requires restarting nodes.
 - **No client cert → identity mapping yet.** Required mTLS confirms the client holds a cert signed by the configured CA but does not yet derive an authenticated principal from it. JWT/account-based auth is the next item in Wave 1 after the TLS sequence completes.
