@@ -63,7 +63,7 @@ func run(args []string) error {
 		return err
 	}
 
-	tlsCfg, err := loadWireTLS(*tlsCert, *tlsKey, *tlsClientCA, *tlsRequireClient, *tlsMinVer)
+	tlsCfg, tlsReloader, err := loadWireTLS(*tlsCert, *tlsKey, *tlsClientCA, *tlsRequireClient, *tlsMinVer)
 	if err != nil {
 		return err
 	}
@@ -158,21 +158,33 @@ func run(args []string) error {
 		fmt.Println("broker ready (network listener disabled)")
 	}
 
-	// SIGHUP reloads the denylist file in place. The verifier holds
-	// the *MemoryDenyList by interface, so a successful Set call is
-	// visible to every subsequent Verify with no broker restart.
-	if denylist != nil && *authDenylist != "" {
+	// SIGHUP reloads the denylist file and rotates the wire TLS cert
+	// in place. The auth verifier holds the *MemoryDenyList by
+	// interface and the tls.Config holds the Reloader's GetCertificate
+	// callback, so a successful swap is visible to every subsequent
+	// handshake / Verify with no broker restart.
+	hupDenylist := denylist != nil && *authDenylist != ""
+	if hupDenylist || tlsReloader != nil {
 		hup := make(chan os.Signal, 1)
 		signal.Notify(hup, syscall.SIGHUP)
 		go func() {
 			for range hup {
-				subjects, err := readDenylistFile(*authDenylist)
-				if err != nil {
-					fmt.Fprintf(os.Stderr, "holocrond: SIGHUP denylist reload failed: %v\n", err)
-					continue
+				if hupDenylist {
+					subjects, err := readDenylistFile(*authDenylist)
+					if err != nil {
+						fmt.Fprintf(os.Stderr, "holocrond: SIGHUP denylist reload failed: %v\n", err)
+					} else {
+						denylist.Set(subjects)
+						fmt.Printf("holocrond: denylist reloaded (%d entries)\n", len(subjects))
+					}
 				}
-				denylist.Set(subjects)
-				fmt.Printf("holocrond: denylist reloaded (%d entries)\n", len(subjects))
+				if tlsReloader != nil {
+					if err := tlsReloader.Reload(); err != nil {
+						fmt.Fprintf(os.Stderr, "holocrond: SIGHUP TLS cert reload failed: %v\n", err)
+					} else {
+						fmt.Println("holocrond: TLS cert reloaded")
+					}
+				}
 			}
 		}()
 	}
@@ -206,19 +218,22 @@ func boolEnvOrDefault(key string, def bool) bool {
 	return v == "1" || v == "true" || v == "yes"
 }
 
-// loadWireTLS returns a *tls.Config built from the daemon's --tls-* flags,
-// or nil when no TLS flag is set. Returns an error on any malformed
-// combination: missing key, bad path, mTLS required without a CA, or an
+// loadWireTLS returns a *tls.Config built from the daemon's --tls-* flags
+// plus the Reloader that drives its GetCertificate, or (nil, nil, nil)
+// when no TLS flag is set. The Reloader is non-nil whenever TLS is
+// enabled so the SIGHUP handler can call Reload to rotate the cert
+// without a restart. Returns an error on any malformed combination:
+// missing key, bad path, mTLS required without a CA, or an
 // unrecognised --tls-min-version.
-func loadWireTLS(cert, key, clientCA string, requireClientCert bool, minVer string) (*tls.Config, error) {
+func loadWireTLS(cert, key, clientCA string, requireClientCert bool, minVer string) (*tls.Config, *tlsconfig.Reloader, error) {
 	if cert == "" && key == "" && clientCA == "" && !requireClientCert {
-		return nil, nil
+		return nil, nil, nil
 	}
 	min, err := parseTLSVersion(minVer)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return tlsconfig.Load(tlsconfig.Options{
+	return tlsconfig.LoadReloadable(tlsconfig.Options{
 		CertFile:          cert,
 		KeyFile:           key,
 		ClientCAFile:      clientCA,

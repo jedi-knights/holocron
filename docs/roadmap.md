@@ -25,7 +25,7 @@ Without these, no real production user can deploy Holocron. This wave is the gat
 - [x] **Authentication** — Ed25519-signed JWT credentials, scoped tokens for producers and consumers, denylist with SIGHUP reload, `holocronctl auth issue` / `inspect`. See [`auth.md`](auth.md).
 - [x] **ACLs** — per-topic publish/subscribe + admin authorization driven by JWT `holocron.scopes` claims. Three verbs (produce/consume/admin), prefix wildcards, deny by default when auth is configured. See [`authorization.md`](authorization.md).
 - [ ] **Multi-tenancy isolation** — account/namespace-level enforcement on the already-plumbed `holocron.account` claim. Three slices landed: topic visibility (`ListTopics` filtered by account, `Metadata` fail-closed on cross-tenant), topic-name namespacing (tenants must create inside `<account>.*`), and per-account produce/fetch quotas (`embed.WithAccountQuotas`). Per-account resource limits (max topics, partitions, retention bytes) remain.
-- [ ] **Cert hot-reload on `SIGHUP`** — small follow-on to the TLS work; closes the rotation gap.
+- [x] **Cert hot-reload on `SIGHUP`** — wire TLS cert is re-read from disk on `SIGHUP`; a failed reload keeps the previous cert in place. Client-CA bundle and cluster/Raft TLS do not hot-reload yet (follow-ons). See [`tls.md`](tls.md#cert-rotation).
 
 ## Wave 2 — Layered stores (closes NATS's most-used API surface)
 

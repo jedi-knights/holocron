@@ -90,6 +90,51 @@ func Load(opts Options) (*tls.Config, error) {
 	return cfg, nil
 }
 
+// LoadReloadable is Load plus a Reloader. The returned *tls.Config
+// uses the reloader's GetCertificate callback so a later
+// reloader.Reload() atomically swaps the active cert for every
+// subsequent handshake. Callers that want cert hot-reload (SIGHUP
+// rotation, cert-manager rewrites) should use this; callers that
+// don't care still use Load.
+func LoadReloadable(opts Options) (*tls.Config, *Reloader, error) {
+	if opts.CertFile == "" || opts.KeyFile == "" {
+		return nil, nil, errors.New("tlsconfig: CertFile and KeyFile are both required")
+	}
+	if opts.RequireClientCert && opts.ClientCAFile == "" {
+		return nil, nil, errors.New("tlsconfig: RequireClientCert needs ClientCAFile")
+	}
+
+	reloader, err := NewReloader(opts.CertFile, opts.KeyFile)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	min := opts.MinVersion
+	if min == 0 {
+		min = tls.VersionTLS13
+	}
+
+	cfg := &tls.Config{
+		GetCertificate: reloader.GetCertificate,
+		MinVersion:     min,
+	}
+
+	if opts.ClientCAFile != "" {
+		pool, err := loadCABundle(opts.ClientCAFile)
+		if err != nil {
+			return nil, nil, err
+		}
+		cfg.ClientCAs = pool
+		if opts.RequireClientCert {
+			cfg.ClientAuth = tls.RequireAndVerifyClientCert
+		} else {
+			cfg.ClientAuth = tls.VerifyClientCertIfGiven
+		}
+	}
+
+	return cfg, reloader, nil
+}
+
 func loadCABundle(path string) (*x509.CertPool, error) {
 	pemBytes, err := os.ReadFile(path)
 	if err != nil {
