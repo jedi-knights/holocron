@@ -140,6 +140,7 @@ holocronctl auth issue \
 - **A leaked token is a policy compromise, not a credential compromise.** Treat the JWT contents as the security boundary. Short TTLs and the [denylist](auth.md#denylist-revocation) are the two mitigations.
 - **Scopes stay global to the broker.** Per-account scope namespacing lands with the remaining multi-tenancy slices (quotas, resource limits). Topic visibility is already account-scoped — see below.
 - **Topic visibility is account-scoped.** A Principal carrying `holocron.account: "alice"` sees only topics owned by `alice` in `ListTopics` responses; `Metadata` on another tenant's topic returns `StatusUnknownTopic` (same reply as a topic that doesn't exist — the broker never leaks existence to a wrong-tenant caller). The operator — a Principal with no `holocron.account` claim — sees every topic. Ownership is captured at `CreateTopic` time from the creating Principal's account; clients cannot set it on the wire.
+- **Tenants must create topics inside their own namespace.** A Principal with `holocron.account: "alice"` can only create topics named `alice.<...>`; any other name (`bob.*`, unprefixed, or just `alice` with no suffix) returns `StatusForbidden`. The operator may create any well-formed name — internal bookkeeping topics (`__holocron_dedup`, `__holocron_offsets`) and ops-shared topics live in the empty-account namespace. The rule runs at the wire handler, so direct embed callers (which bypass the server) still create raw names.
 
 ## Common error shapes
 
