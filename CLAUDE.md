@@ -4,7 +4,9 @@ Project-specific rules for working in this repo. Global rules from `~/.claude` a
 
 ## What this project is
 
-Holocron is a **single-binary, Go-native distributed log broker** positioned as an alternative to **NATS JetStream** — the same operational simplicity (one binary, no JVM, no external coordinator) plus the per-partition ordering and Kafka-shaped log model that JetStream lacks. The product thesis:
+Holocron is a **single-binary, Go-native message broker for streams of events** — an append-only, replayable, partitioned log sitting between your services. One binary; no JVM, no ZooKeeper, no external coordinator. The category is distributed logs; the category peers are Apache Kafka, Redpanda, and the JetStream layer of NATS.
+
+Within that category, the **sharp competitive frame is NATS JetStream** — the closest peer on operational shape (Go, single binary, no Kafka wire-protocol), with documented weaknesses Holocron's design directly addresses. The product thesis:
 
 > *NATS JetStream, but with real per-partition ordering you can rely on — still in one Go binary.*
 
