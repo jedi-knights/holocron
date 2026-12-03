@@ -2,6 +2,7 @@ package storage
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -66,6 +67,27 @@ func (s *FileStore) Append(ctx context.Context, p proto.PartitionRef, r proto.Re
 		r.Timestamp = time.Now().UnixNano()
 	}
 	return plog.Append(r)
+}
+
+// AppendAt persists r at expectedOffset or returns ErrOffsetMismatch
+// without mutating state. See the Store interface comment.
+func (s *FileStore) AppendAt(ctx context.Context, p proto.PartitionRef, expectedOffset int64, r proto.Record) (int64, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	plog, err := s.openLog(p)
+	if err != nil {
+		return 0, err
+	}
+	r.Offset = expectedOffset
+	if r.Timestamp == 0 {
+		r.Timestamp = time.Now().UnixNano()
+	}
+	off, err := plog.AppendAt(expectedOffset, r)
+	if errors.Is(err, log.ErrOffsetMismatch) {
+		return 0, fmt.Errorf("%w: partition %v: %v", ErrOffsetMismatch, p, err)
+	}
+	return off, err
 }
 
 // Read returns up to maxRecords records starting at fromOffset.
