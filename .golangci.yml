@@ -1,0 +1,14 @@
+version: "2"
+
+# Match the policy `make lint` already enforces (`go vet` + `staticcheck`).
+# Without this file, golangci-lint falls back to its default linter set —
+# which enables errcheck and flags every bare `defer x.Close()` in the
+# test files that the project has always accepted. Pinning the enabled
+# set here keeps automated tooling (editor plugins, pre-commit hooks,
+# future CI) in step with the Makefile.
+
+linters:
+  default: none
+  enable:
+    - govet
+    - staticcheck
