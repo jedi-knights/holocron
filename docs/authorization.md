@@ -138,7 +138,8 @@ holocronctl auth issue \
 
 - **Services should not auto-create their own topics.** A produce-scoped service token should not also carry `admin:<topic>`. Provision topics out-of-band (via `holocronctl topic create` from an operator credential) and grant services only the produce/consume scopes they need.
 - **A leaked token is a policy compromise, not a credential compromise.** Treat the JWT contents as the security boundary. Short TTLs and the [denylist](auth.md#denylist-revocation) are the two mitigations.
-- **No scope inheritance across accounts.** The `holocron.account` claim is carried but inert in v1 (multi-tenancy is the next Wave-1 item). Scopes today are global to the broker; per-account scope namespacing lands with multi-tenancy.
+- **Scopes stay global to the broker.** Per-account scope namespacing lands with the remaining multi-tenancy slices (quotas, resource limits). Topic visibility is already account-scoped — see below.
+- **Topic visibility is account-scoped.** A Principal carrying `holocron.account: "alice"` sees only topics owned by `alice` in `ListTopics` responses; `Metadata` on another tenant's topic returns `StatusUnknownTopic` (same reply as a topic that doesn't exist — the broker never leaks existence to a wrong-tenant caller). The operator — a Principal with no `holocron.account` claim — sees every topic. Ownership is captured at `CreateTopic` time from the creating Principal's account; clients cannot set it on the wire.
 
 ## Common error shapes
 
@@ -152,7 +153,7 @@ holocronctl auth issue \
 
 ## Limitations and roadmap
 
-- **Account claim is inert.** `holocron.account` is parsed and threaded through the audit log but does not gate any operation in v1. Multi-tenancy (per-account quotas + topic visibility) is the next Wave-1 item.
+- **Topic visibility is the first multi-tenancy slice.** Per-account quotas and resource limits remain Wave-1 follow-ups. Produce, consume, and admin remain gated by scope — the account claim does not currently constrain those verbs beyond what the scope grants.
 - **No group-scoped consume.** `consume:<topic>` covers the topic regardless of consumer group. Per-group ACLs (e.g., `consume:group/<group-id>`) are reserved for a follow-on if the operational need surfaces.
 - **No revoke-without-restart for individual scopes.** Scopes are baked into the JWT; revoking a single scope means rotating the token. Subject-level revocation is the [denylist](auth.md#denylist-revocation).
 - **Read-only operations stay open.** `ListTopics`, `ListGroups`, `ClusterStatus`, and similar inspection RPCs aren't gated by ACL today. They reveal cluster topology but don't change state. If your threat model requires gating reads too, the Authorizer interface accommodates additional verbs.

@@ -70,11 +70,14 @@ type AppendCommand struct {
 }
 
 // CreateTopicCommand is the FSM payload for a topic creation.
+// Account is the owning tenant captured from the creating
+// Principal's holocron.account claim.
 type CreateTopicCommand struct {
 	Name           string
 	PartitionCount int32
 	RetentionMs    int64
 	SegmentBytes   int64
+	Account        string
 }
 
 // EncodeAppend serializes an AppendCommand. Layout:
@@ -104,6 +107,7 @@ func EncodeCreateTopic(c CreateTopicCommand) []byte {
 	buf = binary.BigEndian.AppendUint32(buf, uint32(c.PartitionCount))
 	buf = binary.BigEndian.AppendUint64(buf, uint64(c.RetentionMs))
 	buf = binary.BigEndian.AppendUint64(buf, uint64(c.SegmentBytes))
+	buf = appendString(buf, c.Account)
 	return buf
 }
 
@@ -201,11 +205,20 @@ func DecodeCreateTopic(body []byte) (CreateTopicCommand, error) {
 	if len(body) < 20 {
 		return CreateTopicCommand{}, errors.New("cluster: short create-topic command")
 	}
+	partitionCount := int32(binary.BigEndian.Uint32(body[0:4]))
+	retentionMs := int64(binary.BigEndian.Uint64(body[4:12]))
+	segmentBytes := int64(binary.BigEndian.Uint64(body[12:20]))
+	body = body[20:]
+	account, _, err := readString(body)
+	if err != nil {
+		return CreateTopicCommand{}, fmt.Errorf("cluster: create-topic account: %w", err)
+	}
 	return CreateTopicCommand{
 		Name:           name,
-		PartitionCount: int32(binary.BigEndian.Uint32(body[0:4])),
-		RetentionMs:    int64(binary.BigEndian.Uint64(body[4:12])),
-		SegmentBytes:   int64(binary.BigEndian.Uint64(body[12:20])),
+		PartitionCount: partitionCount,
+		RetentionMs:    retentionMs,
+		SegmentBytes:   segmentBytes,
+		Account:        account,
 	}, nil
 }
 

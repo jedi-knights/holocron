@@ -16,11 +16,15 @@ import (
 )
 
 // Spec is the configuration a caller supplies when creating a topic.
+// Account is the owning tenant, taken from the creating Principal's
+// holocron.account claim by the server; direct embed callers may
+// leave it empty for operator-owned topics.
 type Spec struct {
 	Name           string
 	PartitionCount int32
 	RetentionMs    int64
 	SegmentBytes   int64
+	Account        string
 }
 
 // Sentinel errors for callers that need to distinguish failure modes.
@@ -90,6 +94,7 @@ func (r *Registry) Create(spec Spec) error {
 		PartitionCount: spec.PartitionCount,
 		RetentionMs:    spec.RetentionMs,
 		SegmentBytes:   spec.SegmentBytes,
+		Account:        spec.Account,
 	}
 	if r.persist != nil {
 		return r.persist(snapshotLocked(r.topics))

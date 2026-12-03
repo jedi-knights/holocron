@@ -404,7 +404,7 @@ func (s *Server) dispatch(op proto.OpCode, p auth.Principal, body []byte, w io.W
 	case proto.OpFetch:
 		return s.handleFetch(p, body, w)
 	case proto.OpMetadata:
-		return s.handleMetadata(body, w)
+		return s.handleMetadata(p, body, w)
 	case proto.OpCreateTopic:
 		return s.handleCreateTopic(p, body, w)
 	case proto.OpHighWater:
@@ -422,7 +422,7 @@ func (s *Server) dispatch(op proto.OpCode, p auth.Principal, body []byte, w io.W
 	case proto.OpDeleteTopic:
 		return s.handleDeleteTopic(p, body, w)
 	case proto.OpListTopics:
-		return s.handleListTopics(body, w)
+		return s.handleListTopics(p, w)
 	case proto.OpListGroups:
 		return s.handleListGroups(body, w)
 	case proto.OpDescribeGroup:
@@ -534,17 +534,35 @@ func (s *Server) handleFetch(p auth.Principal, body []byte, w io.Writer) error {
 	}
 }
 
-func (s *Server) handleMetadata(body []byte, w io.Writer) error {
+func (s *Server) handleMetadata(p auth.Principal, body []byte, w io.Writer) error {
 	req, err := proto.DecodeMetadataRequest(body)
 	if err != nil {
 		return proto.WriteErrorResponse(w, proto.OpMetadata, proto.StatusInvalidRequest, err.Error())
 	}
-	n, err := s.core.Registry().PartitionsFor(req.Topic)
+	cfg, err := s.core.Registry().Get(req.Topic)
 	if err != nil {
 		return proto.WriteErrorResponse(w, proto.OpMetadata, proto.StatusUnknownTopic, err.Error())
 	}
+	// Fail-closed: a cross-tenant request replies as if the topic
+	// does not exist. Any other status (Forbidden, Unauthorized) would
+	// leak the topic's existence to the wrong tenant.
+	if !accountVisibleTo(p.Account, cfg.Account) {
+		return proto.WriteErrorResponse(w, proto.OpMetadata, proto.StatusUnknownTopic,
+			fmt.Sprintf("unknown topic: %q", req.Topic))
+	}
 	return proto.WriteResponse(w, proto.OpMetadata, proto.StatusOK,
-		proto.MetadataResponse{PartitionCount: n}.Encode())
+		proto.MetadataResponse{PartitionCount: cfg.PartitionCount}.Encode())
+}
+
+// accountVisibleTo returns true when a Principal in account 'viewer'
+// may see a topic owned by account 'owner'. The operator (viewer == "")
+// sees every topic; a tenant sees only their own. An unowned topic
+// (owner == "") is visible only to the operator.
+func accountVisibleTo(viewer, owner string) bool {
+	if viewer == "" {
+		return true
+	}
+	return viewer == owner
 }
 
 // handleClusterMembers reports the current Raft membership. Available
@@ -640,11 +658,15 @@ func (s *Server) handleCreateTopic(p auth.Principal, body []byte, w io.Writer) e
 	if err := s.authorize(p, auth.ActionAdmin, req.Name); err != nil {
 		return proto.WriteErrorResponse(w, proto.OpCreateTopic, proto.StatusForbidden, err.Error())
 	}
+	// Server-authoritative: the Principal's account claim owns the
+	// topic. Clients cannot assert ownership on the wire — the
+	// CreateTopicRequest has no Account field.
 	err = s.core.CreateTopic(topic.Spec{
 		Name:           req.Name,
 		PartitionCount: req.PartitionCount,
 		RetentionMs:    req.RetentionMs,
 		SegmentBytes:   req.SegmentBytes,
+		Account:        p.Account,
 	})
 	if err != nil {
 		return s.respondError(w, proto.OpCreateTopic, err)
@@ -680,10 +702,16 @@ func (s *Server) handleDeleteTopic(p auth.Principal, body []byte, w io.Writer) e
 	return proto.WriteResponse(w, proto.OpDeleteTopic, proto.StatusOK, nil)
 }
 
-func (s *Server) handleListTopics(_ []byte, w io.Writer) error {
-	topics := s.core.Registry().List()
+func (s *Server) handleListTopics(p auth.Principal, w io.Writer) error {
+	all := s.core.Registry().List()
+	visible := make([]proto.TopicConfig, 0, len(all))
+	for _, cfg := range all {
+		if accountVisibleTo(p.Account, cfg.Account) {
+			visible = append(visible, cfg)
+		}
+	}
 	return proto.WriteResponse(w, proto.OpListTopics, proto.StatusOK,
-		proto.ListTopicsResponse{Topics: topics}.Encode())
+		proto.ListTopicsResponse{Topics: visible}.Encode())
 }
 
 func (s *Server) handleListGroups(_ []byte, w io.Writer) error {
