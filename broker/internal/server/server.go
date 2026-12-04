@@ -10,6 +10,7 @@ package server
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/tls"
 	"errors"
@@ -457,6 +458,13 @@ func (s *Server) Close() error {
 	return nil
 }
 
+// serveConn handles one TCP connection. After a synchronous handshake,
+// the connection enters pipelined mode: a reader loop spawns one
+// handler goroutine per incoming frame so slow handlers (long-poll
+// Fetch, cluster RPCs that cross the FSM, etc.) don't block faster
+// handlers on the same connection. A writer goroutine serializes
+// response frames to the real conn — wire v11's per-frame reqID
+// lets the client correlate interleaved responses back to requests.
 func (s *Server) serveConn(conn net.Conn) {
 	defer s.wg.Done()
 	defer func() {
@@ -477,22 +485,72 @@ func (s *Server) serveConn(conn net.Conn) {
 		return
 	}
 
+	// responses is the writer-serialization point. Each handler
+	// builds its response frame in a bytes.Buffer and sends the
+	// finished bytes through here; the writer goroutine drains and
+	// Flushes to the real conn. A failed write closes the conn,
+	// which unblocks the reader loop.
+	responses := make(chan []byte, 64)
+	writerDone := make(chan struct{})
+	go func() {
+		defer close(writerDone)
+		for frame := range responses {
+			if _, err := w.Write(frame); err != nil {
+				_ = conn.Close()
+				for range responses { //nolint:revive — drain so senders don't deadlock on close
+				}
+				return
+			}
+			if err := w.Flush(); err != nil {
+				_ = conn.Close()
+				for range responses { //nolint:revive — drain so senders don't deadlock on close
+				}
+				return
+			}
+		}
+	}()
+
+	var handlersWG sync.WaitGroup
 	for {
 		op, reqID, body, err := proto.ReadFrame(r)
 		if err != nil {
 			if !errors.Is(err, io.EOF) && !errors.Is(err, net.ErrClosed) {
-				_ = proto.WriteErrorResponse(w, op, reqID, proto.StatusInternal, err.Error())
-				_ = w.Flush()
+				// Internal error for an unparsable frame — inline
+				// (no goroutine) so a corrupted connection fails
+				// fast rather than spawning yet another handler.
+				var buf bytes.Buffer
+				_ = proto.WriteErrorResponse(&buf, op, reqID, proto.StatusInternal, err.Error())
+				select {
+				case responses <- buf.Bytes():
+				default:
+				}
 			}
-			return
+			break
 		}
-		if err := s.dispatch(op, reqID, principal, body, w); err != nil {
-			return
-		}
-		if err := w.Flush(); err != nil {
-			return
-		}
+		handlersWG.Add(1)
+		go func(op proto.OpCode, reqID uint32, body []byte) {
+			defer handlersWG.Done()
+			var buf bytes.Buffer
+			// dispatch writes the response frame into buf; its
+			// return value (an error from the write path) is
+			// already captured inside the frame via
+			// WriteErrorResponse, so we ignore it here. The writer
+			// goroutine delivers the frame.
+			_ = s.dispatch(op, reqID, principal, body, &buf)
+			if buf.Len() == 0 {
+				return
+			}
+			select {
+			case responses <- buf.Bytes():
+			case <-s.ctx.Done():
+			}
+		}(op, reqID, body)
 	}
+	// Drain outstanding handlers before closing the response channel
+	// so their responses land on the wire where possible.
+	handlersWG.Wait()
+	close(responses)
+	<-writerDone
 }
 
 // handshake validates the wire version and runs the configured
