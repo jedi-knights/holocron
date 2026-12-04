@@ -102,12 +102,13 @@ func NewMemory() *Broker {
 type DiskOption func(*diskConfig)
 
 type diskConfig struct {
-	segmentBytes      int64
-	retention         time.Duration
-	retentionBytes    int64
-	retentionTickInt  time.Duration
-	compactionEnabled bool
-	cluster           *ClusterConfig
+	segmentBytes          int64
+	retention             time.Duration
+	retentionBytes        int64
+	accountRetentionBytes map[string]int64
+	retentionTickInt      time.Duration
+	compactionEnabled     bool
+	cluster               *ClusterConfig
 }
 
 // WithSegmentBytes sets the segment-rollover threshold (default 1 GiB).
@@ -138,6 +139,24 @@ func WithSizeRetention(maxBytes int64) DiskOption {
 // untouched. Off by default.
 func WithCompaction() DiskOption {
 	return func(c *diskConfig) { c.compactionEnabled = true }
+}
+
+// WithAccountRetentionBytes caps the on-disk bytes each account's
+// partitions may hold. Enforcement fires at the retention tick, like
+// WithSizeRetention, but scoped per account: a topic's Account claim
+// (set server-side at CreateTopic from the Principal) selects the
+// applicable cap.
+//
+// Accounts absent from the map are not pruned by this axis — the
+// global WithSizeRetention still applies if set. When both a global
+// and an account cap apply, the per-account cap takes precedence
+// (deliberately NOT the min-of-both: operators configure the account
+// cap specifically to override the global default for that tenant).
+//
+// The cap is per-partition (matching WithSizeRetention's semantics):
+// a topic with four partitions can hold 4 × cap bytes across them.
+func WithAccountRetentionBytes(caps map[string]int64) DiskOption {
+	return func(c *diskConfig) { c.accountRetentionBytes = caps }
 }
 
 // WithRetentionInterval sets how often the sweeper runs (default 5m).
@@ -250,11 +269,11 @@ func NewDisk(dir string, opts ...DiskOption) (*Broker, error) {
 		metrics:   m,
 	}
 
-	if cfg.retention > 0 || cfg.retentionBytes > 0 || cfg.compactionEnabled {
+	if cfg.retention > 0 || cfg.retentionBytes > 0 || cfg.compactionEnabled || len(cfg.accountRetentionBytes) > 0 {
 		ctx, cancel := context.WithCancel(context.Background())
 		b.stopRet = cancel
 		b.retDoneCh = make(chan struct{})
-		go b.runRetention(ctx, cfg.retention, cfg.retentionBytes, cfg.compactionEnabled, cfg.retentionTickInt)
+		go b.runRetention(ctx, cfg.retention, cfg.retentionBytes, cfg.accountRetentionBytes, cfg.compactionEnabled, cfg.retentionTickInt)
 	}
 	return b, nil
 }
@@ -651,7 +670,7 @@ func (b *Broker) Close() error {
 	return firstErr
 }
 
-func (b *Broker) runRetention(ctx context.Context, retention time.Duration, retentionBytes int64, compactionEnabled bool, tick time.Duration) {
+func (b *Broker) runRetention(ctx context.Context, retention time.Duration, retentionBytes int64, accountCaps map[string]int64, compactionEnabled bool, tick time.Duration) {
 	defer close(b.retDoneCh)
 	t := time.NewTicker(tick)
 	defer t.Stop()
@@ -671,8 +690,9 @@ func (b *Broker) runRetention(ctx context.Context, retention time.Duration, rete
 					}
 				}
 			}
-			if retentionBytes > 0 {
-				if err := fs.EnforceSizeRetention(retentionBytes); err != nil {
+			if retentionBytes > 0 || len(accountCaps) > 0 {
+				capFn := b.sizeRetentionCapFn(retentionBytes, accountCaps)
+				if err := fs.EnforceSizeRetentionPerPartition(capFn); err != nil {
 					if !errors.Is(err, context.Canceled) {
 						_ = fmt.Errorf("size retention: %w", err)
 					}
@@ -686,5 +706,26 @@ func (b *Broker) runRetention(ctx context.Context, retention time.Duration, rete
 				}
 			}
 		}
+	}
+}
+
+// sizeRetentionCapFn builds the per-partition cap resolver used by
+// the retention sweeper. Per-account caps take precedence over the
+// global cap when the partition's owning account appears in the
+// account map; otherwise the global cap applies. Returns 0 to mean
+// "no cap on this partition" — matches FileStore's convention.
+func (b *Broker) sizeRetentionCapFn(global int64, accountCaps map[string]int64) func(proto.PartitionRef) int64 {
+	if len(accountCaps) == 0 {
+		return func(proto.PartitionRef) int64 { return global }
+	}
+	return func(ref proto.PartitionRef) int64 {
+		cfg, err := b.registry.Get(ref.Topic)
+		if err != nil {
+			return global
+		}
+		if cap, ok := accountCaps[cfg.Account]; ok {
+			return cap
+		}
+		return global
 	}
 }

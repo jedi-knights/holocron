@@ -16,15 +16,15 @@ The eight foundational stages plus the sustaining era are complete. Per-stage de
 - [x] **Stage 8 — Stream processing library.** Fluent DSL, stateless and stateful operators, `StateStore` interface.
 - [x] **Sustaining era.** Per-partition state stores with multi-task parallelism, changelog-backed stores, tumbling/hopping/session windows, stream-stream and stream-table joins, idempotent producer + persistent broker dedup, server-pushed rebalance, full operator-CLI surface, Producer/Consumer observability (`Stats`, `Position`, `Lag`), pipeline-level error handling, DLQ + retry + transform connectors.
 
-## Wave 1 — Production-readiness (in flight)
+## Wave 1 — Production-readiness (shipped)
 
-Without these, no real production user can deploy Holocron. This wave is the gate to the first tagged release.
+Without these, no real production user can deploy Holocron. This wave is the gate to the first tagged release — complete as of v0.3.x.
 
 - [x] **Stage 9 — Fresh-follower record catch-up.** `embed.Broker.SyncFromLeader` gates Raft Apply on clustered brokers while the local Store catches up on records produced before the follower joined. See [`stage-9.md`](stage-9.md) for the design and the open follow-up (defensive loud-failure via `AppendAt`).
 - [x] **TLS** for client and intra-cluster traffic. Server TLS, optional/required mTLS for clients, mandatory mTLS for Raft. See [`tls.md`](tls.md).
 - [x] **Authentication** — Ed25519-signed JWT credentials, scoped tokens for producers and consumers, denylist with SIGHUP reload, `holocronctl auth issue` / `inspect`. See [`auth.md`](auth.md).
 - [x] **ACLs** — per-topic publish/subscribe + admin authorization driven by JWT `holocron.scopes` claims. Three verbs (produce/consume/admin), prefix wildcards, deny by default when auth is configured. See [`authorization.md`](authorization.md).
-- [ ] **Multi-tenancy isolation** — account/namespace-level enforcement on the already-plumbed `holocron.account` claim. Four slices landed: topic visibility (`ListTopics` filtered by account, `Metadata` fail-closed on cross-tenant), topic-name namespacing (tenants must create inside `<account>.*`), per-account produce/fetch quotas (`embed.WithAccountQuotas`), and per-account topic + partition caps (`embed.WithAccountLimits`). Per-account retention-bytes cap remains (requires wiring through the retention engine, not CreateTopic).
+- [x] **Multi-tenancy isolation** — account/namespace-level enforcement on the already-plumbed `holocron.account` claim. Five slices landed: topic visibility (`ListTopics` filtered by account, `Metadata` fail-closed on cross-tenant), topic-name namespacing (tenants must create inside `<account>.*`), per-account produce/fetch quotas (`embed.WithAccountQuotas`), per-account topic + partition caps (`embed.WithAccountLimits`), and per-account on-disk bytes cap at the retention sweeper (`embed.WithAccountRetentionBytes`).
 - [x] **Cert hot-reload on `SIGHUP`** — wire TLS cert is re-read from disk on `SIGHUP`; a failed reload keeps the previous cert in place. Client-CA bundle and cluster/Raft TLS do not hot-reload yet (follow-ons). See [`tls.md`](tls.md#cert-rotation).
 
 ## Wave 2 — Layered stores (closes NATS's most-used API surface)
