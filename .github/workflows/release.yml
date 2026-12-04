@@ -1,16 +1,21 @@
 name: Release
 
-# Runs after CI passes on main. go-semantic-release analyzes conventional
+# Runs on every push to main. go-semantic-release analyzes conventional
 # commits since the last tag to determine whether a release is warranted,
 # and if so, computes the next semantic version, writes CHANGELOG.md and
 # VERSION, creates the git tag, and pushes back to main with [skip ci].
 # The resulting v* tag then triggers goreleaser.yml for binary distribution.
+#
+# Branch protection on main is the gate — only PRs with green CI reach
+# main — so a separate CI-on-main run before this would duplicate work
+# already done on the PR.
 
 on:
-  workflow_run:
-    workflows: ["CI"]
-    types: [completed]
+  push:
     branches: [main]
+    paths-ignore:
+      - "CHANGELOG.md"
+      - "VERSION"
 
 # Ensure only one release runs at a time. cancel-in-progress: false queues
 # the second run rather than dropping it; once the first completes and the
@@ -26,8 +31,6 @@ jobs:
   release:
     name: Semantic Release
     runs-on: ubuntu-latest
-    # Only run when CI passed — skip if it failed or was cancelled.
-    if: ${{ github.event.workflow_run.conclusion == 'success' }}
 
     steps:
       - uses: actions/checkout@v6
