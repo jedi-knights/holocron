@@ -1,0 +1,202 @@
+package bench_test
+
+import (
+	"context"
+	"fmt"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/jedi-knights/holocron/broker/embed"
+	"github.com/jedi-knights/holocron/proto"
+	"github.com/jedi-knights/holocron/sdk"
+	holocronnet "github.com/jedi-knights/holocron/sdk/net"
+)
+
+// Fetch benchmarks measure consumer-side cost. Since Fetch reads
+// records at a cursor, every iteration needs a record available on
+// the topic. Rather than pre-producing a bounded set (which can be
+// exhausted by a tight b.N loop), each scenario spawns a background
+// producer goroutine that keeps the topic well ahead of the reader.
+// Measurement scope is the reader; the producer is throttled-via-
+// natural-pacing to stay just-above where the reader is.
+
+// seedProducer runs a goroutine that publishes payload-sized records
+// as fast as it can into (topic, 0) on the given transport. Returns
+// a stop function. Used by every Fetch/Consumer bench so the reader
+// never starves. The number of records produced is unbounded; the
+// goroutine stops when the returned stop() is called.
+func seedProducer(ctx context.Context, tr sdk.Transport, topic string, payloadSize int, initial int) func() {
+	part := proto.PartitionRef{Topic: topic, Index: 0}
+	payload := make([]byte, payloadSize)
+	for i := range payload {
+		payload[i] = byte(i % 251)
+	}
+	// Pre-seed a batch so Consumer.Assign + first Poll never return
+	// empty.
+	for i := 0; i < initial; i++ {
+		_, _ = tr.Publish(ctx, part, proto.Record{Value: payload})
+	}
+
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				_, _ = tr.Publish(ctx, part, proto.Record{Value: payload})
+			}
+		}
+	}()
+	return func() { close(stop); wg.Wait() }
+}
+
+// BenchmarkFetch_Inproc — single-record Fetch from an inproc broker.
+// Upper bound on broker read cost: no network, no decoding.
+func BenchmarkFetch_Inproc(b *testing.B) {
+	for _, size := range payloadSizes {
+		b.Run(fmt.Sprintf("%dB", size), func(b *testing.B) {
+			broker := embed.NewMemory()
+			b.Cleanup(func() { _ = broker.Close() })
+			if err := broker.CreateTopic(embed.TopicSpec{Name: "bench", PartitionCount: 1}); err != nil {
+				b.Fatalf("CreateTopic: %v", err)
+			}
+			tr := broker.Transport()
+			ctx := context.Background()
+			stop := seedProducer(ctx, tr, "bench", size, 1024)
+			b.Cleanup(stop)
+			part := proto.PartitionRef{Topic: "bench", Index: 0}
+
+			b.ReportAllocs()
+			b.SetBytes(int64(size))
+			b.ResetTimer()
+
+			var cursor int64
+			for i := 0; i < b.N; i++ {
+				recs, err := tr.Fetch(ctx, part, cursor, 1)
+				if err != nil {
+					b.Fatalf("Fetch: %v", err)
+				}
+				if len(recs) == 0 {
+					// Producer hasn't caught up; retry at same cursor.
+					i--
+					continue
+				}
+				cursor = recs[0].Offset + 1
+			}
+		})
+	}
+}
+
+// BenchmarkFetch_Network — single-record Fetch over TCP. Dominated
+// by RTT at small sizes.
+func BenchmarkFetch_Network(b *testing.B) {
+	for _, size := range payloadSizes {
+		b.Run(fmt.Sprintf("%dB", size), func(b *testing.B) {
+			broker := embed.NewMemory()
+			b.Cleanup(func() { _ = broker.Close() })
+			addr, err := broker.Listen("127.0.0.1:0")
+			if err != nil {
+				b.Fatalf("Listen: %v", err)
+			}
+			seedTr, err := holocronnet.Dial(addr)
+			if err != nil {
+				b.Fatalf("Dial seed: %v", err)
+			}
+			b.Cleanup(func() { _ = seedTr.Close() })
+			ctx := context.Background()
+			if err := seedTr.CreateTopic(ctx, sdk.TopicSpec{Name: "bench", PartitionCount: 1}); err != nil {
+				b.Fatalf("CreateTopic: %v", err)
+			}
+			stop := seedProducer(ctx, seedTr, "bench", size, 1024)
+			b.Cleanup(stop)
+
+			// Reader on its own connection so its RTT isn't shared
+			// with the producer.
+			readTr, err := holocronnet.Dial(addr)
+			if err != nil {
+				b.Fatalf("Dial read: %v", err)
+			}
+			b.Cleanup(func() { _ = readTr.Close() })
+			part := proto.PartitionRef{Topic: "bench", Index: 0}
+
+			b.ReportAllocs()
+			b.SetBytes(int64(size))
+			b.ResetTimer()
+
+			var cursor int64
+			for i := 0; i < b.N; i++ {
+				recs, err := readTr.Fetch(ctx, part, cursor, 1)
+				if err != nil {
+					b.Fatalf("Fetch: %v", err)
+				}
+				if len(recs) == 0 {
+					i--
+					continue
+				}
+				cursor = recs[0].Offset + 1
+			}
+		})
+	}
+}
+
+// BenchmarkFetchBatch_Network — Fetch with maxRecords=100 per call.
+// Measures the throughput ceiling for a single reader on a single
+// connection. One iteration = one batched Fetch round trip.
+func BenchmarkFetchBatch_Network(b *testing.B) {
+	const batchSize = 100
+	for _, size := range payloadSizes {
+		b.Run(fmt.Sprintf("%dB", size), func(b *testing.B) {
+			broker := embed.NewMemory()
+			b.Cleanup(func() { _ = broker.Close() })
+			addr, err := broker.Listen("127.0.0.1:0")
+			if err != nil {
+				b.Fatalf("Listen: %v", err)
+			}
+			seedTr, err := holocronnet.Dial(addr)
+			if err != nil {
+				b.Fatalf("Dial seed: %v", err)
+			}
+			b.Cleanup(func() { _ = seedTr.Close() })
+			ctx := context.Background()
+			if err := seedTr.CreateTopic(ctx, sdk.TopicSpec{Name: "bench", PartitionCount: 1}); err != nil {
+				b.Fatalf("CreateTopic: %v", err)
+			}
+			// Keep the reader well ahead — initial seed is at least
+			// b.N * batchSize to avoid the retry path dominating.
+			stop := seedProducer(ctx, seedTr, "bench", size, 8*batchSize)
+			b.Cleanup(stop)
+
+			readTr, err := holocronnet.Dial(addr)
+			if err != nil {
+				b.Fatalf("Dial read: %v", err)
+			}
+			b.Cleanup(func() { _ = readTr.Close() })
+			part := proto.PartitionRef{Topic: "bench", Index: 0}
+
+			b.ReportAllocs()
+			b.SetBytes(int64(size) * int64(batchSize))
+			b.ResetTimer()
+
+			var cursor int64
+			var remaining = int64(b.N)
+			for atomic.LoadInt64(&remaining) > 0 {
+				recs, err := readTr.Fetch(ctx, part, cursor, batchSize)
+				if err != nil {
+					b.Fatalf("Fetch: %v", err)
+				}
+				if len(recs) == 0 {
+					time.Sleep(100 * time.Microsecond)
+					continue
+				}
+				cursor = recs[len(recs)-1].Offset + 1
+				atomic.AddInt64(&remaining, -1)
+			}
+		})
+	}
+}

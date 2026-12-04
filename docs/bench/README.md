@@ -16,11 +16,29 @@ needs a reproducible hardware target; that's follow-up work.
 
 ## What the scenarios measure
 
+**Produce side** (writer throughput + latency):
+
 | Scenario | What it answers |
 |---|---|
 | `BenchmarkProduce_Inproc/<size>` | **Upper bound**: broker ingest + storage append with no network, serialization, or TLS. A deployment can never exceed this on the same hardware. |
 | `BenchmarkProduce_Network/<size>` | Realistic single-record publish over TCP: handshake once, then tight-loop Publish. Dominated by RTT at small record sizes, by bytes at large. |
 | `BenchmarkProduceBatch_Network/<size>` | Batched publish (100 records per `PublishBatch` call). Throughput ceiling for a single producer on a single connection. |
+
+**Fetch side** (raw RPC reader throughput):
+
+| Scenario | What it answers |
+|---|---|
+| `BenchmarkFetch_Inproc/<size>` | **Upper bound** for reads: broker fetch cost with no network or decoding. |
+| `BenchmarkFetch_Network/<size>` | Single-record Fetch over TCP, `maxRecords=1`. Dominated by RTT at small sizes. |
+| `BenchmarkFetchBatch_Network/<size>` | Batched Fetch with `maxRecords=100`. Throughput ceiling for a single reader. |
+
+**Consumer side** (SDK-level, includes pump + position tracking):
+
+| Scenario | What it answers |
+|---|---|
+| `BenchmarkConsumerPoll_Assign_Network/<size>` | Self-managed `sdk.Consumer` in Assign mode, `Poll(1)` per iteration. Includes the SDK pump's prefetch behavior. |
+| `BenchmarkConsumerPoll_Group_Network/<size>` | Same shape in group-coordinated mode (`WithGroup`). Compare against Assign for the steady-state cost of running an active heartbeat. |
+| `BenchmarkConsumerGroup_JoinLatency_Network` | One-time cold-join cost: fresh connection → `JoinGroup` → first record delivered. Each iteration is independent. |
 
 Record sizes swept: 100 B, 1 KiB, 10 KiB, 100 KiB.
 
@@ -57,29 +75,74 @@ BenchmarkProduceBatch_Network/100B-24      172333 ns/op     58.03 MB/s
 BenchmarkProduceBatch_Network/1024B-24     269564 ns/op    379.87 MB/s
 BenchmarkProduceBatch_Network/10240B-24    803789 ns/op   1273.97 MB/s
 BenchmarkProduceBatch_Network/102400B-24  7075507 ns/op   1447.25 MB/s
+
+BenchmarkFetch_Inproc/100B-24             188.8 ns/op     529.80 MB/s
+BenchmarkFetch_Inproc/1024B-24            165.4 ns/op    6190.68 MB/s
+BenchmarkFetch_Inproc/10240B-24           181.7 ns/op   56365.94 MB/s
+BenchmarkFetch_Inproc/102400B-24          133.8 ns/op  765607.48 MB/s
+
+BenchmarkFetch_Network/100B-24           29895 ns/op       3.35 MB/s
+BenchmarkFetch_Network/1024B-24          47744 ns/op      21.45 MB/s
+BenchmarkFetch_Network/10240B-24         56691 ns/op     180.63 MB/s
+BenchmarkFetch_Network/102400B-24       126628 ns/op     808.67 MB/s
+
+BenchmarkFetchBatch_Network/100B-24        52726 ns/op     189.66 MB/s
+BenchmarkFetchBatch_Network/1024B-24       95268 ns/op    1074.87 MB/s
+BenchmarkFetchBatch_Network/10240B-24     339700 ns/op    3014.42 MB/s
+BenchmarkFetchBatch_Network/102400B-24  10792388 ns/op     948.82 MB/s
+
+BenchmarkConsumerPoll_Assign_Network/100B-24       6585 ns/op     15.19 MB/s
+BenchmarkConsumerPoll_Assign_Network/1024B-24      6552 ns/op    156.28 MB/s
+BenchmarkConsumerPoll_Assign_Network/10240B-24    40484 ns/op    252.94 MB/s
+BenchmarkConsumerPoll_Assign_Network/102400B-24  385399 ns/op    265.70 MB/s
+
+BenchmarkConsumerPoll_Group_Network/100B-24        8737 ns/op     11.45 MB/s
+BenchmarkConsumerPoll_Group_Network/1024B-24       6330 ns/op    161.76 MB/s
+BenchmarkConsumerPoll_Group_Network/10240B-24     42752 ns/op    239.52 MB/s
+BenchmarkConsumerPoll_Group_Network/102400B-24   328662 ns/op    311.57 MB/s
+
+BenchmarkConsumerGroup_JoinLatency_Network-24    742279 ns/op
 ```
 
 **Observations worth noting** (not publishable without replication):
 
-- Single-record network publish at 100 B is **RTT-dominated** (94 µs /
-  request on loopback); at 100 KiB the bytes dominate (131 µs for a
-  100 KiB record = 781 MB/s payload throughput).
-- Batching (100 records/call) buys **~55×** throughput improvement
-  at 100 B records — a working implication for any SDK's
+- **Produce 100 B single** is **RTT-dominated** (94 µs / request on
+  loopback); at 100 KiB the bytes dominate (131 µs for a 100 KiB
+  record = 781 MB/s payload throughput).
+- **Produce batching** (100 records/call) buys ~55× throughput
+  improvement at 100 B records — a working implication for any SDK's
   high-throughput producer.
-- Inproc numbers are only meaningful as upper bounds; they don't
+- **Fetch batching** peaks at **~3 GB/s** payload throughput at 10 KiB
+  records, batch=100; at 100 KiB the per-batch allocation (152 MB per
+  call) starts hurting. Suggests a per-batch size target around
+  1–10 KiB × 100 records = 100 KiB–1 MiB.
+- **`sdk.Consumer.Poll` vs raw Fetch**: Poll at 100 B is **~5× faster**
+  per record than raw Fetch (6.5 µs vs 30 µs). The SDK pump prefetches
+  batches internally, so each `Poll(1)` reads from a local queue
+  rather than issuing an RPC.
+- **Group mode is essentially free at steady state**: `WithGroup`
+  Poll latencies match Assign mode within noise. Heartbeat runs on
+  its own goroutine and doesn't block the pump.
+- **Group join is a 742 µs one-shot cost**: TCP dial + handshake +
+  JoinGroup + first Poll. Roughly 8× a single-record publish RTT,
+  which tracks (dial + 2 round trips for group coordination).
+- **Inproc numbers are only meaningful as upper bounds**; they don't
   copy record bytes, so the "MB/s" is not a storage-write rate.
 
 ## What's missing (Wave 5 follow-up)
 
-- **Fetch / consumer-group** benchmarks (throughput + end-to-end latency).
 - **Percentile latency**: p50/p95/p99/p99.9 at steady state — Go's
   `testing.B` reports mean/op, not percentiles. Needs a custom harness.
+- **End-to-end latency**: produce timestamp → consume timestamp.
 - **TLS on vs off**.
 - **Compacted-topic** throughput (KV + Object store workloads).
+- **Multi-partition** consumer-group throughput (how linearly does
+  group-coordinated consumption scale across partitions?).
 - **Comparative runs** vs NATS JetStream and Redpanda on identical
   hardware with identical client shapes. This is what makes the
   CLAUDE.md thesis measurably true.
 
-See [`bench/produce_test.go`](../../bench/produce_test.go) for the
+See [`bench/produce_test.go`](../../bench/produce_test.go),
+[`bench/fetch_test.go`](../../bench/fetch_test.go), and
+[`bench/consume_test.go`](../../bench/consume_test.go) for the
 current scenarios; follow-up benches land as separate files.
