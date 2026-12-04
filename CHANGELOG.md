@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.18.0 (2026-12-04)
+
+### Features
+
+- **bench:** comparative suite vs Redpanda + three-way summary (02310b8)
+
 ## 0.17.0 (2026-12-04)
 
 ### Features
