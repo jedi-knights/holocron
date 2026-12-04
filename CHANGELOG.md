@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.27.0 (2026-12-04)
+
+### Features
+
+- **proto:** wire v11 — 4-byte reqID on every frame (14eb3ce)
+
 ## 0.26.0 (2026-12-04)
 
 ### Features
