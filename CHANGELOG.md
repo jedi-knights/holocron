@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.11.0 (2026-12-04)
+
+### Features
+
+- **object:** bucket API with chunked Put/Get/Delete over sdk.Transport (461d478)
+
 ## 0.10.0 (2026-12-04)
 
 ### Features
