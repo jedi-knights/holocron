@@ -147,6 +147,29 @@ func (s *FileStore) EnforceSizeRetention(maxBytes int64) error {
 	return nil
 }
 
+// EnforceSizeRetentionPerPartition applies a per-partition size cap
+// resolved by capFn. Partitions whose cap resolves to zero or less
+// are skipped. Used by the broker's retention sweeper to layer
+// per-account caps on top of (or in place of) the global cap.
+func (s *FileStore) EnforceSizeRetentionPerPartition(capFn func(proto.PartitionRef) int64) error {
+	s.mu.RLock()
+	logs := make(map[proto.PartitionRef]*log.PartitionLog, len(s.logs))
+	for ref, l := range s.logs {
+		logs[ref] = l
+	}
+	s.mu.RUnlock()
+	for ref, l := range logs {
+		cap := capFn(ref)
+		if cap <= 0 {
+			continue
+		}
+		if _, err := l.EnforceSizeRetention(cap); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // Compact runs log compaction on every open partition. Callers schedule
 // this from the retention sweeper; for V1 every partition is compacted
 // with the same policy.
