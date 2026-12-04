@@ -77,6 +77,34 @@ the earlier snapshots: Holocron's steady state is closer to its peak
 than NATS's or Redpanda's is. **Both competing systems carry more
 per-call overhead that amortizes less quickly.**
 
+### Three-way percentile latency
+
+Averages hide tails. The percentile harness
+(`TestLatency_Produce_Network*` in each module) measures 10,000
+synchronous publishes per size after 1,000 warmup samples.
+
+| Size | Metric | Holocron | NATS JS | Redpanda | Holo vs NATS | Holo vs Redpanda |
+|---|---|---:|---:|---:|---:|---:|
+| 100 B   | p50   |  18.71 µs | 161.67 µs | 180.58 µs | **8.6×** |  **9.7×** |
+|         | p99   |  41.88 µs | 245.54 µs | 297.58 µs | **5.9×** |  **7.1×** |
+|         | p99.9 |  77.38 µs | 334.08 µs | 485.67 µs | **4.3×** |  **6.3×** |
+| 1 KiB   | p50   |  18.08 µs | 167.83 µs | 179.83 µs | **9.3×** |  **9.9×** |
+|         | p99   |  43.21 µs | 286.29 µs | 331.58 µs | **6.6×** |  **7.7×** |
+|         | p99.9 |  97.54 µs | 440.33 µs | 538.71 µs | **4.5×** |  **5.5×** |
+| 10 KiB  | p50   |  23.29 µs | 178.25 µs | 178.71 µs | **7.7×** |  **7.7×** |
+|         | p99   |  51.17 µs | 303.17 µs | 280.33 µs | **5.9×** |  **5.5×** |
+|         | p99.9 | 105.92 µs | 751.83 µs | 387.46 µs | **7.1×** |  **3.7×** |
+| 100 KiB | p50   |  58.33 µs | 344.83 µs | 248.58 µs | **5.9×** |  **4.3×** |
+|         | p99   | 102.29 µs |   1.00 ms | 360.12 µs | **9.8×** |  **3.5×** |
+|         | p99.9 | 175.08 µs |   1.73 ms | 522.25 µs | **9.9×** |  **3.0×** |
+
+**Interpretation**: across every percentile and every size, Holocron's
+tail is 3-10× tighter than both competitors. Redpanda has a
+notably flatter profile at 10-100 KiB (its Seastar reactor + raft
+write path smooths tails on large records), but on p50 and p99 for
+small records — the event-sourcing and audit-log shape — Holocron
+is **6-9× faster on the median and 5-10× tighter at the tail**.
+
 ## Pipelined/async throughput
 
 Each system's ergonomic async primitive is subtly different, so
@@ -145,8 +173,9 @@ Now the same three items as `vs-nats.md`, slightly refined:
    can cite.
 2. **Holocron SDK linger-and-batch** so pipelined throughput is
    comparable to the Kafka/NATS client-side batchers.
-3. **End-to-end latency** via a custom harness (percentile
-   histograms, not `testing.B` means).
+3. **End-to-end latency** — produce→consume percentile histograms.
+   Produce-ack percentiles now covered (see the percentile section
+   above); full round-trip is still open.
 4. **Replication factor R=3** comparison across all three brokers.
 5. **Multi-partition / multi-producer** throughput ceilings.
 

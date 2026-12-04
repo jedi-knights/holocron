@@ -31,8 +31,8 @@ func brokers() []string {
 // connectClient builds a Kafka client producing to a single-partition
 // topic named "bench". acks=all matches Holocron's durable-publish
 // semantic; manual flushing isolates per-call latency from lingering.
-func connectClient(b *testing.B) *kgo.Client {
-	b.Helper()
+func connectClient(tb testing.TB) *kgo.Client {
+	tb.Helper()
 	cl, err := kgo.NewClient(
 		kgo.SeedBrokers(brokers()...),
 		kgo.DefaultProduceTopic("bench"),
@@ -46,7 +46,7 @@ func connectClient(b *testing.B) *kgo.Client {
 		kgo.ProducerBatchMaxBytes(16<<20),
 	)
 	if err != nil {
-		b.Skipf("no Redpanda broker at %s (skipping; start one with scripts/start-redpanda.sh): %v", brokers(), err)
+		tb.Skipf("no Redpanda broker at %s (skipping; start one with scripts/start-redpanda.sh): %v", brokers(), err)
 	}
 	// Create the topic with 1 partition so the first produce doesn't
 	// race the broker's metadata resolution. Idempotent: "already
@@ -60,7 +60,7 @@ func connectClient(b *testing.B) *kgo.Client {
 	resp, err := req.RequestWith(context.Background(), cl)
 	if err != nil {
 		cl.Close()
-		b.Fatalf("CreateTopicsRequest: %v", err)
+		tb.Fatalf("CreateTopicsRequest: %v", err)
 	}
 	for _, t := range resp.Topics {
 		if t.ErrorCode == 0 {
@@ -71,7 +71,7 @@ func connectClient(b *testing.B) *kgo.Client {
 			continue
 		}
 		cl.Close()
-		b.Fatalf("CreateTopics %s: %v", t.Topic, e)
+		tb.Fatalf("CreateTopics %s: %v", t.Topic, e)
 	}
 	return cl
 }

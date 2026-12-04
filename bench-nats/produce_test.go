@@ -26,16 +26,16 @@ func natsURL() string {
 // connectJS wires up a JetStream context against a stream named
 // bench with a single subject. If the stream exists already (prior
 // run), it's reused.
-func connectJS(b *testing.B) (jetstream.JetStream, func()) {
-	b.Helper()
+func connectJS(tb testing.TB) (jetstream.JetStream, func()) {
+	tb.Helper()
 	nc, err := nats.Connect(natsURL(), nats.MaxReconnects(0))
 	if err != nil {
-		b.Skipf("no NATS broker at %s (skipping; start one with `docker run -d --rm --name bench-nats -p 4222:4222 nats:2.10 -js`): %v", natsURL(), err)
+		tb.Skipf("no NATS broker at %s (skipping; start one with `docker run -d --rm --name bench-nats -p 4222:4222 nats:2.10 -js`): %v", natsURL(), err)
 	}
 	js, err := jetstream.New(nc)
 	if err != nil {
 		nc.Close()
-		b.Fatalf("jetstream.New: %v", err)
+		tb.Fatalf("jetstream.New: %v", err)
 	}
 	ctx := context.Background()
 	stream, err := js.CreateOrUpdateStream(ctx, jetstream.StreamConfig{
@@ -47,7 +47,7 @@ func connectJS(b *testing.B) (jetstream.JetStream, func()) {
 	})
 	if err != nil {
 		nc.Close()
-		b.Fatalf("CreateOrUpdateStream: %v", err)
+		tb.Fatalf("CreateOrUpdateStream: %v", err)
 	}
 	// Purge between runs so each bench starts with an empty stream.
 	// Non-fatal — brand-new stream purges to zero harmlessly.

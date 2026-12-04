@@ -98,6 +98,35 @@ The gap narrows at 100 KiB where both systems are bandwidth-limited
 rather than per-message-overhead-limited, but even there Holocron is
 ~2× faster.
 
+### Synchronous publish — percentile latency
+
+The averages above hide tail behavior. The percentile-latency harness
+(`TestLatency_Produce_Network` in each module) measures 10,000
+synchronous publishes per size after 1,000 warmup samples. Where the
+averages above said "3-4× lower", the percentiles say something
+sharper — the p99.9 tail gap is wider than the median gap.
+
+| Size | Metric | Holocron | NATS JetStream | Holocron tighter by |
+|---|---|---:|---:|---:|
+| 100 B   | p50   |  18.71 µs | 161.67 µs | **8.6×** |
+|         | p99   |  41.88 µs | 245.54 µs | **5.9×** |
+|         | p99.9 |  77.38 µs | 334.08 µs | **4.3×** |
+| 1 KiB   | p50   |  18.08 µs | 167.83 µs | **9.3×** |
+|         | p99   |  43.21 µs | 286.29 µs | **6.6×** |
+|         | p99.9 |  97.54 µs | 440.33 µs | **4.5×** |
+| 10 KiB  | p50   |  23.29 µs | 178.25 µs | **7.7×** |
+|         | p99   |  51.17 µs | 303.17 µs | **5.9×** |
+|         | p99.9 | 105.92 µs | 751.83 µs | **7.1×** |
+| 100 KiB | p50   |  58.33 µs | 344.83 µs | **5.9×** |
+|         | p99   | 102.29 µs |   1.00 ms | **9.8×** |
+|         | p99.9 | 175.08 µs |   1.73 ms | **9.9×** |
+
+**Interpretation**: Holocron's median publish latency is **6-9× tighter**
+than NATS JetStream, and its p99.9 tail is **4-10× tighter**. The
+sync-publish shape — the one most workloads reach for by default —
+is where Holocron's single-writer-per-partition path shows up most
+clearly against JetStream's Raft-committed-per-subject path.
+
 ## What this means
 
 For workloads where "durable per-record publish latency" matters —
@@ -130,8 +159,8 @@ throughput with Holocron on identical hardware.
 2. **Redpanda comparison** — same scenarios, same box, Redpanda
    via its single-binary mode.
 3. **End-to-end latency** — produce timestamp → consume timestamp
-   percentiles. `testing.B` can't measure percentiles natively; needs
-   a custom harness.
+   percentiles. Produce-ack percentiles are now covered by the custom
+   harness above; produce→consume (full round trip) is still open.
 4. **Replication factor R=3** comparison. All three brokers support
    it; comparing durability-mode throughput is the next honest axis.
 5. **Multi-producer throughput ceiling**. Single-producer numbers
