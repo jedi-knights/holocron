@@ -11,6 +11,11 @@ on:
       # Match only full semver tags (e.g. v1.2.3). Floating major-version tags
       # like v0 or v1 also match 'v*' and would trigger a duplicate release run.
       - "v*.*.*"
+  # Manual escape hatch. Lets the maintainer re-build artifacts for an
+  # existing tag the push trigger missed (e.g. a tag landing on top of a
+  # commit whose message tripped the skip-ci substring guard). Pick the
+  # tag ref when dispatching via Actions UI or `gh workflow run`.
+  workflow_dispatch:
 
 permissions:
   contents: write
