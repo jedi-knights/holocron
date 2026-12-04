@@ -1,4 +1,4 @@
-.PHONY: build test lint run clean tidy fmt vet broker sdk cli examples bench bench-json
+.PHONY: build test lint run clean tidy fmt vet broker sdk cli examples bench bench-json bench-latency bench-vs-nats bench-vs-redpanda bench-latency-vs-nats bench-latency-vs-redpanda
 
 BIN_DIR := bin
 GO := go
@@ -75,8 +75,18 @@ bench-latency:
 bench-vs-nats:
 	cd bench-nats && $(GO) test -bench=. -benchtime=5s -run=^$$ ./...
 
+# Percentile-latency harness against NATS JetStream — direct peer of
+# bench-latency so Holocron and NATS can be read side-by-side.
+bench-latency-vs-nats:
+	cd bench-nats && $(GO) test -run TestLatency -v -timeout 180s ./...
+
 # Comparative bench against a running Redpanda broker. Requires
 # Docker — `scripts/start-redpanda.sh` spins up redpanda:v24.2.1 on
 # 127.0.0.1:9092. The bench skips cleanly when no broker is reachable.
 bench-vs-redpanda:
 	cd bench-redpanda && $(GO) test -bench=. -benchtime=5s -run=^$$ ./...
+
+# Percentile-latency harness against Redpanda — direct peer of
+# bench-latency so Holocron and Redpanda can be read side-by-side.
+bench-latency-vs-redpanda:
+	cd bench-redpanda && $(GO) test -run TestLatency -v -timeout 180s ./...
