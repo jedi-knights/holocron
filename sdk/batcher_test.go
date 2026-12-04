@@ -729,15 +729,73 @@ func TestProducer_CloseDrainsInflightFlush(t *testing.T) {
 // gatedBatchTransport wraps recordingTransport and routes PublishBatch
 // through the same gate as Publish so linger-path flushes can be
 // parked in a test. recordingTransport only gates Publish out of the
-// box.
+// box. inflight counts how many PublishBatch goroutines are currently
+// parked on the gate — tests use it to observe pipelining.
 type gatedBatchTransport struct {
 	*recordingTransport
-	gate chan struct{}
+	gate     chan struct{}
+	inflight atomic.Int32
 }
 
 func (t *gatedBatchTransport) PublishBatch(ctx context.Context, p proto.PartitionRef, records []proto.Record) (int64, error) {
+	t.inflight.Add(1)
 	<-t.gate
+	t.inflight.Add(-1)
 	return t.recordingTransport.PublishBatch(ctx, p, records)
+}
+
+// TestProducer_Linger_MultiInFlight proves that WithMaxInFlight>1
+// lets the linger batcher pipeline multiple PublishBatch RPCs at
+// once. Before: one flush goroutine at a time per batcher —
+// sub-100-KiB throughput trailed Redpanda because each batch waited
+// for the prior's full ack before leaving the batcher. After: the
+// flushLoop fires up to N batches concurrently (bounded by the
+// semaphore) and drains acks as they come back.
+func TestProducer_Linger_MultiInFlight(t *testing.T) {
+	tr := newRecordingTransport(1)
+	released := make(chan struct{})
+	gated := &gatedBatchTransport{recordingTransport: tr, gate: released}
+
+	p, err := sdk.NewProducer(gated,
+		sdk.WithLinger(100*time.Millisecond),
+		sdk.WithBatchSize(1),
+		sdk.WithMaxInFlight(3),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		close(released)
+		_ = p.Close()
+	})
+
+	// Fire 5 SendNoWait calls. With batchSize=1 and maxInFlight=3,
+	// three PublishBatch RPCs should be parked on the gate
+	// concurrently. The 4th and 5th wait on the semaphore in the
+	// batcher.
+	for i := 0; i < 5; i++ {
+		if err := p.SendNoWait(context.Background(), "t", proto.Record{Value: []byte{byte(i)}}); err != nil {
+			t.Fatalf("SendNoWait %d: %v", i, err)
+		}
+	}
+	time.Sleep(100 * time.Millisecond)
+
+	// Three PublishBatch calls should be parked on the gate now. If
+	// this fails at 1, the batcher is still serializing.
+	if n := gated.inflight.Load(); n != 3 {
+		t.Fatalf("in-flight PublishBatch count: got %d, want 3 (pipelining broken?)", n)
+	}
+
+	// Release three to let the first batch finish, freeing one slot.
+	// The 4th batch should promptly enter PublishBatch; inflight
+	// stays at 3 until all queued batches drain.
+	for i := 0; i < 5; i++ {
+		released <- struct{}{}
+	}
+	time.Sleep(50 * time.Millisecond)
+	if n := atomic.LoadInt32(&tr.batchCalls); n != 5 {
+		t.Fatalf("after all releases: got %d batch calls, want 5", n)
+	}
 }
 
 // TestProducer_LingerSerializesFlushPerBatcher proves the linger
