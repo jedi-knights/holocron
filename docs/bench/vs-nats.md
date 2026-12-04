@@ -131,37 +131,38 @@ clearly against JetStream's Raft-committed-per-subject path.
 
 Round-trip time from "Publish stamps now()" to "consumer sees the
 record and decodes the stamp." The harness
-(`TestLatency_EndToEnd_Network*`) uses a ping-pong shape: one
-publish, wait for the consumer to receive it, record latency,
+(`TestLatency_EndToEnd_Consumer_Network`) uses a ping-pong shape:
+one publish, wait for the consumer to receive it, record latency,
 next publish. 1,000 samples per size after 100 warmup.
 
-On the NATS side the consumer is a JetStream push consumer
-(`AckNone`, `DeliverNew`). On the Holocron side the consumer uses
-direct `Transport.Fetch` (non-blocking, `MaxWaitMs=0`), busy-polled.
-Open follow-up: make Holocron's long-poll notification-driven so
-the SDK `Consumer.Poll` path matches this ceiling (today it carries
-a ~25 ms server-side poll tick; the direct `Fetch` path does not).
+Both sides use the ergonomic push-style path a real app would
+reach for:
+- NATS: JetStream push consumer (`AckNone`, `DeliverNew`).
+- Holocron: `sdk.Consumer.Poll` over the long-poll Fetch pump.
+  The pump wakes instantly on new records thanks to the broker's
+  notification-driven long-poll — see
+  `TestBroker_AppendNotifyFiresOnPublish` in `broker/internal/broker`.
 
 | Size | Metric | Holocron | NATS JetStream | Holocron tighter by |
 |---|---|---:|---:|---:|
-| 100 B   | p50   |  45 µs | 195 µs | **4.3×** |
-|         | p99   | 251 µs | 414 µs | **1.6×** |
-|         | p99.9 | 327 µs | 807 µs | **2.5×** |
-| 1 KiB   | p50   |  54 µs | 194 µs | **3.6×** |
-|         | p99   | 200 µs | 320 µs | **1.6×** |
-|         | p99.9 | 277 µs |   1.23 ms | **4.4×** |
-| 10 KiB  | p50   |  78 µs | 214 µs | **2.7×** |
-|         | p99   | 231 µs | 564 µs | **2.4×** |
-|         | p99.9 | 300 µs |   3.33 ms | **11×** |
-| 100 KiB | p50   | 282 µs | 439 µs | **1.6×** |
-|         | p99   | 521 µs |   1.36 ms | **2.6×** |
-|         | p99.9 | 606 µs |   2.19 ms | **3.6×** |
+| 100 B   | p50   |  42 µs | 199 µs | **4.7×** |
+|         | p99   | 116 µs | 310 µs | **2.7×** |
+|         | p99.9 | 226 µs | 429 µs | **1.9×** |
+| 1 KiB   | p50   |  58 µs | 196 µs | **3.4×** |
+|         | p99   | 263 µs | 337 µs | **1.3×** |
+|         | p99.9 | 368 µs |   1.26 ms | **3.4×** |
+| 10 KiB  | p50   |  69 µs | 211 µs | **3.1×** |
+|         | p99   | 281 µs | 481 µs | **1.7×** |
+|         | p99.9 | 350 µs |   2.06 ms | **5.9×** |
+| 100 KiB | p50   | 281 µs | 460 µs | **1.6×** |
+|         | p99   | 532 µs |   1.12 ms | **2.1×** |
+|         | p99.9 | 591 µs |   1.81 ms | **3.1×** |
 
 **Interpretation**: an event published to Holocron reaches a
-listening consumer **1.6-4.3× faster on the median** than the same
-event through NATS JetStream, and **1.6-11× tighter at the tail**.
+listening consumer **1.6-4.7× faster on the median** than the same
+event through NATS JetStream, and **1.9-5.9× tighter at the tail**.
 The gap widens at p99.9 because NATS's push fan-out carries higher
-tail variance than Holocron's direct-fetch path.
+tail variance than Holocron's notification-driven long-poll path.
 
 ## What this means
 

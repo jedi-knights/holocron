@@ -73,6 +73,13 @@ type partitionState struct {
 	mu          sync.Mutex
 	subscribers []chan proto.Record
 	dedup       map[string]producerCheckpoint // producer-id → last sequence + offset
+
+	// notify is the one-shot broadcast channel the server-side
+	// long-poll Fetch waits on. Allocated lazily in AppendNotify;
+	// closed in Publish when a record lands. Nil between a close
+	// and the next AppendNotify — Publish writes without waiters
+	// don't allocate.
+	notify chan struct{}
 }
 
 // producerCheckpoint is the broker's memory of the last record a
@@ -175,6 +182,43 @@ func (b *Broker) Groups() *groups.Manager { return b.groups }
 // general-purpose storage interface.
 func (b *Broker) Store() storage.Store { return b.store }
 
+// AppendNotify returns a channel that closes when the next Publish
+// to p commits a record. It is the broker's wake-up primitive for
+// long-poll Fetch: cheaper than a 25 ms sleep loop, race-free when
+// used in the pattern below.
+//
+// Callers MUST capture the channel before reading records, otherwise
+// a Publish that lands between Read and AppendNotify is missed:
+//
+//	ch := b.AppendNotify(p)
+//	records, _ := b.Read(ctx, p, fromOffset, maxRecords)
+//	if len(records) == 0 {
+//	    select {
+//	    case <-ch:
+//	    case <-time.After(maxWait):
+//	    case <-ctx.Done():
+//	    }
+//	    records, _ = b.Read(ctx, p, fromOffset, maxRecords)
+//	}
+//
+// Each returned channel is good for exactly one fire; after it
+// closes, a subsequent AppendNotify returns a fresh channel.
+//
+// Cluster-mode caveat: Publishes that commit through the Raft FSM
+// (b.cluster != nil) do not currently fire the notification — the
+// FSM has no handle on partitionState. Followers' long-poll falls
+// back to the MaxWaitMs ceiling. Wiring notify into the FSM is a
+// follow-up.
+func (b *Broker) AppendNotify(p proto.PartitionRef) <-chan struct{} {
+	ps := b.partitionState(p)
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+	if ps.notify == nil {
+		ps.notify = make(chan struct{})
+	}
+	return ps.notify
+}
+
 // Publish appends a record to the addressed partition and fans it out to
 // live subscribers. Both happen under the partition's lock so subscribers
 // observe records in append order with consistent offsets.
@@ -247,6 +291,14 @@ func (b *Broker) Publish(ctx context.Context, p proto.PartitionRef, r proto.Reco
 	r.Offset = offset
 	if b.metrics != nil {
 		b.metrics.IncProduce(int64(len(r.Value)))
+	}
+
+	// Wake any long-poll Fetch waiters. Lazy: when no caller has
+	// registered a notify since the last Publish, ps.notify is nil
+	// and we allocate nothing.
+	if ps.notify != nil {
+		close(ps.notify)
+		ps.notify = nil
 	}
 
 	for _, ch := range ps.subscribers {
