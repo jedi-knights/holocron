@@ -211,9 +211,6 @@ Comparative end-to-end numbers vs NATS JetStream and Redpanda live in
 
 ## What's missing (Wave 5 follow-up)
 
-- **Cluster-mode notify**: the Raft FSM apply path does not yet fire
-  `AppendNotify`, so followers' long-poll Fetch falls back to the
-  MaxWaitMs ceiling. Wiring the broker into the FSM closes that gap.
 - **TLS on vs off**.
 - **Compacted-topic** throughput (KV + Object store workloads).
 - **Multi-partition** consumer-group throughput (how linearly does

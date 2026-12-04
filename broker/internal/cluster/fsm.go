@@ -28,11 +28,39 @@ type FSM struct {
 	registry *topic.Registry
 
 	mu sync.RWMutex
+	// notifier wakes long-poll Fetch waiters when applyAppend commits
+	// a record. Set by SetAppendNotifier after the broker is wired up
+	// (chicken-and-egg: broker needs the cluster, cluster/FSM needs
+	// the broker). Nil-safe — no notification fires if unset.
+	notifier AppendNotifier
+}
+
+// AppendNotifier is implemented by the broker. The FSM calls
+// NotifyAppend on every successful applyAppend so long-poll Fetch
+// waiters on followers (and leaders, redundantly) wake up on record
+// arrival.
+type AppendNotifier interface {
+	NotifyAppend(p proto.PartitionRef)
 }
 
 // NewFSM returns an FSM bound to the given store and registry.
 func NewFSM(store storage.Store, registry *topic.Registry) *FSM {
 	return &FSM{store: store, registry: registry}
+}
+
+// SetAppendNotifier wires up the broker handle after FSM
+// construction. Called from embed.go once broker.New has returned.
+// Calling with nil clears the notifier.
+func (f *FSM) SetAppendNotifier(n AppendNotifier) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.notifier = n
+}
+
+func (f *FSM) loadNotifier() AppendNotifier {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	return f.notifier
 }
 
 // Apply implements raft.FSM. It is invoked on every node once a Raft log
@@ -97,6 +125,13 @@ func (f *FSM) applyAppend(body []byte) any {
 	off, err := f.store.Append(context.Background(), pref, cmd.Record)
 	if err != nil {
 		return err
+	}
+	// Wake long-poll Fetch waiters on this node. The caller (Raft)
+	// has already sequenced this apply after any prior one on the
+	// same partition, so firing here is race-free even on followers
+	// running Apply concurrently with their own Fetch handlers.
+	if n := f.loadNotifier(); n != nil {
+		n.NotifyAppend(pref)
 	}
 	return off
 }

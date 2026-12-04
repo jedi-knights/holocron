@@ -182,6 +182,21 @@ func (b *Broker) Groups() *groups.Manager { return b.groups }
 // general-purpose storage interface.
 func (b *Broker) Store() storage.Store { return b.store }
 
+// NotifyAppend fires the append-notify primitive for p without
+// performing an append. The Raft FSM calls this after a successful
+// applyAppend so long-poll Fetch waiters on this node wake up on
+// records that landed via the replication path rather than via
+// Broker.Publish. Safe no-op when nothing is waiting.
+func (b *Broker) NotifyAppend(p proto.PartitionRef) {
+	ps := b.partitionState(p)
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+	if ps.notify != nil {
+		close(ps.notify)
+		ps.notify = nil
+	}
+}
+
 // AppendNotify returns a channel that closes when the next Publish
 // to p commits a record. It is the broker's wake-up primitive for
 // long-poll Fetch: cheaper than a 25 ms sleep loop, race-free when
@@ -204,11 +219,9 @@ func (b *Broker) Store() storage.Store { return b.store }
 // Each returned channel is good for exactly one fire; after it
 // closes, a subsequent AppendNotify returns a fresh channel.
 //
-// Cluster-mode caveat: Publishes that commit through the Raft FSM
-// (b.cluster != nil) do not currently fire the notification — the
-// FSM has no handle on partitionState. Followers' long-poll falls
-// back to the MaxWaitMs ceiling. Wiring notify into the FSM is a
-// follow-up.
+// Cluster mode: the Raft FSM calls Broker.NotifyAppend after every
+// successful applyAppend (wired in embed.NewDisk / NewMemory), so
+// followers wake on record arrival just like leaders.
 func (b *Broker) AppendNotify(p proto.PartitionRef) <-chan struct{} {
 	ps := b.partitionState(p)
 	ps.mu.Lock()

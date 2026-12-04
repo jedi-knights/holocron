@@ -241,8 +241,9 @@ func NewDisk(dir string, opts ...DiskOption) (*Broker, error) {
 		broker.WithDedupTopic(dedupTopic),
 	}
 	var cl *cluster.Cluster
+	var fsm *cluster.FSM
 	if cfg.cluster != nil {
-		fsm := cluster.NewFSM(store, registry)
+		fsm = cluster.NewFSM(store, registry)
 		peers := make([]cluster.Peer, 0, len(cfg.cluster.Peers))
 		// ClusterPeer is a type alias for cluster.Peer (line ~67), so
 		// the slice-to-slice copy is just an append on each element —
@@ -264,6 +265,12 @@ func NewDisk(dir string, opts ...DiskOption) (*Broker, error) {
 	}
 
 	core := broker.New(store, registry, brokerOpts...)
+	// Broker exists now — wire its NotifyAppend back into the FSM so
+	// Raft-applied appends wake long-poll Fetch waiters on this node
+	// (leader and followers both).
+	if fsm != nil {
+		fsm.SetAppendNotifier(core)
+	}
 	if err := hydrateDedupFromTopic(store, core); err != nil {
 		return nil, fmt.Errorf("hydrate dedup: %w", err)
 	}

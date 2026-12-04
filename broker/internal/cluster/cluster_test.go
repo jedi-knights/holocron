@@ -14,6 +14,7 @@ import (
 	"math/big"
 	"net"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -493,5 +494,115 @@ func TestCluster_TLSTransport_BootstrapsWithTLS(t *testing.T) {
 	}
 	if _, err := registry.PartitionsFor("events"); err != nil {
 		t.Errorf("topic missing after TLS Apply: %v", err)
+	}
+}
+
+// recordingNotifier is a minimal AppendNotifier fake for the FSM
+// tests. Thread-safe so a follower-style apply from another goroutine
+// can be observed without racing the test's reads.
+type recordingNotifier struct {
+	mu    sync.Mutex
+	calls []proto.PartitionRef
+}
+
+func (r *recordingNotifier) NotifyAppend(p proto.PartitionRef) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.calls = append(r.calls, p)
+}
+
+func (r *recordingNotifier) snapshot() []proto.PartitionRef {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([]proto.PartitionRef, len(r.calls))
+	copy(out, r.calls)
+	return out
+}
+
+// TestFSM_AppendNotifierFiresOnSuccessfulApply proves the FSM wakes
+// long-poll Fetch waiters on every successful applyAppend — the
+// cluster-mode counterpart to Broker.Publish's local notify path.
+// Without this, followers' long-poll Fetch falls back to the
+// MaxWaitMs ceiling even though records have actually landed.
+func TestFSM_AppendNotifierFiresOnSuccessfulApply(t *testing.T) {
+	store := storage.NewMemoryStore()
+	reg := topic.NewRegistry()
+	fsm := NewFSM(store, reg)
+	notifier := &recordingNotifier{}
+	fsm.SetAppendNotifier(notifier)
+
+	if r := fsm.Apply(&raft.Log{
+		Data: EncodeCreateTopic(CreateTopicCommand{Name: "events", PartitionCount: 1}),
+	}); r != nil {
+		if err, ok := r.(error); ok {
+			t.Fatal(err)
+		}
+	}
+	// A CreateTopic apply must NOT fire the notifier — it's not a
+	// record append.
+	if got := notifier.snapshot(); len(got) != 0 {
+		t.Fatalf("CreateTopic fired notifier: got %d calls", len(got))
+	}
+
+	pref := proto.PartitionRef{Topic: "events", Index: 0}
+	for i := 0; i < 3; i++ {
+		if r := fsm.Apply(&raft.Log{
+			Data: EncodeAppend(AppendCommand{
+				Topic: "events", Partition: 0, Offset: OffsetUnstamped,
+				Record: proto.Record{Value: []byte{byte(i)}},
+			}),
+		}); r != nil {
+			if err, ok := r.(error); ok {
+				t.Fatalf("apply %d: %v", i, err)
+			}
+		}
+	}
+	got := notifier.snapshot()
+	if len(got) != 3 {
+		t.Fatalf("got %d notifier calls, want 3", len(got))
+	}
+	for i, p := range got {
+		if p != pref {
+			t.Errorf("call %d: got %v, want %v", i, p, pref)
+		}
+	}
+}
+
+// TestFSM_AppendNotifierSkipsDedupedApplies proves the notifier does
+// NOT fire when applyAppend's dedup guard skips the append — no
+// record landed, so there's nothing for a long-poll waiter to see.
+func TestFSM_AppendNotifierSkipsDedupedApplies(t *testing.T) {
+	store := storage.NewMemoryStore()
+	reg := topic.NewRegistry()
+	fsm := NewFSM(store, reg)
+	notifier := &recordingNotifier{}
+	fsm.SetAppendNotifier(notifier)
+
+	if r := fsm.Apply(&raft.Log{
+		Data: EncodeCreateTopic(CreateTopicCommand{Name: "events", PartitionCount: 1}),
+	}); r != nil {
+		if err, ok := r.(error); ok {
+			t.Fatal(err)
+		}
+	}
+	pref := proto.PartitionRef{Topic: "events", Index: 0}
+	// Pre-seed offsets 0..2 so dedup guard skips Offset=1.
+	for i := 0; i < 3; i++ {
+		if _, err := store.Append(context.Background(), pref, proto.Record{Value: []byte{byte(i)}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if r := fsm.Apply(&raft.Log{
+		Data: EncodeAppend(AppendCommand{
+			Topic: "events", Partition: 0, Offset: 1,
+			Record: proto.Record{Value: []byte("dup")},
+		}),
+	}); r != nil {
+		if err, ok := r.(error); ok {
+			t.Fatalf("dup apply errored: %v", err)
+		}
+	}
+	if got := notifier.snapshot(); len(got) != 0 {
+		t.Fatalf("deduped apply fired notifier: got %d calls", len(got))
 	}
 }
