@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.25.0 (2026-12-04)
+
+### Features
+
+- **sdk:** Producer.Close drains in-flight flush goroutines (04d4067)
+
 ## 0.24.0 (2026-12-04)
 
 ### Features
