@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.28.0 (2026-12-04)
+
+### Features
+
+- **sdk/net:** pipelined conn.call demuxed by reqID (9c1ddd1)
+
 ## 0.27.0 (2026-12-04)
 
 ### Features
