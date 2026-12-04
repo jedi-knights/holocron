@@ -4,5 +4,17 @@
 # go.work and would try to release each as `broker/v0.1.0`,
 # `cli/v0.1.0`, etc. — those per-module tags do not match
 # goreleaser.yml's `v*.*.*` trigger and produce no artifacts.
+#
+# `release_mode: repo` alone is not enough: the tool's WorkspaceDiscoverer
+# runs unconditionally and finds the eight go.work modules, then
+# planRepo uses projects[0] (broker) and its tag prefix. The
+# ConfiguredDiscoverer wins over WorkspaceDiscoverer on first-match
+# semantics, so defining one explicit project with an empty
+# tag_prefix is what actually produces unprefixed `v0.1.0` tags.
 release_mode: repo
 tag_format: "v{{.Version}}"
+
+projects:
+  - name: holocron
+    path: .
+    tag_prefix: ""
