@@ -68,12 +68,29 @@ type Server struct {
 	conns                map[net.Conn]struct{}
 	closing              bool
 	wg                   sync.WaitGroup
-	verifier             auth.TokenVerifier      // produces a Principal at handshake; defaults to AnonymousVerifier
-	authorizer           auth.Authorizer         // gates per-op actions; defaults to AllowAllAuthorizer
-	produceQuotas        map[string]*tokenBucket // per-Principal-Subject produce limiter
-	fetchQuotas          map[string]*tokenBucket // per-Principal-Subject fetch limiter
-	accountProduceQuotas map[string]*tokenBucket // per-Principal-Account produce limiter
-	accountFetchQuotas   map[string]*tokenBucket // per-Principal-Account fetch limiter
+	verifier             auth.TokenVerifier       // produces a Principal at handshake; defaults to AnonymousVerifier
+	authorizer           auth.Authorizer          // gates per-op actions; defaults to AllowAllAuthorizer
+	produceQuotas        map[string]*tokenBucket  // per-Principal-Subject produce limiter
+	fetchQuotas          map[string]*tokenBucket  // per-Principal-Subject fetch limiter
+	accountProduceQuotas map[string]*tokenBucket  // per-Principal-Account produce limiter
+	accountFetchQuotas   map[string]*tokenBucket  // per-Principal-Account fetch limiter
+	accountLimits        map[string]AccountLimits // per-Principal-Account CreateTopic caps
+}
+
+// AccountLimits caps the resources a single tenant account can own.
+// Enforcement fires at CreateTopic — before the registry commits,
+// the server counts the caller account's existing topics and sums
+// their partitions, and rejects when the proposed create would push
+// either count past its cap. A zero field means unlimited on that
+// axis. Apply via SetAccountLimits (or embed.WithAccountLimits at
+// the Listen layer).
+type AccountLimits struct {
+	// MaxTopics caps the number of topics an account may own. Zero
+	// disables the topic-count limit.
+	MaxTopics int
+	// MaxPartitions caps the sum of PartitionCount across every topic
+	// an account owns. Zero disables the partition-sum limit.
+	MaxPartitions int
 }
 
 // Quota configures a per-API-key bandwidth limit. Produce quotas count
@@ -192,6 +209,69 @@ func (s *Server) accountLimiterFor(account string) *tokenBucket {
 		return nil
 	}
 	return s.accountProduceQuotas[account]
+}
+
+// SetAccountLimits installs per-account resource caps enforced at
+// CreateTopic. An empty map clears every limit. Existing topics are
+// not retro-pruned — limits only gate new creates.
+func (s *Server) SetAccountLimits(limits map[string]AccountLimits) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(limits) == 0 {
+		s.accountLimits = nil
+		return
+	}
+	s.accountLimits = make(map[string]AccountLimits, len(limits))
+	for k, v := range limits {
+		s.accountLimits[k] = v
+	}
+}
+
+// accountLimitFor returns the cap for the given account and whether
+// one applies. An empty account (operator / no-auth) is always
+// unlimited on this axis regardless of configuration.
+func (s *Server) accountLimitFor(account string) (AccountLimits, bool) {
+	if account == "" {
+		return AccountLimits{}, false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.accountLimits == nil {
+		return AccountLimits{}, false
+	}
+	lim, ok := s.accountLimits[account]
+	return lim, ok
+}
+
+// enforceAccountLimits rejects a CreateTopic when the proposed create
+// would push the account past its configured topic-count or
+// partition-sum cap. O(N) in total topic count — acceptable at
+// Wave-1 scale; if it bites, the registry can grow a per-account
+// counter and the walk goes away. Races between two concurrent
+// creates by the same account can both observe count=N-1 and both
+// proceed; registry-side duplicate-name detection catches the
+// collision, and a tenant racing their own quota is non-pathological.
+func (s *Server) enforceAccountLimits(account string, proposed int32) error {
+	lim, ok := s.accountLimitFor(account)
+	if !ok {
+		return nil
+	}
+	var count int
+	var partitionSum int32
+	for _, cfg := range s.core.Registry().List() {
+		if cfg.Account != account {
+			continue
+		}
+		count++
+		partitionSum += cfg.PartitionCount
+	}
+	if lim.MaxTopics > 0 && count+1 > lim.MaxTopics {
+		return fmt.Errorf("account topic limit exceeded: %d > %d", count+1, lim.MaxTopics)
+	}
+	if lim.MaxPartitions > 0 && int(partitionSum+proposed) > lim.MaxPartitions {
+		return fmt.Errorf("account partition limit exceeded: %d > %d", partitionSum+proposed, lim.MaxPartitions)
+	}
+	return nil
 }
 
 // accountFetchLimiterFor returns the fetch token bucket for the given
@@ -752,6 +832,9 @@ func (s *Server) handleCreateTopic(p auth.Principal, body []byte, w io.Writer) e
 		return proto.WriteErrorResponse(w, proto.OpCreateTopic, proto.StatusForbidden, err.Error())
 	}
 	if err := enforceAccountNamespace(p.Account, req.Name); err != nil {
+		return proto.WriteErrorResponse(w, proto.OpCreateTopic, proto.StatusForbidden, err.Error())
+	}
+	if err := s.enforceAccountLimits(p.Account, req.PartitionCount); err != nil {
 		return proto.WriteErrorResponse(w, proto.OpCreateTopic, proto.StatusForbidden, err.Error())
 	}
 	// Server-authoritative: the Principal's account claim owns the

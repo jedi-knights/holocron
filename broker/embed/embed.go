@@ -464,6 +464,7 @@ type listenOpts struct {
 	verifier      auth.TokenVerifier
 	quotas        map[string]server.Quota
 	accountQuotas map[string]server.Quota
+	accountLimits map[string]server.AccountLimits
 }
 
 // WithTLS wraps the broker's wire-protocol listener in TLS using the
@@ -526,6 +527,23 @@ func WithAccountQuotas(quotas map[string]Quota) ListenOption {
 	return func(o *listenOpts) { o.accountQuotas = quotas }
 }
 
+// AccountLimits is re-exported from the internal server package so
+// callers can build per-account resource caps without importing
+// internal/. A zero field means "unlimited on that axis."
+type AccountLimits = server.AccountLimits
+
+// WithAccountLimits caps how much capacity a tenant account can own.
+// Enforcement fires at CreateTopic: the server counts the caller
+// account's existing topics and sums their partitions, and rejects
+// the request with StatusForbidden when the proposed create would
+// push either count past its cap.
+//
+// Accounts absent from the map are unlimited. An empty account
+// (operator / no-auth) matches no entry and is unaffected.
+func WithAccountLimits(limits map[string]AccountLimits) ListenOption {
+	return func(o *listenOpts) { o.accountLimits = limits }
+}
+
 // Listen starts a network listener on addr (":9092", ":0", etc.) so
 // remote producers and consumers can connect. The listener runs until
 // the Broker is Closed. Returns the bound address — useful when addr
@@ -568,6 +586,9 @@ func (b *Broker) Listen(addr string, opts ...ListenOption) (string, error) {
 	}
 	if len(cfg.accountQuotas) > 0 {
 		srv.SetAccountQuotas(cfg.accountQuotas)
+	}
+	if len(cfg.accountLimits) > 0 {
+		srv.SetAccountLimits(cfg.accountLimits)
 	}
 	b.srv = srv
 	b.mu.Unlock()
