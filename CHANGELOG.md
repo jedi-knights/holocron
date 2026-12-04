@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.17.0 (2026-12-04)
+
+### Features
+
+- **bench:** comparative suite vs NATS JetStream (first snapshot) (1534eea)
+
 ## 0.16.0 (2026-12-04)
 
 ### Features
