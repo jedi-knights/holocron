@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.0 (2026-12-04)
+
+### Features
+
+- **server:** per-account retention-bytes cap at the sweeper (8b5d24a)
+
 ## 0.3.0 (2026-12-04)
 
 ### Features
