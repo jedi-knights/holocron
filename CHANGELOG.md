@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.24.0 (2026-12-04)
+
+### Features
+
+- **sdk:** cache partition count in Producer; close linger gap vs Redpanda (42c6b08)
+
 ## 0.23.0 (2026-12-04)
 
 ### Features
