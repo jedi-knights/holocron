@@ -12,7 +12,7 @@ import (
 func newTestManager(t *testing.T) (*kv.Manager, func()) {
 	t.Helper()
 	b := embed.NewMemory()
-	m := kv.New(b)
+	m := kv.New(b.Transport())
 	return m, func() { _ = b.Close() }
 }
 
@@ -90,7 +90,7 @@ func TestKV_Get_MaterializesFromExistingTopic(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	writer := kv.New(b)
+	writer := kv.New(b.Transport())
 	wb, err := writer.CreateBucket(ctx, "shared")
 	if err != nil {
 		t.Fatalf("writer CreateBucket: %v", err)
@@ -103,7 +103,7 @@ func TestKV_Get_MaterializesFromExistingTopic(t *testing.T) {
 	}
 
 	// Act: reader doesn't write; must see k from materialization.
-	reader := kv.New(b)
+	reader := kv.New(b.Transport())
 	rb, err := reader.OpenBucket(ctx, "shared")
 	if err != nil {
 		t.Fatalf("reader OpenBucket: %v", err)

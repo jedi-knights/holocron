@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"sync"
 
-	"github.com/jedi-knights/holocron/broker/embed"
 	"github.com/jedi-knights/holocron/proto"
 	"github.com/jedi-knights/holocron/sdk"
 )
@@ -16,16 +15,20 @@ import (
 // compacted topic "kv.config".
 const TopicPrefix = "kv."
 
-// Manager owns KV-bucket creation and lookup over an embedded broker.
-// It is cheap: the real work (the inproc Producer, the materialization
-// consumer) lives on each Bucket returned.
+// Manager owns KV-bucket creation and lookup over any sdk.Transport —
+// in-process via broker.Transport() or over the wire via sdk/net.Dial.
+// Manager itself is cheap: the real work (the Producer, the
+// materialization Consumer, the Watch goroutines) lives on each
+// Bucket returned.
 type Manager struct {
-	broker *embed.Broker
+	transport sdk.Transport
 }
 
-// New returns a Manager over the given embedded broker.
-func New(b *embed.Broker) *Manager {
-	return &Manager{broker: b}
+// New returns a Manager over the given Transport. Both inproc and
+// sdk/net transports satisfy the surface the Manager needs
+// (CreateTopic + Producer/Consumer wiring + HighWaterTransport).
+func New(t sdk.Transport) *Manager {
+	return &Manager{transport: t}
 }
 
 // BucketOption configures bucket creation.
@@ -51,12 +54,12 @@ func (m *Manager) CreateBucket(ctx context.Context, name string, opts ...BucketO
 		o(&cfg)
 	}
 	topic := TopicPrefix + name
-	err := m.broker.CreateTopic(embed.TopicSpec{
+	err := m.transport.CreateTopic(ctx, sdk.TopicSpec{
 		Name:           topic,
 		PartitionCount: cfg.partitionCount,
 		Compacted:      true,
 	})
-	if err != nil && !errors.Is(err, embed.ErrTopicExists) {
+	if err != nil && !errors.Is(err, sdk.ErrTopicExists) {
 		return nil, fmt.Errorf("kv: create bucket %q: %w", name, err)
 	}
 	return m.OpenBucket(ctx, name)
@@ -66,15 +69,14 @@ func (m *Manager) CreateBucket(ctx context.Context, name string, opts ...BucketO
 // not materialized until the first Get call.
 func (m *Manager) OpenBucket(_ context.Context, name string) (*Bucket, error) {
 	topic := TopicPrefix + name
-	tr := m.broker.Transport()
-	producer, err := sdk.NewProducer(tr)
+	producer, err := sdk.NewProducer(m.transport)
 	if err != nil {
 		return nil, fmt.Errorf("kv: new producer for %q: %w", name, err)
 	}
 	return &Bucket{
 		name:      name,
 		topic:     topic,
-		transport: tr,
+		transport: m.transport,
 		producer:  producer,
 		entries:   make(map[string]entry),
 	}, nil
