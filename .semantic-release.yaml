@@ -27,6 +27,15 @@ projects:
   - name: ""
     path: .
 
+# Persist the running changelog and version in-tree. semantic-release
+# writes CHANGELOG.md + VERSION, commits them with [skip ci], and pushes
+# back to main using the PAT configured in release.yml. The release.yml
+# trigger's `paths-ignore: [CHANGELOG.md, VERSION]` prevents that push
+# from re-firing Release in a loop.
+prepare:
+  changelog_file: CHANGELOG.md
+  version_file: VERSION
+
 # Let GoReleaser publish the GitHub Release (it already runs on the
 # v*.*.* tag push and produces the artifacts we want attached).
 # Semantic-release's own publish step was 404ing on the Releases API
