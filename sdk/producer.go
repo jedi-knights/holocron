@@ -123,6 +123,11 @@ type Producer struct {
 
 	mu     sync.Mutex
 	closed bool
+	// partitionCountCache memoizes transport.PartitionsFor per topic.
+	// Metadata RPCs are ~15 µs over loopback; without the cache every
+	// Send pays that cost. Partition count is immutable in the current
+	// broker, so once-ever caching is safe.
+	partitionCountCache map[string]int32
 	// Per-partition batchers. Allocated on first Send to that partition.
 	batchers map[proto.PartitionRef]*batcher
 	// idempSeqs tracks the next sequence number to stamp per
@@ -317,12 +322,13 @@ func NewProducer(t Transport, opts ...ProducerOption) (*Producer, error) {
 		return nil, errors.New("sdk: NewProducer requires a Transport")
 	}
 	p := &Producer{
-		transport:   t,
-		partitioner: &DefaultPartitioner{},
-		linger:      defaultLinger,
-		batchSize:   defaultBatchSize,
-		batchers:    make(map[proto.PartitionRef]*batcher),
-		idempSeqs:   make(map[proto.PartitionRef]uint64),
+		transport:           t,
+		partitioner:         &DefaultPartitioner{},
+		linger:              defaultLinger,
+		batchSize:           defaultBatchSize,
+		batchers:            make(map[proto.PartitionRef]*batcher),
+		partitionCountCache: make(map[string]int32),
+		idempSeqs:           make(map[proto.PartitionRef]uint64),
 	}
 	for _, opt := range opts {
 		opt(p)
@@ -722,12 +728,36 @@ func (p *Producer) Close() error {
 }
 
 func (p *Producer) route(ctx context.Context, topic string, r proto.Record) (proto.PartitionRef, error) {
-	n, err := p.transport.PartitionsFor(ctx, topic)
+	n, err := p.partitionCount(ctx, topic)
 	if err != nil {
 		return proto.PartitionRef{}, fmt.Errorf("sdk: partition count for %q: %w", topic, err)
 	}
 	idx := p.partitioner.Partition(r, n)
 	return proto.PartitionRef{Topic: topic, Index: idx}, nil
+}
+
+// partitionCount returns the topic's partition count, caching the
+// first result for the lifetime of the Producer. Without the cache,
+// every Send pays a full metadata RPC — ~15 µs over loopback — which
+// dominates the per-record cost on the linger path. Partition count
+// is immutable in the current broker; when it becomes mutable the
+// cache will need invalidation (e.g. on a broker-pushed metadata
+// epoch bump, or a per-topic TTL refresh).
+func (p *Producer) partitionCount(ctx context.Context, topic string) (int32, error) {
+	p.mu.Lock()
+	if n, ok := p.partitionCountCache[topic]; ok {
+		p.mu.Unlock()
+		return n, nil
+	}
+	p.mu.Unlock()
+	n, err := p.transport.PartitionsFor(ctx, topic)
+	if err != nil {
+		return 0, err
+	}
+	p.mu.Lock()
+	p.partitionCountCache[topic] = n
+	p.mu.Unlock()
+	return n, nil
 }
 
 func (p *Producer) checkOpen() error {
