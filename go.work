@@ -5,6 +5,7 @@ use (
 	./cli
 	./connect
 	./examples
+	./kv
 	./proto
 	./registry
 	./sdk

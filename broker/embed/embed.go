@@ -64,6 +64,13 @@ type Broker struct {
 // ClusterPeer re-exports cluster.Peer so callers don't import broker/internal.
 type ClusterPeer = cluster.Peer
 
+// ErrTopicExists is returned by CreateTopic when a topic with the
+// given name already exists. Re-exported from the internal topic
+// package so callers building idempotent create-or-use flows (the
+// kv module's CreateBucket, for example) can detect the case without
+// importing broker/internal.
+var ErrTopicExists = topic.ErrTopicExists
+
 // ClusterConfig configures multi-node cluster mode.
 type ClusterConfig struct {
 	NodeID        string        // unique per node
