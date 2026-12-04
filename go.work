@@ -9,6 +9,7 @@ use (
 	./object
 	./proto
 	./registry
+	./scripts/wire-capture
 	./sdk
 	./streams
 )

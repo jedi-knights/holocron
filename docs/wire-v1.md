@@ -1,0 +1,251 @@
+# Holocron wire protocol — v1
+
+This is the contract between a Holocron broker and any client that
+speaks the wire (the Go SDK in `sdk/net`, the planned
+[holocron-python](https://github.com/jedi-knights/holocron-python)
+client, the planned TypeScript client, and anything else).
+
+> **v1 freezes the shape below.** Later work may add trailing fields
+> to any request/response and add new opcodes/status codes from the
+> reserved ranges, but no field moves, no byte value is recycled,
+> and no existing semantic changes.
+
+Byte-level examples for every type live in
+[`wire-v1-examples.md`](wire-v1-examples.md) and can be regenerated
+from the authoritative Go encoders with:
+
+```
+go run ./scripts/wire-capture > docs/wire-v1-examples.md
+```
+
+If an SDK's encoder output disagrees with that file, one side is
+wrong. The Go file is the reference.
+
+---
+
+## Transport
+
+TCP, big-endian wire byte order. Clients connect, perform the
+handshake (§Handshake), then send framed requests and receive framed
+responses on the same connection. One connection is one logical
+session.
+
+TLS is optional; when enabled on the broker, the entire bytestream
+is wrapped — the wire format inside the TLS tunnel is unchanged.
+
+## Framing
+
+Every request and every response is one frame:
+
+```
++--------+---------------------+--------------+
+| opcode |  body length (u32)  |  body bytes  |
+|  u8    |   big-endian        |  (0..2^32-1) |
++--------+---------------------+--------------+
+```
+
+| Field | Width | Notes |
+|---|---|---|
+| `opcode` | 1 byte | See §Opcodes. Responses echo the request opcode. |
+| `body length` | 4 bytes, big-endian | Byte count of the body that follows. |
+| `body` | length bytes | Shape depends on opcode. §Requests / §Responses. |
+
+Clients and brokers MUST reject frames whose declared length exceeds
+their configured maximum (default 32 MiB) without consuming the
+body.
+
+## Handshake
+
+Immediately after TCP accept, the client sends `OpHandshake` and
+waits for the response before any other request. The broker reads
+the handshake, validates the version and credential, and replies
+with `OpHandshake + status`.
+
+### HandshakeRequest body
+
+```
++---------+---------+----------+----------+------------------+
+| version | kind    | cred len | cred ... | (trailing bytes) |
+|  u8     |  u8     |  u32     | bytes    | ignored for v1   |
++---------+---------+----------+----------+------------------+
+```
+
+- `version` = the client's `WireVersion`. The broker compares
+  against its own; on mismatch the handshake reply is
+  `StatusVersionMismatch` and the connection closes.
+- `kind` = `CredentialKind`:
+  - `0x00` — None (anonymous; allowed only when the broker is
+    unauthenticated or has `WithAnonymousAllowed`).
+  - `0x01` — API key (opaque bytes).
+  - `0x02` — JWT (opaque bytes; Ed25519-signed per `auth.md`).
+- `cred len`+`cred` = the credential's byte-length prefix and bytes.
+
+Clients that support only v1 MUST set `version = 10` (the
+WireVersion underlying v1) and MUST send a `kind` byte even for
+anonymous. Older pre-v10 handshakes with no credential field are
+rejected.
+
+### HandshakeResponse body
+
+```
++---------+---------+
+| status  | message |
+|  u8     | (u16-len string, UTF-8, may be empty) |
++---------+---------+
+```
+
+`status = StatusOK` means the handshake is complete. Any other
+status means the connection is terminating after this frame.
+
+## Opcodes
+
+v1 freezes the following byte-value mapping. **Never reuse a
+retired opcode value**: if an operation is deprecated and removed,
+its byte stays reserved forever.
+
+| Byte | Opcode | Description |
+|---|---|---|
+| `0x01` | `OpProduce` | Append one record to a partition. |
+| `0x02` | `OpFetch` | Bounded synchronous read from a partition. |
+| `0x03` | `OpMetadata` | Topic metadata (partition count). |
+| `0x04` | `OpCreateTopic` | Register a new topic. |
+| `0x05` | `OpCommit` | Commit a consumer-group offset. |
+| `0x06` | `OpHandshake` | Connection handshake (first frame on a session). |
+| `0x07` | `OpJoinGroup` | Join a consumer group, receive partition assignment. |
+| `0x08` | `OpHeartbeat` | Report liveness; optional long-poll for rebalance signal. |
+| `0x09` | `OpLeaveGroup` | Deregister from a consumer group. |
+| `0x0A` | `OpSync` | Request durable persistence of buffered writes. |
+| `0x0B` | `OpProduceBatch` | Append many records in one round trip. |
+| `0x0C` | `OpHighWater` | Partition high-water offset. |
+| `0x0D` | `OpClusterMembers` | Raft cluster membership. |
+| `0x0E` | `OpAddVoter` | Add a Raft voter (admin). |
+| `0x0F` | `OpRemoveVoter` | Remove a Raft voter (admin). |
+| `0x10` | `OpListSegments` | Segment manifest for a partition (snapshot transfer). |
+| `0x11` | `OpFetchSegmentChunk` | Byte-range read from a specific segment file. |
+| `0x12` | `OpDeleteTopic` | Remove a topic (admin). |
+| `0x13` | `OpListTopics` | Enumerate every TopicConfig. |
+| `0x14` | `OpListGroups` | Enumerate consumer groups. |
+| `0x15` | `OpDescribeGroup` | Per-member partition assignments for one group. |
+| `0x16` | `OpClusterStatus` | Leader ID and address (admin). |
+| `0x17` | `OpUpdateTopicConfig` | Change retention / segment bytes on an existing topic. |
+| `0x18` | `OpListGroupOffsets` | Per-partition committed offsets for one group. |
+| `0x19` | `OpDeleteGroup` | Drop a consumer group (admin). |
+
+New v1-era opcodes allocate from `0x1A` upward. v1 clients that
+receive an unknown response opcode MUST close the connection — the
+server broke the contract.
+
+## Status codes
+
+The first byte of every response body is a `Status`. v1 freezes:
+
+| Byte | Status |
+|---|---|
+| `0x00` | `StatusOK` |
+| `0x10` | `StatusUnknownTopic` |
+| `0x11` | `StatusInvalidPartition` |
+| `0x12` | `StatusInvalidRequest` |
+| `0x13` | `StatusTopicExists` |
+| `0x20` | `StatusVersionMismatch` |
+| `0x30` | `StatusUnknownMember` |
+| `0x31` | `StatusRebalanceNeeded` |
+| `0x40` | `StatusNotLeader` |
+| `0x50` | `StatusUnauthorized` |
+| `0x51` | `StatusForbidden` |
+| `0x60` | `StatusRateLimited` |
+| `0xFF` | `StatusInternal` |
+
+New v1-era status codes allocate above `0xA0`. Clients MUST
+surface unknown codes as a generic error (don't crash) carrying the
+raw byte so the operator can see what the server reported.
+
+## Request / response bodies
+
+The byte layout of every request and response type is defined by the
+`Encode`/`Decode` pair in `proto/wire.go`. The canonical byte dump
+for a representative value of each type is in
+[`wire-v1-examples.md`](wire-v1-examples.md). SDK authors should
+implement their decoder/encoder against those examples.
+
+Here, we specify only the **contract rules**, not the layout:
+
+1. **Append-only trailing fields.** A later broker revision may
+   append fields to any request or response body. v1 decoders MUST
+   read the known prefix and ignore any trailing bytes. v1 encoders
+   MUST NOT append fields unknown to v1 — those are reserved for
+   later revisions.
+2. **No field reorders, no renames, no semantic changes.** Within
+   v1, no byte moves. If a field's meaning changes, it needs a new
+   opcode.
+3. **Length-prefixed byte strings.** All opaque-bytes fields
+   (`Credential`, `Record.Key`, `Record.Value`, header values, etc.)
+   use a `u32` big-endian length followed by that many bytes.
+4. **UTF-8 strings** use the same `u32`-length-prefix shape. The
+   broker does not validate UTF-8; non-UTF-8 bytes round-trip.
+5. **Integers** are big-endian, fixed-width.
+6. **Records** carry `Headers`: a `u32` count followed by `(key_str,
+   value_bytes)` pairs. Headers are opaque to the broker.
+
+## Reserved header keys
+
+The `holocron.*` prefix on `Record.Headers` keys is reserved for
+broker-internal metadata. v1 clients MUST NOT set these keys on
+outbound records (the broker will interpret them); the broker may
+set them on records it returns.
+
+| Key | Meaning |
+|---|---|
+| `holocron.producer.id` | Producer instance ID (idempotent production). |
+| `holocron.producer.seq` | Per-partition monotonic sequence (big-endian u64). |
+| `holocron.object.kind` | Object store record kind (`meta`/`chunk`). |
+
+Any other key is user-defined and round-trips untouched.
+
+## Extension policy
+
+The following may change in a v1-compatible way:
+
+- **Add a new field at the end of a request/response.** v1 decoders
+  ignore it; new clients/brokers see it.
+- **Add a new opcode** from the reserved range (`0x1A` upward).
+- **Add a new status code** from the reserved range (`0xA0`
+  upward).
+- **Add a new credential kind** (allocate the next `CredentialKind`
+  byte).
+- **Add a new reserved `holocron.*` header key.**
+
+The following break v1 and require v2:
+
+- Inserting a field in the middle of a body.
+- Removing or renaming any field.
+- Changing a field's width, endianness, or semantics.
+- Recycling a retired opcode or status code.
+
+## Negotiating future revisions
+
+v1 does **not** specify in-band negotiation. The handshake already
+carries `WireVersion`; a broker and client that disagree reject the
+session with `StatusVersionMismatch`. v2, if and when it ships, will
+either:
+
+- bump `StableAPIVersion`, and SDKs built against v1 refuse to
+  connect, or
+- introduce a capability-advertisement step in the handshake so
+  v1 and v2 clients can share one broker.
+
+Either way, v1 clients continue to work against v1 brokers
+indefinitely. The point of freezing v1 is that an SDK author writing
+a decoder today can trust these bytes to still be these bytes in
+five years.
+
+## Validating an implementation
+
+An SDK author validating a new implementation should:
+
+1. Re-run `go run ./scripts/wire-capture` and diff against
+   `wire-v1-examples.md`. If the hex changes without a documented
+   extension, the Go side has drifted from the spec.
+2. Run their own encode-then-decode-with-trailing-garbage test for
+   every type, mirroring `proto/extensibility_test.go`.
+3. Open-session handshake against a real broker with
+   `WireVersion = 10`, `StableAPIVersion = 1`.
