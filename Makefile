@@ -61,3 +61,10 @@ bench:
 
 bench-json:
 	cd bench && $(GO) test -bench=. -benchtime=5s -benchmem -run=^$$ -json ./...
+
+# Comparative bench against a running NATS JetStream broker. Requires
+# Docker — `scripts/start-nats.sh` spins up nats:2.10 -js on
+# 127.0.0.1:4222. The bench skips cleanly when no broker is reachable,
+# so running without the script-start is safe (just prints "skip").
+bench-vs-nats:
+	cd bench-nats && $(GO) test -bench=. -benchtime=5s -run=^$$ ./...
