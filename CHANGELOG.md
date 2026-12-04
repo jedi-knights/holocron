@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.6.0 (2026-12-04)
+
+### Features
+
+- **kv:** bucket API with Put/Get/Delete over a compacted topic (2fffc68)
+
 ## 0.5.0 (2026-12-04)
 
 ### Features
