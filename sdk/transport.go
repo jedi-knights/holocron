@@ -92,6 +92,15 @@ type Transport interface {
 	// create-or-use flows can detect the case with errors.Is.
 	CreateTopic(ctx context.Context, spec TopicSpec) error
 
+	// Fetch returns up to maxRecords records from p starting at
+	// fromOffset. Synchronous and bounded — unlike Subscribe it does
+	// not block for new writes and returns an empty slice when
+	// fromOffset is at or past the partition's HighWater. Used by
+	// callers that need cursor-based random-access reads (the
+	// object store's chunk-at-offset lookups are the motivating
+	// case).
+	Fetch(ctx context.Context, p proto.PartitionRef, fromOffset int64, maxRecords int32) ([]proto.Record, error)
+
 	Close() error
 }
 

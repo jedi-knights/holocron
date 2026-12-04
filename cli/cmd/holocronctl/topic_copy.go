@@ -165,5 +165,6 @@ type Transport interface {
 	LeaveGroup(ctx context.Context, group, memberID string) error
 	Sync(ctx context.Context, p proto.PartitionRef) error
 	CreateTopic(ctx context.Context, spec sdk.TopicSpec) error
+	Fetch(ctx context.Context, p proto.PartitionRef, fromOffset int64, maxRecords int32) ([]proto.Record, error)
 	Close() error
 }

@@ -245,6 +245,31 @@ func (t *Transport) subscribePump(ctx context.Context, p proto.PartitionRef, fro
 	}
 }
 
+// Fetch returns up to maxRecords records from p starting at fromOffset.
+// Synchronous — MaxWaitMs is zero so the broker returns whatever is
+// available immediately (no long-poll). Satisfies sdk.Transport.Fetch.
+func (t *Transport) Fetch(ctx context.Context, p proto.PartitionRef, fromOffset int64, maxRecords int32) ([]proto.Record, error) {
+	if maxRecords <= 0 {
+		return nil, nil
+	}
+	body, err := t.do(ctx, proto.OpFetch, proto.FetchRequest{
+		Topic:       p.Topic,
+		Partition:   p.Index,
+		FromOffset:  fromOffset,
+		MaxRecords:  maxRecords,
+		MaxWaitMs:   0,
+		AcceptCodec: proto.CodecLZ4,
+	}.Encode())
+	if err != nil {
+		return nil, err
+	}
+	resp, err := proto.DecodeFetchResponse(body)
+	if err != nil {
+		return nil, err
+	}
+	return resp.Records, nil
+}
+
 // Commit is a no-op through Stage 3 but still routes to the broker so
 // future stages can light it up without an SDK change.
 func (t *Transport) Commit(ctx context.Context, group string, p proto.PartitionRef, offset int64) error {
