@@ -699,13 +699,28 @@ func (b *Broker) runRetention(ctx context.Context, retention time.Duration, rete
 				}
 			}
 			if compactionEnabled {
-				if err := fs.Compact(); err != nil {
+				pred := b.topicCompactedPred()
+				if err := fs.CompactPartitions(pred); err != nil {
 					if !errors.Is(err, context.Canceled) {
 						_ = fmt.Errorf("compaction: %w", err)
 					}
 				}
 			}
 		}
+	}
+}
+
+// topicCompactedPred resolves whether a given partition's topic has
+// Compacted:true. Used by the retention sweeper to scope the
+// compaction pass to opted-in topics. Unknown topics (deleted
+// mid-tick) resolve to false — safe default.
+func (b *Broker) topicCompactedPred() func(proto.PartitionRef) bool {
+	return func(ref proto.PartitionRef) bool {
+		cfg, err := b.registry.Get(ref.Topic)
+		if err != nil {
+			return false
+		}
+		return cfg.Compacted
 	}
 }
 

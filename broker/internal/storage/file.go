@@ -182,6 +182,27 @@ func (s *FileStore) Compact() error {
 	return nil
 }
 
+// CompactPartitions runs log compaction on each open partition for
+// which pred returns true. Used by the broker's retention sweeper to
+// honor the per-topic Compacted flag.
+func (s *FileStore) CompactPartitions(pred func(proto.PartitionRef) bool) error {
+	s.mu.RLock()
+	logs := make(map[proto.PartitionRef]*log.PartitionLog, len(s.logs))
+	for ref, l := range s.logs {
+		logs[ref] = l
+	}
+	s.mu.RUnlock()
+	for ref, l := range logs {
+		if !pred(ref) {
+			continue
+		}
+		if err := l.Compact(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (s *FileStore) snapshotLogs() []*log.PartitionLog {
 	s.mu.RLock()
 	defer s.mu.RUnlock()

@@ -14,6 +14,13 @@ type TopicConfig struct {
 	RetentionMs    int64
 	SegmentBytes   int64
 	Account        string
+	// Compacted selects this topic for Kafka-style log compaction:
+	// the broker's compaction sweeper (when enabled via
+	// embed.WithCompaction) rewrites sealed segments to keep only
+	// the latest record per key. Tombstones (nil-value records)
+	// drop their key. The active segment is never compacted. Off
+	// by default.
+	Compacted bool
 }
 
 // PartitionRef identifies a partition within a topic. It is a stable address;

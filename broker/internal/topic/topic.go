@@ -25,6 +25,10 @@ type Spec struct {
 	RetentionMs    int64
 	SegmentBytes   int64
 	Account        string
+	// Compacted selects this topic for Kafka-style log compaction.
+	// See proto.TopicConfig.Compacted for the semantics. Off by
+	// default.
+	Compacted bool
 }
 
 // Sentinel errors for callers that need to distinguish failure modes.
@@ -95,6 +99,7 @@ func (r *Registry) Create(spec Spec) error {
 		RetentionMs:    spec.RetentionMs,
 		SegmentBytes:   spec.SegmentBytes,
 		Account:        spec.Account,
+		Compacted:      spec.Compacted,
 	}
 	if r.persist != nil {
 		return r.persist(snapshotLocked(r.topics))
