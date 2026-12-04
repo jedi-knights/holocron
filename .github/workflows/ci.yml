@@ -1,0 +1,96 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "CHANGELOG.md"
+      - "VERSION"
+      - "README.md"
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: broker/go.mod
+          cache: false
+
+      - name: Check LICENSE file
+        run: test -f LICENSE || (echo "::error::LICENSE file is missing" && exit 1)
+
+      # Workspace layout: the repo root is not a module, so `golangci-lint
+      # run` from here cannot resolve `./...`. Iterate the modules listed
+      # in the Makefile. `.golangci.yml` at the repo root configures the
+      # linter set (`govet` + `staticcheck`, matching `make lint`).
+      - name: Install golangci-lint
+        uses: golangci/golangci-lint-action@v9
+        with:
+          version: v2.11.4
+          install-mode: binary
+          args: --version
+
+      - name: Run golangci-lint per module
+        run: |
+          set -e
+          for m in proto sdk broker cli connect registry streams examples; do
+            echo "==> golangci-lint $m"
+            (cd $m && golangci-lint run ./...)
+          done
+
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: read
+      checks: write
+      pull-requests: write
+
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: broker/go.mod
+          cache: true
+
+      - name: Verify dependencies (per module)
+        run: |
+          set -e
+          for m in proto sdk broker cli connect registry streams examples; do
+            echo "==> go mod verify $m"
+            (cd $m && go mod verify)
+          done
+
+      - name: Vet (per module)
+        run: |
+          set -e
+          for m in proto sdk broker cli connect registry streams examples; do
+            echo "==> go vet $m"
+            (cd $m && go vet ./...)
+          done
+
+      - name: Build
+        run: make build
+
+      # Per-module test with -race. Workspace-level coverage merging is a
+      # follow-up — adding a per-module `-coverprofile=` and `gocovmerge`
+      # step would give one rollup number but requires wiring tooling
+      # neither the local dev loop nor `make test` uses today.
+      - name: Test
+        run: |
+          set -eo pipefail
+          for m in proto sdk broker cli connect registry streams examples; do
+            echo "==> test $m"
+            (cd $m && go test -race -count=1 ./...)
+          done

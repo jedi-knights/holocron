@@ -1,0 +1,86 @@
+version: 2
+
+project_name: holocron
+
+before:
+  hooks:
+    # Workspace layout: `go mod download` from the root is a no-op because
+    # the root is not itself a module. Iterate per-module instead.
+    - sh -c 'for m in proto sdk broker cli connect registry streams examples; do (cd $m && go mod download); done'
+
+builds:
+  - id: holocrond
+    main: ./broker/cmd/holocrond
+    binary: holocrond
+    dir: .
+    env:
+      - CGO_ENABLED=0
+    goos:
+      - linux
+      - darwin
+      - windows
+    goarch:
+      - amd64
+      - arm64
+    ignore:
+      # Windows arm64 has no meaningful demand for a broker daemon.
+      - goos: windows
+        goarch: arm64
+    ldflags:
+      - -s -w -X main.version={{.Version}}
+    flags:
+      - -trimpath
+
+  - id: holocronctl
+    main: ./cli/cmd/holocronctl
+    binary: holocronctl
+    dir: .
+    env:
+      - CGO_ENABLED=0
+    goos:
+      - linux
+      - darwin
+      - windows
+    goarch:
+      - amd64
+      - arm64
+    ignore:
+      - goos: windows
+        goarch: arm64
+    ldflags:
+      - -s -w -X main.version={{.Version}}
+    flags:
+      - -trimpath
+
+archives:
+  - id: holocron
+    ids: [holocrond, holocronctl]
+    # holocron_0.1.0_linux_amd64.tar.gz — one archive per OS/arch
+    # carries both binaries, which matches how an operator installs the
+    # broker and the CLI together.
+    name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    formats: [tar.gz]
+    format_overrides:
+      - goos: windows
+        formats: [zip]
+    files:
+      - README.md
+      - LICENSE
+
+checksum:
+  name_template: checksums.txt
+  algorithm: sha256
+
+# Changelog is managed by go-semantic-release (CHANGELOG.md).
+# GoReleaser's built-in changelog is disabled to avoid duplication.
+changelog:
+  disable: true
+
+release:
+  github:
+    owner: jedi-knights
+    name: holocron
+  draft: false
+  # Pre-alpha per CLAUDE.md: v0.x.y tags are auto-marked prerelease.
+  prerelease: auto
+  name_template: "v{{.Version}}"
