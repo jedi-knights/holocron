@@ -1,16 +1,31 @@
-// Command wire-capture emits one hex-dump block per wire type into
-// docs/wire-v1-examples.md so SDK authors can cross-check their
-// encoders against the canonical byte layout. Regenerate with:
+// Command wire-capture emits canonical representations of every
+// wire-v1 request/response type for SDK authors to cross-check
+// against.
 //
-//	go run ./scripts/wire-capture > docs/wire-v1-examples.md
+// Two formats, selected with --format:
 //
-// Hex dumps are produced from the Encode functions in the proto
-// package — if the encoding ever changes, the generated file's diff
-// shows exactly which bytes moved.
+//	--format=markdown (default) — docs/wire-v1-examples.md
+//	    Human-readable prose + hex dumps per type.
+//
+//	--format=json — docs/wire-v1-fixtures.json
+//	    Machine-readable fixtures for SDK test suites. Each entry
+//	    pairs the struct (as a JSON map, with []byte fields base64-
+//	    encoded under a _b64 suffix) with the hex of its encoded
+//	    bytes. Field keys use Go struct names so cross-referencing
+//	    proto/wire.go is direct.
+//
+// Regenerate both (CI drift check runs this and compares against the
+// committed files):
+//
+//	go run ./scripts/wire-capture --format=markdown > docs/wire-v1-examples.md
+//	go run ./scripts/wire-capture --format=json     > docs/wire-v1-fixtures.json
 package main
 
 import (
+	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
+	"flag"
 	"fmt"
 	"io"
 	"os"
@@ -20,21 +35,44 @@ import (
 )
 
 type example struct {
-	name  string
-	about string
-	bytes []byte
+	name   string
+	about  string
+	bytes  []byte
+	fields map[string]any // JSON-friendly view of the source struct
 }
 
 func main() {
-	examples := []example{
+	format := flag.String("format", "markdown", "output format: markdown | json")
+	flag.Parse()
+
+	examples := buildExamples()
+
+	switch *format {
+	case "markdown":
+		writeMarkdown(os.Stdout, examples)
+	case "json":
+		writeJSON(os.Stdout, examples)
+	default:
+		fmt.Fprintf(os.Stderr, "unknown format %q (want markdown|json)\n", *format)
+		os.Exit(2)
+	}
+}
+
+func buildExamples() []example {
+	return []example{
 		{
-			name:  "HandshakeRequest (API key)",
+			name:  "HandshakeRequest",
 			about: "Client identifies itself with an API-key credential at connection open.",
 			bytes: proto.HandshakeRequest{
 				Version:        proto.WireVersion,
 				CredentialKind: proto.CredentialAPIKey,
 				Credential:     []byte("example-api-key"),
 			}.Encode(),
+			fields: map[string]any{
+				"Version":        int(proto.WireVersion),
+				"CredentialKind": int(proto.CredentialAPIKey),
+				"Credential_b64": base64.StdEncoding.EncodeToString([]byte("example-api-key")),
+			},
 		},
 		{
 			name:  "ProduceRequest",
@@ -42,16 +80,27 @@ func main() {
 			bytes: proto.ProduceRequest{
 				Topic:     "events",
 				Partition: 0,
-				Record: proto.Record{
-					Key:   []byte("k"),
-					Value: []byte("hello"),
-				},
+				Record:    proto.Record{Key: []byte("k"), Value: []byte("hello")},
 			}.Encode(),
+			fields: map[string]any{
+				"Topic":     "events",
+				"Partition": 0,
+				"Record": map[string]any{
+					"Offset":     0,
+					"Timestamp":  0,
+					"Key_b64":    base64.StdEncoding.EncodeToString([]byte("k")),
+					"Value_b64":  base64.StdEncoding.EncodeToString([]byte("hello")),
+					"HeaderKeys": []any{}, // placeholder — no headers in this example
+				},
+			},
 		},
 		{
 			name:  "ProduceResponse",
 			about: "Broker acknowledges offset 42.",
 			bytes: proto.ProduceResponse{Offset: 42}.Encode(),
+			fields: map[string]any{
+				"Offset": 42,
+			},
 		},
 		{
 			name:  "FetchRequest",
@@ -64,6 +113,14 @@ func main() {
 				MaxWaitMs:   500,
 				AcceptCodec: proto.CodecLZ4,
 			}.Encode(),
+			fields: map[string]any{
+				"Topic":       "events",
+				"Partition":   0,
+				"FromOffset":  100,
+				"MaxRecords":  32,
+				"MaxWaitMs":   500,
+				"AcceptCodec": int(proto.CodecLZ4),
+			},
 		},
 		{
 			name:  "CreateTopicRequest",
@@ -75,45 +132,67 @@ func main() {
 				SegmentBytes:   4096,
 				Compacted:      true,
 			}.Encode(),
+			fields: map[string]any{
+				"Name":           "kv.config",
+				"PartitionCount": 4,
+				"RetentionMs":    0,
+				"SegmentBytes":   4096,
+				"Compacted":      true,
+			},
 		},
 		{
 			name:  "HighWaterRequest",
 			about: "Ask for the next-to-append offset of topic \"events\", partition 2.",
 			bytes: proto.HighWaterRequest{Topic: "events", Partition: 2}.Encode(),
+			fields: map[string]any{
+				"Topic":     "events",
+				"Partition": 2,
+			},
 		},
 		{
 			name:  "HighWaterResponse",
 			about: "Broker reports high-water = 1000.",
 			bytes: proto.HighWaterResponse{HighWater: 1000}.Encode(),
+			fields: map[string]any{
+				"HighWater": 1000,
+			},
 		},
 		{
 			name:  "MetadataRequest",
 			about: "Ask for partition count of topic \"events\".",
 			bytes: proto.MetadataRequest{Topic: "events"}.Encode(),
+			fields: map[string]any{
+				"Topic": "events",
+			},
 		},
 		{
 			name:  "MetadataResponse",
 			about: "Broker reports partition count = 8.",
 			bytes: proto.MetadataResponse{PartitionCount: 8}.Encode(),
+			fields: map[string]any{
+				"PartitionCount": 8,
+			},
 		},
 	}
-
-	write(os.Stdout, examples)
 }
 
-func write(w io.Writer, examples []example) {
+func writeMarkdown(w io.Writer, examples []example) {
 	fmt.Fprintln(w, "# Wire v1 — byte-level examples")
 	fmt.Fprintln(w)
 	fmt.Fprintf(w, "Generated from `scripts/wire-capture/main.go` against `proto.StableAPIVersion = %d`,\n", proto.StableAPIVersion)
 	fmt.Fprintf(w, "`proto.WireVersion = %d`. Regenerate with:\n", proto.WireVersion)
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "```")
-	fmt.Fprintln(w, "go run ./scripts/wire-capture > docs/wire-v1-examples.md")
+	fmt.Fprintln(w, "go run ./scripts/wire-capture --format=markdown > docs/wire-v1-examples.md")
 	fmt.Fprintln(w, "```")
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "Each block shows the Encode output of a canonical instance of the")
 	fmt.Fprintln(w, "named type. SDK authors can cross-check their own encoders against")
 	fmt.Fprintln(w, "these bytes; if the hex diverges, one side is wrong.")
+	fmt.Fprintln(w)
+	fmt.Fprintln(w, "A machine-readable version of the same data (JSON struct pairs + hex)")
+	fmt.Fprintln(w, "lives in [`wire-v1-fixtures.json`](wire-v1-fixtures.json) — load that")
+	fmt.Fprintln(w, "in an SDK test suite rather than parsing these dumps.")
 	fmt.Fprintln(w)
 
 	for _, ex := range examples {
@@ -126,5 +205,38 @@ func write(w io.Writer, examples []example) {
 		fmt.Fprintln(w)
 		fmt.Fprintln(w, "```")
 		fmt.Fprintln(w)
+	}
+}
+
+func writeJSON(w io.Writer, examples []example) {
+	type entry struct {
+		Name   string         `json:"name"`
+		About  string         `json:"about"`
+		Struct map[string]any `json:"struct"`
+		Hex    string         `json:"hex"`
+	}
+	type doc struct {
+		StableAPIVersion int     `json:"stable_api_version"`
+		WireVersion      int     `json:"wire_version"`
+		Entries          []entry `json:"entries"`
+	}
+	out := doc{
+		StableAPIVersion: int(proto.StableAPIVersion),
+		WireVersion:      int(proto.WireVersion),
+		Entries:          make([]entry, 0, len(examples)),
+	}
+	for _, ex := range examples {
+		out.Entries = append(out.Entries, entry{
+			Name:   ex.name,
+			About:  ex.about,
+			Struct: ex.fields,
+			Hex:    hex.EncodeToString(ex.bytes),
+		})
+	}
+	enc := json.NewEncoder(w)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(out); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
 	}
 }

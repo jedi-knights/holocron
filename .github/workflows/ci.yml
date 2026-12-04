@@ -38,7 +38,7 @@ jobs:
       - name: Run golangci-lint per module
         run: |
           set -e
-          for m in proto sdk broker cli connect registry streams examples; do
+          for m in proto sdk broker cli connect kv object registry streams examples; do
             echo "==> golangci-lint $m"
             (cd $m && golangci-lint run ./...)
           done
@@ -63,7 +63,7 @@ jobs:
       - name: Verify dependencies (per module)
         run: |
           set -e
-          for m in proto sdk broker cli connect registry streams examples; do
+          for m in proto sdk broker cli connect kv object registry streams examples; do
             echo "==> go mod verify $m"
             (cd $m && go mod verify)
           done
@@ -71,7 +71,7 @@ jobs:
       - name: Vet (per module)
         run: |
           set -e
-          for m in proto sdk broker cli connect registry streams examples; do
+          for m in proto sdk broker cli connect kv object registry streams examples; do
             echo "==> go vet $m"
             (cd $m && go vet ./...)
           done
@@ -86,7 +86,39 @@ jobs:
       - name: Test
         run: |
           set -eo pipefail
-          for m in proto sdk broker cli connect registry streams examples; do
+          for m in proto sdk broker cli connect kv object registry streams examples; do
             echo "==> test $m"
             (cd $m && go test -race -count=1 ./...)
           done
+
+  wire-fixtures:
+    name: Wire fixtures
+    runs-on: ubuntu-latest
+    # Drift detector for docs/wire-v1-examples.md and
+    # docs/wire-v1-fixtures.json. Both are generated from proto's
+    # Encode functions; if an encoder changes without regenerating the
+    # files, the fixtures silently drift and SDK test suites built
+    # against them would start failing. Regenerate and fail the job on
+    # any diff — forces the PR author to commit the regenerated files.
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: broker/go.mod
+          cache: true
+
+      - name: Regenerate fixtures
+        run: |
+          go run ./scripts/wire-capture --format=markdown > docs/wire-v1-examples.md
+          go run ./scripts/wire-capture --format=json     > docs/wire-v1-fixtures.json
+
+      - name: Assert no drift
+        run: |
+          if ! git diff --quiet docs/wire-v1-examples.md docs/wire-v1-fixtures.json; then
+            echo "::error::Wire fixtures drifted from the Go encoders. Regenerate locally and commit:"
+            echo "  go run ./scripts/wire-capture --format=markdown > docs/wire-v1-examples.md"
+            echo "  go run ./scripts/wire-capture --format=json     > docs/wire-v1-fixtures.json"
+            git --no-pager diff docs/wire-v1-examples.md docs/wire-v1-fixtures.json
+            exit 1
+          fi
