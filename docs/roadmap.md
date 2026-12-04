@@ -32,7 +32,7 @@ Without these, no real production user can deploy Holocron. This wave is the gat
 NATS JetStream's KV and Object store are heavily used in practice; closing this gap removes the most common reason a team picks JetStream over a Kafka-shaped log.
 
 - [x] **KV store** built on a compacted holocron topic, with the same get/put/watch shape JetStream users expect. Full Get/Put/Delete/Refresh/Watch surface over any `sdk.Transport` — in-process via `broker.Transport()` or over the network via `sdk/net.Dial`. Remaining follow-ups: multi-partition routing, Watch overrun signaling, and initial-state replay on Watch (JetStream's "values then DELIMITER" shape).
-- [x] **Object store** for large blobs, chunked across log records. Put/Get/Delete over any `sdk.Transport`, in-process or over the network. Chunks default to 128 KiB (tunable per Put); materialization indexes metadata + chunk offsets without buffering chunk bodies; Get streams via `sdk.Transport.Fetch`. Remaining follow-ups: `List`, Info-only read, chunk GC for deleted objects, digest verification, resumable Put/Get, multi-partition routing.
+- [x] **Object store** for large blobs, chunked across log records. Put/Get/Delete/Watch over any `sdk.Transport`, in-process or over the network. Chunks default to 128 KiB (tunable per Put); materialization indexes metadata + chunk offsets without buffering chunk bodies; Get streams via `sdk.Transport.Fetch`; Watch emits exactly one Update per object write (never per chunk). Remaining follow-ups: `List`, Info-only read, chunk GC for deleted objects, digest verification, resumable Put/Get, multi-partition routing.
 
 ## Wave 3 — Ecosystem reach
 

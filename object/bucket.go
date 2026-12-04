@@ -145,6 +145,7 @@ type Bucket struct {
 	materialized bool
 	objects      map[string]ObjectInfo // name -> ObjectInfo
 	chunkOffset  map[string]int64      // "obj:<name>/<index>" -> topic offset
+	watchers     []*Watcher
 }
 
 // Put streams reader into the bucket as a named object. Writes every
@@ -272,7 +273,9 @@ func (b *Bucket) Delete(ctx context.Context, name string) error {
 	return nil
 }
 
-// Close releases the bucket's producer. Idempotent.
+// Close stops every active Watcher on this bucket and releases the
+// underlying producer. Pending async Puts drain before Close returns.
+// Idempotent: a second Close is a no-op.
 func (b *Bucket) Close() error {
 	b.mu.Lock()
 	if b.closed {
@@ -280,7 +283,12 @@ func (b *Bucket) Close() error {
 		return nil
 	}
 	b.closed = true
+	watchers := b.watchers
+	b.watchers = nil
 	b.mu.Unlock()
+	for _, w := range watchers {
+		_ = w.Close()
+	}
 	return b.producer.Close()
 }
 
