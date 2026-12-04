@@ -32,9 +32,27 @@ projects:
 # back to main using the PAT configured in release.yml. The release.yml
 # trigger's `paths-ignore: [CHANGELOG.md, VERSION]` prevents that push
 # from re-firing Release in a loop.
+#
+# The `git.assets` list is what wires the prepare files into the
+# commit-and-push step. Without it, go-semantic-release@v0.11.3's
+# GitPlugin.Publish skips its stage → commit → push block (the
+# `if len(p.gitConfig.Assets) > 0` guard in git_plugin.go) and the
+# written files are discarded when the runner tears down. The tag
+# still gets pushed, which is why v0.1.0 through v0.2.0 shipped
+# correctly but left no CHANGELOG/VERSION in-tree.
+#
+# `[skip ci]` in the commit message is belt-and-suspenders alongside
+# release.yml's paths-ignore guard. The paths-ignore alone is enough,
+# but the explicit marker makes the intent readable in git log.
 prepare:
   changelog_file: CHANGELOG.md
   version_file: VERSION
+
+git:
+  assets:
+    - CHANGELOG.md
+    - VERSION
+  message: "chore(release): {{.Tag}} [skip ci]"
 
 # Let GoReleaser publish the GitHub Release (it already runs on the
 # v*.*.* tag push and produces the artifacts we want attached).
