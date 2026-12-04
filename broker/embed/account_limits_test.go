@@ -9,6 +9,7 @@ import (
 	"github.com/jedi-knights/holocron/broker/internal/auth"
 	"github.com/jedi-knights/holocron/proto"
 	holocronnet "github.com/jedi-knights/holocron/sdk/net"
+	"github.com/jedi-knights/holocron/sdk"
 )
 
 // Fourth slice of multi-tenancy isolation (Wave 1): cap how much
@@ -41,13 +42,13 @@ func TestEmbed_AccountLimits_MaxTopicsBlocksFurtherCreate(t *testing.T) {
 	defer cancel()
 
 	// Act: first two land, third trips the cap.
-	if err := alice.CreateTopic(ctx, "alice.one", 1); err != nil {
+	if err := alice.CreateTopic(ctx, sdk.TopicSpec{Name: "alice.one", PartitionCount: 1}); err != nil {
 		t.Fatalf("CreateTopic(one): %v", err)
 	}
-	if err := alice.CreateTopic(ctx, "alice.two", 1); err != nil {
+	if err := alice.CreateTopic(ctx, sdk.TopicSpec{Name: "alice.two", PartitionCount: 1}); err != nil {
 		t.Fatalf("CreateTopic(two): %v", err)
 	}
-	err = alice.CreateTopic(ctx, "alice.three", 1)
+	err = alice.CreateTopic(ctx, sdk.TopicSpec{Name: "alice.three", PartitionCount: 1})
 
 	// Assert
 	if err == nil {
@@ -78,13 +79,13 @@ func TestEmbed_AccountLimits_MaxPartitionsBlocksOversizedCreate(t *testing.T) {
 	defer cancel()
 
 	// Act: 3 + 1 fits (4 total), the next 2 would push to 6.
-	if err := alice.CreateTopic(ctx, "alice.a", 3); err != nil {
+	if err := alice.CreateTopic(ctx, sdk.TopicSpec{Name: "alice.a", PartitionCount: 3}); err != nil {
 		t.Fatalf("CreateTopic(a,3): %v", err)
 	}
-	if err := alice.CreateTopic(ctx, "alice.b", 1); err != nil {
+	if err := alice.CreateTopic(ctx, sdk.TopicSpec{Name: "alice.b", PartitionCount: 1}); err != nil {
 		t.Fatalf("CreateTopic(b,1): %v", err)
 	}
-	err = alice.CreateTopic(ctx, "alice.c", 2)
+	err = alice.CreateTopic(ctx, sdk.TopicSpec{Name: "alice.c", PartitionCount: 2})
 
 	// Assert
 	if err == nil {
@@ -119,7 +120,7 @@ func TestEmbed_AccountLimits_IsolatesTenants(t *testing.T) {
 	// Act / Assert: alice's limit must not apply to bob.
 	for i := 0; i < 3; i++ {
 		name := "bob." + string(rune('a'+i))
-		if err := bob.CreateTopic(ctx, name, 1); err != nil {
+		if err := bob.CreateTopic(ctx, sdk.TopicSpec{Name: name, PartitionCount: 1}); err != nil {
 			t.Fatalf("bob CreateTopic(%s): %v (alice's limit must not apply)", name, err)
 		}
 	}
@@ -150,7 +151,7 @@ func TestEmbed_AccountLimits_EmptyAccountBypasses(t *testing.T) {
 	// Act / Assert: an anonymous caller can create past "alice"'s cap.
 	for i := 0; i < 3; i++ {
 		name := "events-" + string(rune('a'+i))
-		if err := tr.CreateTopic(ctx, name, 1); err != nil {
+		if err := tr.CreateTopic(ctx, sdk.TopicSpec{Name: name, PartitionCount: 1}); err != nil {
 			t.Errorf("anonymous CreateTopic(%s): %v — limit must not apply without account", name, err)
 		}
 	}

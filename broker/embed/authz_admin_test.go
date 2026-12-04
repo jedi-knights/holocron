@@ -7,6 +7,7 @@ import (
 
 	"github.com/jedi-knights/holocron/broker/internal/auth"
 	"github.com/jedi-knights/holocron/proto"
+	"github.com/jedi-knights/holocron/sdk"
 )
 
 // PR 3 of the ACL wave: admin operations (CreateTopic, DeleteTopic,
@@ -26,7 +27,7 @@ func TestEmbed_AdminAuthz_DeniesCreateTopicWithoutAdminScope(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	err := tr.CreateTopic(ctx, "events", 1)
+	err := tr.CreateTopic(ctx, sdk.TopicSpec{Name: "events", PartitionCount: 1})
 	if err == nil {
 		t.Fatal("CreateTopic without admin scope must be denied")
 	}
@@ -48,7 +49,7 @@ func TestEmbed_AdminAuthz_AllowsCreateTopicWithMatchingScope(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	if err := tr.CreateTopic(ctx, "events", 1); err != nil {
+	if err := tr.CreateTopic(ctx, sdk.TopicSpec{Name: "events", PartitionCount: 1}); err != nil {
 		t.Fatalf("CreateTopic with admin:events scope should succeed: %v", err)
 	}
 }
@@ -66,7 +67,7 @@ func TestEmbed_AdminAuthz_AllowsAdminWildcard(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	if err := tr.CreateTopic(ctx, "anything", 1); err != nil {
+	if err := tr.CreateTopic(ctx, sdk.TopicSpec{Name: "anything", PartitionCount: 1}); err != nil {
 		t.Errorf("admin:* should authorize any topic: %v", err)
 	}
 	// admin:* matches both topic and empty resource — also authorizes
@@ -87,7 +88,7 @@ func TestEmbed_AdminAuthz_DeniesDeleteTopicWithoutScope(t *testing.T) {
 	{
 		tr := mustDialWithJWT(t, addr, adminToken)
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		if err := tr.CreateTopic(ctx, "doomed", 1); err != nil {
+		if err := tr.CreateTopic(ctx, sdk.TopicSpec{Name: "doomed", PartitionCount: 1}); err != nil {
 			cancel()
 			tr.Close()
 			t.Fatal(err)
@@ -125,7 +126,7 @@ func TestEmbed_AdminAuthz_DeniesUpdateTopicConfigWithoutScope(t *testing.T) {
 	{
 		tr := mustDialWithJWT(t, addr, adminToken)
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		if err := tr.CreateTopic(ctx, "tunable", 1); err != nil {
+		if err := tr.CreateTopic(ctx, sdk.TopicSpec{Name: "tunable", PartitionCount: 1}); err != nil {
 			cancel()
 			tr.Close()
 			t.Fatal(err)
@@ -167,7 +168,7 @@ func TestEmbed_AdminAuthz_BareAdminDoesNotAuthorizeTopicAdmin(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	err := tr.CreateTopic(ctx, "events", 1)
+	err := tr.CreateTopic(ctx, sdk.TopicSpec{Name: "events", PartitionCount: 1})
 	if err == nil {
 		t.Fatal("bare admin must NOT authorize per-topic CreateTopic")
 	}

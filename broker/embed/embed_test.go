@@ -378,7 +378,7 @@ func TestCluster_ThreeNodeReplicatesViaNetworkSDK(t *testing.T) {
 	}
 	defer tr.Close()
 
-	if err := tr.CreateTopic(ctx, "events", 1); err != nil {
+	if err := tr.CreateTopic(ctx, sdk.TopicSpec{Name: "events", PartitionCount: 1}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -689,7 +689,7 @@ func TestListen_APIKey_AdmitsValid(t *testing.T) {
 	defer cancel()
 
 	// Assert: a metadata RPC succeeds — handshake passed.
-	if err := tr.CreateTopic(ctx, "events", 1); err != nil {
+	if err := tr.CreateTopic(ctx, sdk.TopicSpec{Name: "events", PartitionCount: 1}); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -714,7 +714,7 @@ func TestListen_APIKey_RejectsMissing(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 1*time.Second)
 	defer cancel()
-	if err := tr.CreateTopic(ctx, "events", 1); err == nil {
+	if err := tr.CreateTopic(ctx, sdk.TopicSpec{Name: "events", PartitionCount: 1}); err == nil {
 		t.Fatal("unauthenticated client succeeded against API-keyed broker")
 	}
 }
@@ -1975,7 +1975,7 @@ func TestDeleteTopic_ClearsRecordsAndAllowsReuse(t *testing.T) {
 
 	// Re-creating the topic and producing should succeed; the new
 	// records should start at offset 0 (no historical data).
-	if err := tr.CreateTopic(ctx, "ephemeral", 1); err != nil {
+	if err := tr.CreateTopic(ctx, sdk.TopicSpec{Name: "ephemeral", PartitionCount: 1}); err != nil {
 		t.Fatalf("recreate after delete: %v", err)
 	}
 	off, err := prod.Send(ctx, "ephemeral", proto.Record{Value: []byte("fresh")})

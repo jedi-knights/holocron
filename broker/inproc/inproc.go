@@ -177,6 +177,25 @@ func (t *Transport) EnsureTopic(ctx context.Context, name string, partitions int
 	return err
 }
 
+// CreateTopic registers a topic via the embedded broker. Maps
+// topic.ErrTopicExists to sdk.ErrTopicExists so callers (notably
+// the kv/ layer) can detect the idempotent-create case without
+// importing broker/internal.
+func (t *Transport) CreateTopic(ctx context.Context, spec sdk.TopicSpec) error {
+	_ = ctx
+	err := t.b.CreateTopic(topic.Spec{
+		Name:           spec.Name,
+		PartitionCount: spec.PartitionCount,
+		RetentionMs:    spec.RetentionMs,
+		SegmentBytes:   spec.SegmentBytes,
+		Compacted:      spec.Compacted,
+	})
+	if err != nil && errors.Is(err, topic.ErrTopicExists) {
+		return sdk.ErrTopicExists
+	}
+	return err
+}
+
 // DeleteTopic removes the named topic and every record on it from
 // the embedded broker. Mirrors the network transport's DeleteTopic
 // so in-process and over-the-wire callers see identical semantics.

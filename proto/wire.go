@@ -974,6 +974,9 @@ type CreateTopicRequest struct {
 	PartitionCount int32
 	RetentionMs    int64
 	SegmentBytes   int64
+	// Compacted selects Kafka-style log compaction for the topic.
+	// See TopicConfig.Compacted for semantics. Off by default.
+	Compacted bool
 }
 
 func (r CreateTopicRequest) Encode() []byte {
@@ -981,6 +984,11 @@ func (r CreateTopicRequest) Encode() []byte {
 	b = binary.BigEndian.AppendUint32(b, uint32(r.PartitionCount))
 	b = binary.BigEndian.AppendUint64(b, uint64(r.RetentionMs))
 	b = binary.BigEndian.AppendUint64(b, uint64(r.SegmentBytes))
+	if r.Compacted {
+		b = append(b, 1)
+	} else {
+		b = append(b, 0)
+	}
 	return b
 }
 
@@ -990,7 +998,7 @@ func DecodeCreateTopicRequest(b []byte) (CreateTopicRequest, error) {
 		return CreateTopicRequest{}, err
 	}
 	b = b[n:]
-	if len(b) < 20 {
+	if len(b) < 21 {
 		return CreateTopicRequest{}, errors.New("proto: short CreateTopicRequest")
 	}
 	return CreateTopicRequest{
@@ -998,6 +1006,7 @@ func DecodeCreateTopicRequest(b []byte) (CreateTopicRequest, error) {
 		PartitionCount: int32(binary.BigEndian.Uint32(b[0:4])),
 		RetentionMs:    int64(binary.BigEndian.Uint64(b[4:12])),
 		SegmentBytes:   int64(binary.BigEndian.Uint64(b[12:20])),
+		Compacted:      b[20] != 0,
 	}, nil
 }
 

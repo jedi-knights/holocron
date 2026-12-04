@@ -99,7 +99,7 @@ func TestEmbed_JWTAuth_RejectsForgedToken(t *testing.T) {
 	defer tr.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	if err := tr.CreateTopic(ctx, "events", 1); err == nil {
+	if err := tr.CreateTopic(ctx, sdk.TopicSpec{Name: "events", PartitionCount: 1}); err == nil {
 		t.Fatal("forged token should not have been accepted")
 	}
 }
@@ -126,7 +126,7 @@ func TestEmbed_JWTAuth_RejectsAnonymousWhenRequired(t *testing.T) {
 	defer tr.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 1*time.Second)
 	defer cancel()
-	if err := tr.CreateTopic(ctx, "events", 1); err == nil {
+	if err := tr.CreateTopic(ctx, sdk.TopicSpec{Name: "events", PartitionCount: 1}); err == nil {
 		t.Fatal("anonymous handshake should not have been accepted")
 	}
 }

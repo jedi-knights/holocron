@@ -270,14 +270,21 @@ func (t *Transport) PartitionsFor(ctx context.Context, topic string) (int32, err
 	return resp.PartitionCount, nil
 }
 
-// CreateTopic registers a topic via the network. Not part of sdk.Transport
-// — exposed as a convenience for examples and tests since topic creation
-// does not currently flow through Producer/Consumer.
-func (t *Transport) CreateTopic(ctx context.Context, name string, partitionCount int32) error {
+// CreateTopic registers a topic via the network. Satisfies
+// sdk.Transport.CreateTopic. Returns sdk.ErrTopicExists when the
+// broker reports StatusTopicExists so callers can distinguish the
+// idempotent-create case from a real failure.
+func (t *Transport) CreateTopic(ctx context.Context, spec sdk.TopicSpec) error {
 	_, err := t.do(ctx, proto.OpCreateTopic, proto.CreateTopicRequest{
-		Name:           name,
-		PartitionCount: partitionCount,
+		Name:           spec.Name,
+		PartitionCount: spec.PartitionCount,
+		RetentionMs:    spec.RetentionMs,
+		SegmentBytes:   spec.SegmentBytes,
+		Compacted:      spec.Compacted,
 	}.Encode())
+	if err != nil && proto.IsStatus(err, proto.StatusTopicExists) {
+		return sdk.ErrTopicExists
+	}
 	return err
 }
 
@@ -500,8 +507,11 @@ func (t *Transport) EnsureTopic(ctx context.Context, name string, partitions int
 	if partitions <= 0 {
 		partitions = 1
 	}
-	err := t.CreateTopic(ctx, name, partitions)
+	err := t.CreateTopic(ctx, sdk.TopicSpec{Name: name, PartitionCount: partitions})
 	if err == nil {
+		return nil
+	}
+	if errors.Is(err, sdk.ErrTopicExists) {
 		return nil
 	}
 	var pe *proto.ProtocolError

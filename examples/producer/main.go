@@ -55,7 +55,7 @@ func run(addr, topic string, partitions int32, count int, tlsOpts clienttls.Opti
 	}
 	defer t.Close()
 
-	if err := t.CreateTopic(ctx, topic, partitions); err != nil && !proto.IsStatus(err, proto.StatusInternal) {
+	if err := t.CreateTopic(ctx, sdk.TopicSpec{Name: topic, PartitionCount: partitions}); err != nil && !proto.IsStatus(err, proto.StatusInternal) {
 		// "already exists" comes back as StatusInvalidRequest; we tolerate it.
 		fmt.Printf("note: %v\n", err)
 	}

@@ -320,6 +320,27 @@ func TestIsStatus(t *testing.T) {
 	}
 }
 
+func TestCreateTopicRequestRoundTrip_CarriesCompactedFlag(t *testing.T) {
+	// Arrange / Act / Assert: Encode then Decode preserves Compacted
+	// in both polarities.
+	for _, compacted := range []bool{false, true} {
+		req := CreateTopicRequest{
+			Name:           "kv.config",
+			PartitionCount: 4,
+			RetentionMs:    123,
+			SegmentBytes:   4096,
+			Compacted:      compacted,
+		}
+		got, err := DecodeCreateTopicRequest(req.Encode())
+		if err != nil {
+			t.Fatalf("decode (compacted=%v): %v", compacted, err)
+		}
+		if got != req {
+			t.Errorf("round-trip (compacted=%v) = %+v, want %+v", compacted, got, req)
+		}
+	}
+}
+
 func TestWireVersion_IsTen(t *testing.T) {
 	// Wire v10 is the first version carrying CredentialKind on the
 	// handshake. A regression that bumped it back would cause every

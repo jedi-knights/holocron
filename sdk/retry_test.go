@@ -50,6 +50,9 @@ func (t *flakyTransport) LeaveGroup(_ context.Context, _, _ string) error { retu
 func (t *flakyTransport) Sync(_ context.Context, _ proto.PartitionRef) error {
 	return nil
 }
+func (t *flakyTransport) CreateTopic(_ context.Context, _ sdk.TopicSpec) error {
+	return nil
+}
 func (t *flakyTransport) Close() error { return nil }
 
 func (t *flakyTransport) callCount() int {

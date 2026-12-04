@@ -9,6 +9,7 @@ import (
 	"github.com/jedi-knights/holocron/broker/internal/auth"
 	"github.com/jedi-knights/holocron/proto"
 	holocronnet "github.com/jedi-knights/holocron/sdk/net"
+	"github.com/jedi-knights/holocron/sdk"
 )
 
 // Acceptance tests for the first slice of multi-tenancy isolation
@@ -40,10 +41,10 @@ func TestEmbed_AccountVisibility_ListTopicsIsolatesTenants(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 
-	if err := alice.CreateTopic(ctx, "alice.alpha", 1); err != nil {
+	if err := alice.CreateTopic(ctx, sdk.TopicSpec{Name: "alice.alpha", PartitionCount: 1}); err != nil {
 		t.Fatalf("alice CreateTopic alpha: %v", err)
 	}
-	if err := bob.CreateTopic(ctx, "bob.beta", 1); err != nil {
+	if err := bob.CreateTopic(ctx, sdk.TopicSpec{Name: "bob.beta", PartitionCount: 1}); err != nil {
 		t.Fatalf("bob CreateTopic beta: %v", err)
 	}
 
@@ -81,7 +82,7 @@ func TestEmbed_AccountVisibility_MetadataDeniesCrossTenant(t *testing.T) {
 	defer alice.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	if err := bob.CreateTopic(ctx, "bob.beta", 1); err != nil {
+	if err := bob.CreateTopic(ctx, sdk.TopicSpec{Name: "bob.beta", PartitionCount: 1}); err != nil {
 		t.Fatalf("bob CreateTopic beta: %v", err)
 	}
 
@@ -115,7 +116,7 @@ func TestEmbed_AccountVisibility_UnauthenticatedBrokerIsUnaffected(t *testing.T)
 	defer tr.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	if err := tr.CreateTopic(ctx, "shared", 1); err != nil {
+	if err := tr.CreateTopic(ctx, sdk.TopicSpec{Name: "shared", PartitionCount: 1}); err != nil {
 		t.Fatalf("CreateTopic: %v", err)
 	}
 

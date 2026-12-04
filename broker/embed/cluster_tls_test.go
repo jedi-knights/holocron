@@ -138,7 +138,7 @@ func TestEmbed_ClusterTLS_ProduceReplicates(t *testing.T) {
 	}
 	defer tr.Close()
 
-	if err := tr.CreateTopic(ctx, "events", 1); err != nil {
+	if err := tr.CreateTopic(ctx, sdk.TopicSpec{Name: "events", PartitionCount: 1}); err != nil {
 		t.Fatalf("CreateTopic: %v", err)
 	}
 	p, err := sdk.NewProducer(tr)
