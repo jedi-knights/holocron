@@ -27,12 +27,12 @@ Without these, no real production user can deploy Holocron. This wave is the gat
 - [x] **Multi-tenancy isolation** — account/namespace-level enforcement on the already-plumbed `holocron.account` claim. Five slices landed: topic visibility (`ListTopics` filtered by account, `Metadata` fail-closed on cross-tenant), topic-name namespacing (tenants must create inside `<account>.*`), per-account produce/fetch quotas (`embed.WithAccountQuotas`), per-account topic + partition caps (`embed.WithAccountLimits`), and per-account on-disk bytes cap at the retention sweeper (`embed.WithAccountRetentionBytes`).
 - [x] **Cert hot-reload on `SIGHUP`** — wire TLS cert is re-read from disk on `SIGHUP`; a failed reload keeps the previous cert in place. Client-CA bundle and cluster/Raft TLS do not hot-reload yet (follow-ons). See [`tls.md`](tls.md#cert-rotation).
 
-## Wave 2 — Layered stores (closes NATS's most-used API surface)
+## Wave 2 — Layered stores (shipped)
 
 NATS JetStream's KV and Object store are heavily used in practice; closing this gap removes the most common reason a team picks JetStream over a Kafka-shaped log.
 
 - [x] **KV store** built on a compacted holocron topic, with the same get/put/watch shape JetStream users expect. Full Get/Put/Delete/Refresh/Watch surface over any `sdk.Transport` — in-process via `broker.Transport()` or over the network via `sdk/net.Dial`. Remaining follow-ups: multi-partition routing, Watch overrun signaling, and initial-state replay on Watch (JetStream's "values then DELIMITER" shape).
-- [ ] **Object store** for large blobs, chunked across log records.
+- [x] **Object store** for large blobs, chunked across log records. Put/Get/Delete over any `sdk.Transport`, in-process or over the network. Chunks default to 128 KiB (tunable per Put); materialization indexes metadata + chunk offsets without buffering chunk bodies; Get streams via `sdk.Transport.Fetch`. Remaining follow-ups: `List`, Info-only read, chunk GC for deleted objects, digest verification, resumable Put/Get, multi-partition routing.
 
 ## Wave 3 — Ecosystem reach
 
