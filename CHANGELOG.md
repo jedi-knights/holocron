@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.30.0 (2026-12-04)
+
+### Features
+
+- **broker:** concurrent request handling per connection (75c7b3e)
+
 ## 0.29.0 (2026-12-04)
 
 ### Features
