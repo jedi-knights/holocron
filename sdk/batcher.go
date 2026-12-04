@@ -16,15 +16,24 @@ import (
 // Send callers wait for the flush to complete before they receive
 // their assigned offset. Each pending record gets a result channel; on
 // flush success, the batcher writes baseOffset+i into channel i.
+//
+// At most one flush is in flight per batcher at any time. When
+// shouldFlush fires while a flush is already running, the new records
+// are left on pending for the running flush loop to pick up on its
+// next iteration — this bounds the goroutine count to one per
+// partition regardless of record arrival rate, which is what keeps
+// the shared TCP connection from being overwhelmed by a flush-
+// goroutine stampede under high byte-rate linger workloads.
 type batcher struct {
 	producer *Producer
 	pref     proto.PartitionRef
 
-	mu      sync.Mutex
-	pending []proto.Record
-	results []chan batchResult
-	timer   *time.Timer
-	closed  bool
+	mu       sync.Mutex
+	pending  []proto.Record
+	results  []chan batchResult
+	timer    *time.Timer
+	closed   bool
+	flushing bool // one in-flight flush goroutine owns the batcher
 }
 
 type batchResult struct {
@@ -55,11 +64,7 @@ func (b *batcher) add(ctx context.Context, r proto.Record) (int64, error) {
 	b.mu.Unlock()
 
 	if shouldFlush {
-		b.producer.flushWG.Add(1)
-		go func() {
-			defer b.producer.flushWG.Done()
-			_ = b.flushNow(context.Background())
-		}()
+		b.ensureFlushLoop()
 	}
 
 	select {
@@ -80,73 +85,70 @@ func (b *batcher) startLingerTimerLocked() {
 	b.producer.flushWG.Add(1)
 	b.timer = time.AfterFunc(b.producer.linger, func() {
 		defer b.producer.flushWG.Done()
-		_ = b.flushNow(context.Background())
+		b.ensureFlushLoop()
 	})
 }
 
-// stopLingerTimerLocked cancels an armed linger timer. Caller must
-// hold b.mu. If Stop prevents the AfterFunc from firing, the pre-Add
-// made by startLingerTimerLocked would never be matched by the body's
-// deferred Done — we balance it here. Safe when b.timer is nil.
-func (b *batcher) stopLingerTimerLocked() {
-	if b.timer == nil {
+// ensureFlushLoop launches the single per-batcher flush goroutine if
+// one isn't already running. Called by addNoWait / add when
+// shouldFlush, and by the linger timer's AfterFunc. Idempotent — a
+// concurrent caller that finds flushing=true leaves its records on
+// pending for the running loop to pick up on its next iteration.
+func (b *batcher) ensureFlushLoop() {
+	b.mu.Lock()
+	if b.flushing || b.closed {
+		b.mu.Unlock()
 		return
 	}
-	if b.timer.Stop() {
-		b.producer.flushWG.Done()
-	}
-	b.timer = nil
+	b.flushing = true
+	b.mu.Unlock()
+	b.producer.flushWG.Add(1)
+	go func() {
+		defer b.producer.flushWG.Done()
+		_ = b.flushLoop(context.Background())
+	}()
 }
 
-// addNoWait enqueues r without registering a result channel. The
-// caller doesn't block for the flush; flush errors increment the
-// Producer's async-error counter rather than returning to the
-// caller. Pairs with Producer.SendNoWait.
-func (b *batcher) addNoWait(r proto.Record) error {
-	b.mu.Lock()
-	if b.closed {
+// flushLoop drains pending in sequential PublishBatch calls, each
+// capped at batchSize records so a single wire frame stays bounded
+// even if the record-arrival rate ran pending far above batchSize
+// between iterations. One goroutine at a time per batcher — the
+// whole point of the serialization.
+func (b *batcher) flushLoop(ctx context.Context) error {
+	for {
+		b.mu.Lock()
+		if len(b.pending) == 0 {
+			b.flushing = false
+			b.stopLingerTimerLocked()
+			b.mu.Unlock()
+			return nil
+		}
+		take := len(b.pending)
+		if take > b.producer.batchSize {
+			take = b.producer.batchSize
+		}
+		pending := b.pending[:take]
+		results := b.results[:take]
+		// Preserve the tail (anything beyond this iteration's batch).
+		b.pending = append(b.pending[:0], b.pending[take:]...)
+		b.results = append(b.results[:0], b.results[take:]...)
+		if len(b.pending) == 0 {
+			b.stopLingerTimerLocked()
+		}
 		b.mu.Unlock()
-		return errors.New("sdk: batcher closed")
-	}
-	b.pending = append(b.pending, r)
-	b.results = append(b.results, nil) // nil result ⇒ no waiter
-	shouldFlush := len(b.pending) >= b.producer.batchSize
-	if !shouldFlush && b.timer == nil {
-		b.startLingerTimerLocked()
-	}
-	b.mu.Unlock()
 
-	if shouldFlush {
-		b.producer.flushWG.Add(1)
-		go func() {
-			defer b.producer.flushWG.Done()
-			_ = b.flushNow(context.Background())
-		}()
+		if err := b.publishBatchAndResolve(ctx, pending, results); err != nil {
+			b.mu.Lock()
+			b.flushing = false
+			b.mu.Unlock()
+			return err
+		}
 	}
-	return nil
 }
 
-// flushNow sends every pending record as one ProduceBatch RPC and
-// resolves each result channel with the offset the broker assigned.
-// Safe to call concurrently — at most one flush is in flight at a time.
-//
-// Result channels may be nil for records added via addNoWait: those
-// records' flush failures bump the Producer's async-error counter
-// rather than reporting to a synchronous caller.
-func (b *batcher) flushNow(ctx context.Context) error {
-	b.mu.Lock()
-	if len(b.pending) == 0 {
-		b.stopLingerTimerLocked()
-		b.mu.Unlock()
-		return nil
-	}
-	pending := b.pending
-	results := b.results
-	b.pending = nil
-	b.results = nil
-	b.stopLingerTimerLocked()
-	b.mu.Unlock()
-
+// publishBatchAndResolve sends one batch and writes results. Extracted
+// from flushNow so flushLoop can reuse it.
+func (b *batcher) publishBatchAndResolve(ctx context.Context, pending []proto.Record, results []chan batchResult) error {
 	baseOffset, err := b.producer.transport.PublishBatch(ctx, b.pref, pending)
 	if err != nil {
 		for _, ch := range results {
@@ -173,9 +175,47 @@ func (b *batcher) flushNow(ctx context.Context) error {
 	b.producer.sendCount.Add(int64(len(pending)))
 	for i, ch := range results {
 		if ch == nil {
-			continue // no-wait record; nothing to signal
+			continue
 		}
 		ch <- batchResult{offset: baseOffset + int64(i)}
+	}
+	return nil
+}
+
+// stopLingerTimerLocked cancels an armed linger timer. Caller must
+// hold b.mu. If Stop prevents the AfterFunc from firing, the pre-Add
+// made by startLingerTimerLocked would never be matched by the body's
+// deferred Done — we balance it here. Safe when b.timer is nil.
+func (b *batcher) stopLingerTimerLocked() {
+	if b.timer == nil {
+		return
+	}
+	if b.timer.Stop() {
+		b.producer.flushWG.Done()
+	}
+	b.timer = nil
+}
+
+// addNoWait enqueues r without registering a result channel. The
+// caller doesn't block for the flush; flush errors increment the
+// Producer's async-error counter rather than returning to the
+// caller. Pairs with Producer.SendNoWait.
+func (b *batcher) addNoWait(_ context.Context, r proto.Record) error {
+	b.mu.Lock()
+	if b.closed {
+		b.mu.Unlock()
+		return errors.New("sdk: batcher closed")
+	}
+	b.pending = append(b.pending, r)
+	b.results = append(b.results, nil) // nil result ⇒ no waiter
+	shouldFlush := len(b.pending) >= b.producer.batchSize
+	if !shouldFlush && b.timer == nil {
+		b.startLingerTimerLocked()
+	}
+	b.mu.Unlock()
+
+	if shouldFlush {
+		b.ensureFlushLoop()
 	}
 	return nil
 }

@@ -296,8 +296,9 @@ func WithOnAsyncError(fn AsyncErrorHook) ProducerOption {
 // caller's concurrency.
 //
 // n <= 0 means unbounded (the default). Only effective for
-// SendNoWait without WithLinger; the linger path already coalesces
-// records through per-partition batchers.
+// SendNoWait without WithLinger; the linger path's per-batcher
+// flush goroutine is already serialized to one-at-a-time, so a
+// semaphore adds nothing.
 func WithMaxInFlight(n int) ProducerOption {
 	return func(pr *Producer) {
 		if n > 0 {
@@ -542,7 +543,7 @@ func (p *Producer) SendNoWait(ctx context.Context, topic string, r proto.Record)
 		p.mu.Unlock()
 	}
 	if p.linger > 0 {
-		return p.enqueueNoWait(pref, r)
+		return p.enqueueNoWait(ctx, pref, r)
 	}
 	// No linger — fire a publish goroutine and return. Errors hit
 	// the async-errors counter rather than the caller, and fire
@@ -553,22 +554,41 @@ func (p *Producer) SendNoWait(ctx context.Context, topic string, r proto.Record)
 	// after the publish completes. Acquiring before launching the
 	// goroutine is the throttle: if the cap is reached, the
 	// SendNoWait caller waits until a slot frees.
-	if p.inFlight != nil {
-		select {
-		case p.inFlight <- struct{}{}:
-		case <-ctx.Done():
-			return ctx.Err()
-		}
+	if err := p.acquireInFlight(ctx); err != nil {
+		return err
 	}
 	go func() {
+		defer p.releaseInFlight()
 		if _, err := p.publishWithRetry(context.Background(), pref, r); err != nil {
 			p.recordAsyncError(pref, err)
 		}
-		if p.inFlight != nil {
-			<-p.inFlight
-		}
 	}()
 	return nil
+}
+
+// acquireInFlight takes a slot on the in-flight semaphore (if one is
+// configured), blocking until a slot frees or ctx is cancelled. The
+// no-linger SendNoWait path and the linger-driven flush spawn path
+// both go through this helper so WithMaxInFlight bounds both.
+func (p *Producer) acquireInFlight(ctx context.Context) error {
+	if p.inFlight == nil {
+		return nil
+	}
+	select {
+	case p.inFlight <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// releaseInFlight returns a slot acquired by acquireInFlight. Safe
+// no-op when WithMaxInFlight is not configured.
+func (p *Producer) releaseInFlight() {
+	if p.inFlight == nil {
+		return
+	}
+	<-p.inFlight
 }
 
 // PendingCount returns the total number of records currently
@@ -679,8 +699,9 @@ func (p *Producer) recordAsyncError(pref proto.PartitionRef, err error) {
 
 // enqueueNoWait is the SendNoWait equivalent of enqueue: adds the
 // record to the partition's batcher without blocking on the
-// flush.
-func (p *Producer) enqueueNoWait(pref proto.PartitionRef, r proto.Record) error {
+// flush. ctx is honored on the in-flight slot acquisition inside
+// addNoWait so a cancelled caller can bail out of back-pressure.
+func (p *Producer) enqueueNoWait(ctx context.Context, pref proto.PartitionRef, r proto.Record) error {
 	p.mu.Lock()
 	if p.closed {
 		p.mu.Unlock()
@@ -692,12 +713,18 @@ func (p *Producer) enqueueNoWait(pref proto.PartitionRef, r proto.Record) error 
 		p.batchers[pref] = b
 	}
 	p.mu.Unlock()
-	return b.addNoWait(r)
+	return b.addNoWait(ctx, r)
 }
 
 // Flush forces every per-partition batcher to drain immediately,
 // blocking until each one's flush returns. Useful before Close in a
 // linger-enabled producer.
+//
+// Flush triggers each batcher's flush loop (idempotent — joins the
+// one already running) and then blocks on flushWG until every
+// outstanding flush goroutine has returned. Per-record failures do
+// not surface here; check AsyncErrors() after Flush returns for a
+// non-zero failure count across all records flushed under linger.
 func (p *Producer) Flush(ctx context.Context) error {
 	p.mu.Lock()
 	batchers := make([]*batcher, 0, len(p.batchers))
@@ -706,11 +733,19 @@ func (p *Producer) Flush(ctx context.Context) error {
 	}
 	p.mu.Unlock()
 	for _, b := range batchers {
-		if err := b.flushNow(ctx); err != nil {
-			return err
-		}
+		b.ensureFlushLoop()
 	}
-	return nil
+	done := make(chan struct{})
+	go func() {
+		p.flushWG.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // Close releases broker resources held by the producer. Call Flush
