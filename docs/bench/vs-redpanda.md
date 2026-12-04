@@ -169,28 +169,28 @@ Honest caveats:
 to match franz-go's `ProducerLinger(5*time.Millisecond)` — both call
 "send one record" N times and the client batches under the hood.
 
-Holocron on the linger path previously trailed every size: ~5 MB/s at
-100 B, 51 MB/s at 1 KiB. The cause was unrelated to batching: every
-`Producer.Send` called `transport.PartitionsFor`, which issued a full
-metadata RPC (~15 µs over loopback) before each enqueue. Caching the
-partition count per topic on the Producer (immutable in the current
-broker) closes the gap:
-
-| Record size | Holocron (cache + linger) | Redpanda (linger 5 ms) |
+| Record size | Holocron (linger 5 ms) | Redpanda (linger 5 ms) |
 |---|---:|---:|
-| 100 B   |  270 MB/s |  217 MB/s |
-| 1 KiB   | 1097 MB/s | 1052 MB/s |
-| 10 KiB  | 2614 MB/s | 3495 MB/s |
+| 100 B   |  100 MB/s |  217 MB/s |
+| 1 KiB   |  406 MB/s | 1052 MB/s |
+| 10 KiB  |  835 MB/s | 3495 MB/s |
+| 100 KiB | 1583 MB/s | (over broker msg-max) |
 
-Holocron now **beats Redpanda on the 100 B and 1 KiB rows**; 10 KiB
-still trails by ~25 %, which tracks the remaining single-connection
-pipelining gap (franz-go overlaps multiple ProduceRequests on one
-connection; the current batcher serializes). 100 KiB is omitted from
-the sequential bench because at batchSize=10 the loop fires thousands
-of flush goroutines back-to-back and one eventually errors out under
-TCP write-side backpressure, cascading via `dropRPC` to the rest. A
-byte-aware flush budget (franz-go's `BatchMaxBytes` equivalent) that
-caps bytes-in-flight per connection would fix this.
+Holocron trails Redpanda by 2-4× at every size below 100 KiB. The
+root cause is architectural: `sdk.Producer`'s batcher now
+**serializes flushes per batcher** (one in-flight PublishBatch per
+partition at a time) to prevent the flush-goroutine stampede that
+used to cascade `dropRPC` errors under sustained high byte-rate.
+franz-go pipelines multiple ProduceRequests on one connection via
+request-ID correlation in the Kafka wire protocol — a change
+Holocron's wire format would need to adopt (currently `conn.call`
+holds a per-connection mutex, so one RPC at a time) to close this
+gap. Multi-partition workloads already parallelize naturally since
+each partition has its own batcher.
+
+The 100 KiB row now runs cleanly thanks to the serialization —
+before it would crash the connection mid-bench from backpressure
+cascade.
 
 ## What this means
 

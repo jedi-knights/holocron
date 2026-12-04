@@ -739,3 +739,69 @@ func (t *gatedBatchTransport) PublishBatch(ctx context.Context, p proto.Partitio
 	<-t.gate
 	return t.recordingTransport.PublishBatch(ctx, p, records)
 }
+
+// TestProducer_LingerSerializesFlushPerBatcher proves the linger
+// path runs at most one flush goroutine per batcher regardless of
+// SendNoWait arrival rate. Before this invariant, each shouldFlush
+// shortcut spawned a fresh flush goroutine; a burst of SendNoWait
+// at small batchSize could pile thousands of flush goroutines onto
+// the shared TCP connection and cascade dropRPC when one errored on
+// write back-pressure.
+//
+// The assertion: with batchSize=5 and a burst of 20 SendNoWaits
+// parked behind a gate, we must see at most ceil(20/5) = 4
+// PublishBatch calls, not 20 — each spawned-independently case
+// would have fired its own batch.
+func TestProducer_LingerSerializesFlushPerBatcher(t *testing.T) {
+	tr := newRecordingTransport(1)
+	released := make(chan struct{})
+	gated := &gatedBatchTransport{recordingTransport: tr, gate: released}
+
+	p, err := sdk.NewProducer(gated,
+		sdk.WithLinger(100*time.Millisecond),
+		sdk.WithBatchSize(5),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		close(released)
+		_ = p.Close()
+	})
+
+	const burst = 20
+	for i := 0; i < burst; i++ {
+		if err := p.SendNoWait(context.Background(), "t", proto.Record{Value: []byte{byte(i)}}); err != nil {
+			t.Fatalf("SendNoWait %d: %v", i, err)
+		}
+	}
+	time.Sleep(50 * time.Millisecond)
+
+	// The first flush goroutine should be parked on the gate with 5
+	// records in flight and the remaining 15 queued on pending.
+	if n := atomic.LoadInt32(&tr.batchCalls); n != 0 {
+		t.Fatalf("got %d batch calls; gate should have kept them parked", n)
+	}
+
+	// Release the gate four times — one per batch of 5. The loop
+	// should drain, repark, drain, repark... all on one goroutine.
+	for i := 0; i < 4; i++ {
+		released <- struct{}{}
+	}
+	time.Sleep(100 * time.Millisecond)
+
+	if n := atomic.LoadInt32(&tr.batchCalls); n != 4 {
+		t.Fatalf("got %d batch calls; expected 4 (20 records / batchSize 5)", n)
+	}
+
+	// Confirm each batch carried 5 records (not 1 — which would mean
+	// each SendNoWait spawned its own flush).
+	tr.mu.Lock()
+	sizes := append([]int(nil), tr.batchSizes...)
+	tr.mu.Unlock()
+	for i, s := range sizes {
+		if s != 5 {
+			t.Errorf("batch %d: size %d, want 5 (sizes: %v)", i, s, sizes)
+		}
+	}
+}
