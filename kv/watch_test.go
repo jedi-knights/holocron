@@ -16,7 +16,7 @@ func TestKV_Watch_EmitsPutAfterWatchStarts(t *testing.T) {
 	defer b.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	m := kv.New(b)
+	m := kv.New(b.Transport())
 	bucket, err := m.CreateBucket(ctx, "live")
 	if err != nil {
 		t.Fatalf("CreateBucket: %v", err)
@@ -63,7 +63,7 @@ func TestKV_Watch_EmitsDeleteAsNilValueUpdate(t *testing.T) {
 	defer b.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	bucket, err := kv.New(b).CreateBucket(ctx, "live")
+	bucket, err := kv.New(b.Transport()).CreateBucket(ctx, "live")
 	if err != nil {
 		t.Fatalf("CreateBucket: %v", err)
 	}
@@ -112,7 +112,7 @@ func TestKV_Watch_DoesNotReplayPreWatchHistory(t *testing.T) {
 	defer b.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	bucket, err := kv.New(b).CreateBucket(ctx, "live")
+	bucket, err := kv.New(b.Transport()).CreateBucket(ctx, "live")
 	if err != nil {
 		t.Fatalf("CreateBucket: %v", err)
 	}
@@ -166,7 +166,7 @@ func TestKV_Watch_AppliesUpdateToCacheBeforeEmit(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	observer, err := kv.New(b).CreateBucket(ctx, "coop")
+	observer, err := kv.New(b.Transport()).CreateBucket(ctx, "coop")
 	if err != nil {
 		t.Fatalf("observer bucket: %v", err)
 	}
@@ -177,7 +177,7 @@ func TestKV_Watch_AppliesUpdateToCacheBeforeEmit(t *testing.T) {
 	}
 	defer w.Close()
 
-	writer, err := kv.New(b).OpenBucket(ctx, "coop")
+	writer, err := kv.New(b.Transport()).OpenBucket(ctx, "coop")
 	if err != nil {
 		t.Fatalf("writer bucket: %v", err)
 	}
@@ -214,7 +214,7 @@ func TestKV_Watch_CloseStopsDeliveryAndClosesChannel(t *testing.T) {
 	defer b.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	bucket, err := kv.New(b).CreateBucket(ctx, "shut")
+	bucket, err := kv.New(b.Transport()).CreateBucket(ctx, "shut")
 	if err != nil {
 		t.Fatalf("CreateBucket: %v", err)
 	}
@@ -246,7 +246,7 @@ func TestKV_Watch_OnClosedBucketReturnsError(t *testing.T) {
 	defer b.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	bucket, err := kv.New(b).CreateBucket(ctx, "dead")
+	bucket, err := kv.New(b.Transport()).CreateBucket(ctx, "dead")
 	if err != nil {
 		t.Fatalf("CreateBucket: %v", err)
 	}

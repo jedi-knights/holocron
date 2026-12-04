@@ -19,7 +19,8 @@
 // when a slow consumer fills the 64-entry buffer) is a known
 // follow-up — Refresh after a suspected drop is the recovery path.
 //
-// This package is embed-coupled for the MVP. A network-accessible KV
-// Manager (over sdk/net.Transport) lands once the wire protocol and
-// SDK CreateTopic surface expose the Compacted flag.
+// Manager accepts any sdk.Transport — inproc (via broker.Transport())
+// or a network transport from sdk/net.Dial. Buckets carry no
+// embed-level dependency, so a kv client can run in the same process
+// as the broker or across the network with identical semantics.
 package kv
