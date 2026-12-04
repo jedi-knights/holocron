@@ -175,6 +175,10 @@ func BenchmarkProduceLinger_Network(b *testing.B) {
 			producer, err := sdk.NewProducer(tr,
 				sdk.WithLinger(5*time.Millisecond),
 				sdk.WithBatchSize(batchSize),
+				// Match franz-go's max.in.flight.requests.per.connection
+				// default of 5 so pipelined batches overlap on the
+				// shared connection.
+				sdk.WithMaxInFlight(5),
 			)
 			if err != nil {
 				b.Fatalf("NewProducer: %v", err)

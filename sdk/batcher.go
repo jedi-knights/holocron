@@ -109,15 +109,43 @@ func (b *batcher) ensureFlushLoop() {
 	}()
 }
 
-// flushLoop drains pending in sequential PublishBatch calls, each
-// capped at batchSize records so a single wire frame stays bounded
-// even if the record-arrival rate ran pending far above batchSize
-// between iterations. One goroutine at a time per batcher — the
-// whole point of the serialization.
+// flushLoop drains pending in PublishBatch calls, each capped at
+// batchSize records so a single wire frame stays bounded even if the
+// record-arrival rate ran pending far above batchSize between
+// iterations. One flushLoop goroutine per batcher is still the
+// invariant, but it can have up to WithMaxInFlight batches running
+// concurrently via spawn-and-await sub-goroutines — the
+// serialization that matters is "only one flushLoop" (prevents the
+// spawn-per-shouldFlush stampede), not "only one in-flight RPC."
+//
+// Ordering caveat: with maxInFlight > 1, the broker's arrival order
+// of concurrent sub-goroutines is best-effort — Go's scheduler
+// picks which goroutine wins the shared conn writeMu first.
+// Callers that need strict per-partition append order should keep
+// maxInFlight at the default of 1, matching Kafka's
+// max.in.flight.requests.per.connection default-5-but-set-1-for-order
+// semantics.
 func (b *batcher) flushLoop(ctx context.Context) error {
+	maxInFlight := 1
+	if cap(b.producer.inFlight) > 0 {
+		maxInFlight = cap(b.producer.inFlight)
+	}
+	slots := make(chan struct{}, maxInFlight)
+	var subWG sync.WaitGroup
 	for {
 		b.mu.Lock()
 		if len(b.pending) == 0 {
+			b.mu.Unlock()
+			// Wait for any in-flight sub-goroutines to finish so no
+			// record is left unacked when we clear flushing — a
+			// later shouldFlush can then relaunch the loop cleanly.
+			subWG.Wait()
+			b.mu.Lock()
+			if len(b.pending) > 0 {
+				// A record arrived between the Unlock and the Wait.
+				b.mu.Unlock()
+				continue
+			}
 			b.flushing = false
 			b.stopLingerTimerLocked()
 			b.mu.Unlock()
@@ -127,9 +155,13 @@ func (b *batcher) flushLoop(ctx context.Context) error {
 		if take > b.producer.batchSize {
 			take = b.producer.batchSize
 		}
-		pending := b.pending[:take]
-		results := b.results[:take]
-		// Preserve the tail (anything beyond this iteration's batch).
+		// Copy the slice headers so a concurrent append to b.pending
+		// (via another SendNoWait) doesn't alias into the batch we
+		// just handed off.
+		batch := make([]proto.Record, take)
+		copy(batch, b.pending[:take])
+		results := make([]chan batchResult, take)
+		copy(results, b.results[:take])
 		b.pending = append(b.pending[:0], b.pending[take:]...)
 		b.results = append(b.results[:0], b.results[take:]...)
 		if len(b.pending) == 0 {
@@ -137,12 +169,16 @@ func (b *batcher) flushLoop(ctx context.Context) error {
 		}
 		b.mu.Unlock()
 
-		if err := b.publishBatchAndResolve(ctx, pending, results); err != nil {
-			b.mu.Lock()
-			b.flushing = false
-			b.mu.Unlock()
-			return err
-		}
+		// Acquire a slot. With maxInFlight > 1 this lets the next
+		// loop iteration enqueue the next batch before the current
+		// one's ack lands — the pipelining win.
+		slots <- struct{}{}
+		subWG.Add(1)
+		go func(batch []proto.Record, results []chan batchResult) {
+			defer subWG.Done()
+			defer func() { <-slots }()
+			_ = b.publishBatchAndResolve(ctx, batch, results)
+		}(batch, results)
 	}
 }
 

@@ -164,33 +164,35 @@ Honest caveats:
 
 ### SDK linger-and-batch — apples-to-apples with franz-go's 5 ms linger
 
-`sdk.Producer` supports `WithLinger(d) + WithBatchSize(n)`.
-`BenchmarkProduceLinger_Network` exercises that path with 5 ms linger
-to match franz-go's `ProducerLinger(5*time.Millisecond)` — both call
-"send one record" N times and the client batches under the hood.
+`sdk.Producer` supports `WithLinger(d) + WithBatchSize(n) + WithMaxInFlight(n)`.
+`BenchmarkProduceLinger_Network` exercises that path with 5 ms
+linger + 5 in-flight to match franz-go's `ProducerLinger(5ms)` +
+`max.in.flight.requests.per.connection=5` defaults.
 
-| Record size | Holocron (linger 5 ms) | Redpanda (linger 5 ms) |
+| Record size | Holocron (linger + 5 in-flight) | Redpanda (linger 5 ms) |
 |---|---:|---:|
-| 100 B   |  100 MB/s |  217 MB/s |
-| 1 KiB   |  406 MB/s | 1052 MB/s |
-| 10 KiB  |  835 MB/s | 3495 MB/s |
-| 100 KiB | 1583 MB/s | (over broker msg-max) |
+| 100 B   |  311 MB/s |  217 MB/s |
+| 1 KiB   |  455 MB/s | 1052 MB/s |
+| 10 KiB  |  725 MB/s | 3495 MB/s |
+| 100 KiB | 2434 MB/s | (over broker msg-max) |
 
-Holocron trails Redpanda by 2-4× at every size below 100 KiB. The
-root cause is architectural: `sdk.Producer`'s batcher now
-**serializes flushes per batcher** (one in-flight PublishBatch per
-partition at a time) to prevent the flush-goroutine stampede that
-used to cascade `dropRPC` errors under sustained high byte-rate.
-franz-go pipelines multiple ProduceRequests on one connection via
-request-ID correlation in the Kafka wire protocol — a change
-Holocron's wire format would need to adopt (currently `conn.call`
-holds a per-connection mutex, so one RPC at a time) to close this
-gap. Multi-partition workloads already parallelize naturally since
-each partition has its own batcher.
+Holocron now **beats Redpanda at 100 B**; trails 2-5× at 1-10 KiB.
+The remaining gap is on the broker side: `serveConn` processes one
+request at a time per connection, so even with the client pipelining
+up to 5 in flight, the broker still handles them serially. Wire v11
+reqIDs (shipped) + pipelined client `conn.call` (shipped) are the
+foundation; the next step is broker-side concurrent request handling.
+Multi-partition workloads already parallelize naturally since each
+batcher owns its own goroutine and partitions sit on separate broker
+locks.
 
-The 100 KiB row now runs cleanly thanks to the serialization —
-before it would crash the connection mid-bench from backpressure
-cascade.
+**Ordering caveat**: `WithMaxInFlight(n>1)` on the linger path means
+concurrent sub-goroutines race on the shared connection write mutex;
+Go's scheduler picks which wins first, so strict per-partition
+append order is best-effort. Callers that need strict order should
+keep `WithMaxInFlight(1)` (the default), matching Kafka's
+`max.in.flight.requests.per.connection` semantics where the default
+of 5 loses order unless the broker enforces it via idempotency.
 
 ## What this means
 
