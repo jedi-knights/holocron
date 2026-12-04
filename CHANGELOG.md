@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.26.0 (2026-12-04)
+
+### Features
+
+- **sdk:** serialize flush goroutine per batcher; close 100 KiB gap (cb99ac4)
+
 ## 0.25.0 (2026-12-04)
 
 ### Features
