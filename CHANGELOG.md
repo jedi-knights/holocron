@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.21.0 (2026-12-04)
+
+### Features
+
+- **bench:** end-to-end latency harness across all three brokers (b6210fd)
+
 ## 0.20.0 (2026-12-04)
 
 ### Features
