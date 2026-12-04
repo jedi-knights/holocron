@@ -3,6 +3,7 @@ go 1.23
 use (
 	./bench
 	./bench-nats
+	./bench-redpanda
 	./broker
 	./cli
 	./connect

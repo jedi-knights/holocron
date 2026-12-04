@@ -68,3 +68,9 @@ bench-json:
 # so running without the script-start is safe (just prints "skip").
 bench-vs-nats:
 	cd bench-nats && $(GO) test -bench=. -benchtime=5s -run=^$$ ./...
+
+# Comparative bench against a running Redpanda broker. Requires
+# Docker — `scripts/start-redpanda.sh` spins up redpanda:v24.2.1 on
+# 127.0.0.1:9092. The bench skips cleanly when no broker is reachable.
+bench-vs-redpanda:
+	cd bench-redpanda && $(GO) test -bench=. -benchtime=5s -run=^$$ ./...
