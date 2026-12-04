@@ -88,8 +88,10 @@ type Bucket struct {
 	producer  *sdk.Producer
 
 	mu           sync.RWMutex
+	closed       bool
 	materialized bool
 	entries      map[string]entry
+	watchers     []*Watcher
 }
 
 type entry struct {
@@ -161,10 +163,31 @@ func (b *Bucket) Refresh(ctx context.Context) error {
 	return b.ensureMaterialized(ctx)
 }
 
-// Close releases the bucket's producer. Pending async Puts drain
-// before Close returns.
+// Close stops every active Watcher on this bucket and releases the
+// underlying producer. Pending async Puts drain before Close returns.
+// Idempotent: a second Close is a no-op.
 func (b *Bucket) Close() error {
+	b.mu.Lock()
+	if b.closed {
+		b.mu.Unlock()
+		return nil
+	}
+	b.closed = true
+	watchers := b.watchers
+	b.watchers = nil
+	b.mu.Unlock()
+	for _, w := range watchers {
+		_ = w.Close()
+	}
 	return b.producer.Close()
+}
+
+// registerWatcher records w so Bucket.Close can tear it down. Called
+// by Watch after the watcher's goroutine is running.
+func (b *Bucket) registerWatcher(w *Watcher) {
+	b.mu.Lock()
+	b.watchers = append(b.watchers, w)
+	b.mu.Unlock()
 }
 
 // ensureMaterialized blocks the caller until the bucket's in-memory
