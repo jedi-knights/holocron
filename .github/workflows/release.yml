@@ -3,12 +3,18 @@ name: Release
 # Runs on every push to main. go-semantic-release analyzes conventional
 # commits since the last tag to determine whether a release is warranted,
 # and if so, computes the next semantic version, writes CHANGELOG.md and
-# VERSION, creates the git tag, and pushes back to main with [skip ci].
-# The resulting v* tag then triggers goreleaser.yml for binary distribution.
+# VERSION, creates the git tag, and pushes them back to main. The
+# resulting v* tag then triggers goreleaser.yml for binary distribution.
 #
 # Branch protection on main is the gate — only PRs with green CI reach
 # main — so a separate CI-on-main run before this would duplicate work
 # already done on the PR.
+#
+# workflow_dispatch is kept as a manual escape hatch for the rare case
+# the push trigger gets suppressed (GitHub Actions treats the substring
+# [skip␣ci] — or any of its aliases — anywhere in the push's commit
+# messages as "skip every workflow for this push." Any commit or PR
+# body that quotes those markers literally will trip the guard.)
 
 on:
   push:
@@ -16,6 +22,7 @@ on:
     paths-ignore:
       - "CHANGELOG.md"
       - "VERSION"
+  workflow_dispatch:
 
 # Ensure only one release runs at a time. cancel-in-progress: false queues
 # the second run rather than dropping it; once the first completes and the
