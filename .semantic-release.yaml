@@ -9,19 +9,23 @@
 # runs unconditionally and finds the eight go.work modules, then
 # planRepo uses projects[0] (broker) and its tag prefix. The
 # ConfiguredDiscoverer wins over WorkspaceDiscoverer on first-match
-# semantics, so defining one explicit project with an empty
-# tag_prefix is what actually produces unprefixed `v0.1.0` tags.
-# tag_service.go routes through project_tag_format whenever the
-# project's Name is non-empty, bypassing tag_format. Override both
-# so the explicit `holocron` project doesn't produce `holocron/v…`.
+# semantics, so a single explicit project is what suppresses workspace
+# discovery.
+#
+# The project must have `name: ""` (not `name: holocron`), because
+# ConfiguredDiscoverer treats an empty `tag_prefix` as "not set" and
+# defaults the in-memory TagPrefix to `Name + "/"`. With `name: holocron`
+# that produced `TagPrefix: "holocron/"`, and planRepo then looked up
+# the latest tag as `holocron/v*` instead of `v*` — never finding v0.1.0
+# and trying to re-mint it on every run. `name: ""` makes the default
+# prefix "/" which planRepo trims to "" — matching the unprefixed tags
+# goreleaser.yml expects.
 release_mode: repo
 tag_format: "v{{.Version}}"
-project_tag_format: "v{{.Version}}"
 
 projects:
-  - name: holocron
+  - name: ""
     path: .
-    tag_prefix: ""
 
 # Let GoReleaser publish the GitHub Release (it already runs on the
 # v*.*.* tag push and produces the artifacts we want attached).
