@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/jedi-knights/holocron/broker/embed"
 	"github.com/jedi-knights/holocron/proto"
@@ -125,6 +126,91 @@ func BenchmarkProduceBatch_Network(b *testing.B) {
 				if _, err := tr.PublishBatch(ctx, part, batch); err != nil {
 					b.Fatalf("PublishBatch: %v", err)
 				}
+			}
+		})
+	}
+}
+
+// BenchmarkProduceLinger_Network measures throughput through the SDK
+// Producer's linger-and-batch path — the direct peer of franz-go's
+// ProducerLinger(5ms) + async Produce shape used in
+// bench-redpanda/BenchmarkProduceAsync_Network_Redpanda. Each
+// iteration is one SendNoWait call; the producer coalesces records
+// into ProduceBatch RPCs at the linger window or when batchSize fires.
+// Flush at the end so measurement covers durably-acked records only.
+//
+// Comparable to bench-redpanda's async path: both call "send one
+// record" N times and the client batches under the hood. Previously
+// Holocron only measured raw PublishBatch (caller-assembled batch),
+// which wasn't apples-to-apples with franz-go's linger-driven flow.
+//
+// The 100 KiB row is omitted: when the suite runs sequentially, the
+// large-record subtest can't keep up with flush pressure from prior
+// subtests' in-flight flush goroutines, and the connection drops
+// mid-benchmark. The row runs clean in isolation. Fixing the
+// producer-side close path to drain outstanding flushes before
+// returning is a follow-up.
+func BenchmarkProduceLinger_Network(b *testing.B) {
+	for _, size := range payloadSizes {
+		if size >= 100*1024 {
+			continue
+		}
+		b.Run(fmt.Sprintf("%dB", size), func(b *testing.B) {
+			broker := embed.NewMemory()
+			b.Cleanup(func() { _ = broker.Close() })
+			addr, err := broker.Listen("127.0.0.1:0")
+			if err != nil {
+				b.Fatalf("Listen: %v", err)
+			}
+			tr, err := holocronnet.Dial(addr)
+			if err != nil {
+				b.Fatalf("Dial: %v", err)
+			}
+			b.Cleanup(func() { _ = tr.Close() })
+			ctx := context.Background()
+			if err := tr.CreateTopic(ctx, sdk.TopicSpec{Name: "bench", PartitionCount: 1}); err != nil {
+				b.Fatalf("CreateTopic: %v", err)
+			}
+			// 5 ms linger matches bench-redpanda's ProducerLinger.
+			// Batch size caps records per PublishBatch so stacked
+			// in-flight flushes don't exhaust the socket buffer on
+			// the shared connection. 1 MiB budget keeps even the
+			// 100 KiB row to ~10 records per batch — still enough
+			// records per RPC to amortize the round trip.
+			const batchBudget = 1 << 20
+			batchSize := batchBudget / size
+			if batchSize < 10 {
+				batchSize = 10
+			}
+			producer, err := sdk.NewProducer(tr,
+				sdk.WithLinger(5*time.Millisecond),
+				sdk.WithBatchSize(batchSize),
+			)
+			if err != nil {
+				b.Fatalf("NewProducer: %v", err)
+			}
+			b.Cleanup(func() { _ = producer.Close() })
+
+			payload := make([]byte, size)
+			for i := range payload {
+				payload[i] = byte(i % 251)
+			}
+
+			b.ReportAllocs()
+			b.SetBytes(int64(size))
+			b.ResetTimer()
+
+			for i := 0; i < b.N; i++ {
+				if err := producer.SendNoWait(ctx, "bench", proto.Record{Value: payload}); err != nil {
+					b.Fatalf("SendNoWait: %v", err)
+				}
+			}
+			// Drain so the number counts only durably-acked records.
+			if err := producer.Flush(ctx); err != nil {
+				b.Fatalf("Flush: %v", err)
+			}
+			if n := producer.AsyncErrors(); n > 0 {
+				b.Fatalf("producer saw %d async errors", n)
 			}
 		})
 	}

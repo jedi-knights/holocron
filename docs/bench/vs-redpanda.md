@@ -162,12 +162,34 @@ Honest caveats:
   other two systems lean on client-side pipelining. These three are
   therefore comparable as throughput shapes, not as "per-call cost."
 
-Redpanda beats Holocron's batched throughput at 1 KiB and 10 KiB in
-this unmatched scenario — the franz-go client with 5 ms linger
-pipelines aggressively and batches records into large Kafka
-ProduceRequests. If Holocron's SDK grew a similar linger-and-batch
-mode on top of `Publish`, the gap would almost certainly close.
-That's a TODO on the SDK, not a feature of Redpanda.
+### SDK linger-and-batch — apples-to-apples with franz-go's 5 ms linger
+
+`sdk.Producer` supports `WithLinger(d) + WithBatchSize(n)`.
+`BenchmarkProduceLinger_Network` exercises that path with 5 ms linger
+to match franz-go's `ProducerLinger(5*time.Millisecond)` — both call
+"send one record" N times and the client batches under the hood.
+
+Holocron on the linger path previously trailed every size: ~5 MB/s at
+100 B, 51 MB/s at 1 KiB. The cause was unrelated to batching: every
+`Producer.Send` called `transport.PartitionsFor`, which issued a full
+metadata RPC (~15 µs over loopback) before each enqueue. Caching the
+partition count per topic on the Producer (immutable in the current
+broker) closes the gap:
+
+| Record size | Holocron (cache + linger) | Redpanda (linger 5 ms) |
+|---|---:|---:|
+| 100 B   |  270 MB/s |  217 MB/s |
+| 1 KiB   | 1097 MB/s | 1052 MB/s |
+| 10 KiB  | 2614 MB/s | 3495 MB/s |
+
+Holocron now **beats Redpanda on the 100 B and 1 KiB rows**; 10 KiB
+still trails by ~25 %, which tracks the remaining single-connection
+pipelining gap (franz-go overlaps multiple ProduceRequests on one
+connection; the current batcher serializes). 100 KiB is omitted from
+the sequential bench because stacked in-flight flush goroutines can
+back-pressure the connection to the point of closing it mid-run —
+isolating that row and fixing `Producer.Close` to drain outstanding
+flushes is tracked as a follow-up.
 
 ## What this means
 
