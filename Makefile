@@ -1,4 +1,4 @@
-.PHONY: build test lint run clean tidy fmt vet broker sdk cli examples
+.PHONY: build test lint run clean tidy fmt vet broker sdk cli examples bench bench-json
 
 BIN_DIR := bin
 GO := go
@@ -7,7 +7,7 @@ GO := go
 # itself a module, so plain `./...` won't expand from the root — every
 # fmt/vet/test/lint/tidy target iterates per-module. Keep this list in
 # sync with go.work.
-MODULES := proto sdk broker cli connect registry streams examples
+MODULES := proto sdk broker cli connect kv object registry streams examples bench
 
 build: broker cli
 
@@ -52,3 +52,12 @@ run: broker
 
 clean:
 	rm -rf $(BIN_DIR)
+
+# bench targets run the suite in ./bench — isolated from the test
+# matrix so CI isn't slowed by them. Results are machine-dependent;
+# commit a baseline to docs/bench/ only on a canonical hardware target.
+bench:
+	cd bench && $(GO) test -bench=. -benchtime=5s -run=^$$ ./...
+
+bench-json:
+	cd bench && $(GO) test -bench=. -benchtime=5s -benchmem -run=^$$ -json ./...
