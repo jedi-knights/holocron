@@ -1,0 +1,143 @@
+# Holocron vs NATS JetStream — first comparative snapshot
+
+The CLAUDE.md thesis is that Holocron is a better choice than NATS
+JetStream for a Go-native broker. This page is where that claim
+starts carrying measured weight.
+
+> **This is a workstation snapshot, not a canonical benchmark.** Both
+> brokers run on one laptop; macOS Docker adds a Linux-VM hop for
+> NATS; neither side is pinned to a reproducible hardware target.
+> The numbers below are a first data point, honest about their
+> limits. Publish-grade numbers will come from a dedicated bench VM.
+
+## Setup
+
+Both brokers were co-resident on the client machine. The Holocron
+broker runs as a native macOS/arm64 binary (Apple M2 Ultra, Go
+1.23). NATS runs in `nats:2.10 -js` via Docker Desktop — the
+docker-on-macOS hop adds ~10-30 µs of latency on the loopback path
+and biases NATS slightly worse than a native build would. **That
+bias does not close the 3-4× gap below** (every scenario is
+dominated by server-side work, not the hop), but on Linux hosts the
+ratios would narrow.
+
+Common configuration:
+- **Single broker instance**, no replication (`replicas = 1` on the NATS
+  stream).
+- **File-backed durability** (`FileStorage` on NATS, Holocron's
+  default disk store on the embedded broker).
+- **One logical partition / subject**: Holocron topic with
+  `PartitionCount = 1`; NATS stream `bench` with a single subject
+  `bench.events`.
+- **Same payload sizes**: 100 B, 1 KiB, 10 KiB, 100 KiB.
+- **Same client count**: one producer on one connection.
+
+Harness:
+- Holocron: `bench/produce_test.go`,
+  `BenchmarkProduce_Network` (synchronous, one record per `Publish`)
+  and `BenchmarkProduceBatch_Network` (batched, 100 records per
+  `PublishBatch`).
+- NATS: `bench-nats/produce_test.go`, `BenchmarkProduce_Network_NATS`
+  (synchronous, one message per `Publish`) and
+  `BenchmarkProduceAsync_Network_NATS` (pipelined `PublishAsync`,
+  drained via `PublishAsyncComplete`).
+
+The synchronous scenarios are directly comparable: each
+`Publish`/`Publish` call blocks until the broker durably acks.
+The pipelined scenarios compare throughput shape, not latency.
+
+Bring up the NATS broker with:
+
+```
+scripts/start-nats.sh         # docker run nats:2.10 -js
+make bench-vs-nats            # run the comparison suite
+scripts/start-nats.sh stop
+```
+
+## Snapshot (2026-12-04, Apple M2 Ultra, darwin/arm64, Docker 4.x)
+
+### Synchronous single-record publish (per-message ack)
+
+| Record size | Holocron | NATS JetStream | **Holocron faster by** |
+|---|---:|---:|---:|
+| 100 B   | 81.7 µs / 1.22 MB/s   | 332.7 µs / 0.30 MB/s   | **4.1×** |
+| 1 KiB   | 73.3 µs / 13.96 MB/s  | 243.3 µs / 4.21 MB/s   | **3.3×** |
+| 10 KiB  | 78.6 µs / 130.23 MB/s | 215.2 µs / 47.58 MB/s  | **2.7×** |
+| 100 KiB | 111.1 µs / 921.99 MB/s| 339.8 µs / 301.33 MB/s | **3.1×** |
+
+Each row is `go test -bench -benchtime=100x` on the same workstation.
+
+**Interpretation**: for the shape users most often reach for —
+"send one record, block until it's durable, do the next one" —
+Holocron's per-record latency is **3-4× lower** than NATS JetStream
+on this hardware. The gap is consistent across record sizes, which
+suggests it's server-side work (encoding, storage write path),
+not RTT overhead that would be proportional to bytes.
+
+### Pipelined publishes (batched vs async)
+
+Measured differently on each side because the SDKs expose different
+primitives:
+
+- **Holocron** uses `PublishBatch(ctx, p, records)` — one RPC with
+  100 records; one ack covers the batch.
+- **NATS** uses `PublishAsync(subject, payload)` in a tight loop;
+  acks drain in the background via `PublishAsyncComplete`.
+
+To keep the comparison honest, we compare **payload throughput
+(MB/s)** rather than per-call latency:
+
+| Record size | Holocron (100-rec batch) | NATS (async) | Ratio |
+|---|---:|---:|---:|
+| 100 B   |  69.7 MB/s |  18.0 MB/s | **3.9×** |
+| 1 KiB   | 498.3 MB/s | 147.7 MB/s | **3.4×** |
+| 10 KiB  | 1354.7 MB/s| 379.7 MB/s | **3.6×** |
+| 100 KiB | 1528.1 MB/s| 846.2 MB/s | **1.8×** |
+
+The gap narrows at 100 KiB where both systems are bandwidth-limited
+rather than per-message-overhead-limited, but even there Holocron is
+~2× faster.
+
+## What this means
+
+For workloads where "durable per-record publish latency" matters —
+event sourcing, orchestration audit logs, financial-tick streams —
+the current data suggests a user picking between NATS JetStream and
+Holocron on similar operational shape (single Go binary, no Kafka
+wire protocol) gets meaningfully lower publish latency and higher
+throughput with Holocron on identical hardware.
+
+**Caveats, loudly**:
+
+1. One hardware target (Apple M2 Ultra), one OS (macOS), one
+   containerization pattern (NATS in Docker, Holocron native).
+   Replication on Linux bare metal is the next experiment.
+2. NATS JetStream has features Holocron doesn't (subject hierarchies,
+   KV, Object store — the last two Holocron now also has, but newer).
+   These numbers measure the overlap, not the superset.
+3. The Holocron side uses a single partition; multi-partition
+   throughput scaling isn't in this snapshot (follow-up bench).
+4. NATS's `PublishAsync` has a 4000-message outstanding window; if
+   `b.N` is pushed much higher than that, throughput drops. Our runs
+   stayed under.
+
+## Follow-ups
+
+1. **Dedicated bench hardware target.** A Linux bare-metal or
+   dedicated-VM target so the snapshot becomes a canonical baseline
+   both communities can point to. Candidate: Hetzner or OVH dedicated
+   box; alternatively a Framework 13 with the shared machine.
+2. **Redpanda comparison** — same scenarios, same box, Redpanda
+   via its single-binary mode.
+3. **End-to-end latency** — produce timestamp → consume timestamp
+   percentiles. `testing.B` can't measure percentiles natively; needs
+   a custom harness.
+4. **Replication factor R=3** comparison. All three brokers support
+   it; comparing durability-mode throughput is the next honest axis.
+5. **Multi-producer throughput ceiling**. Single-producer numbers
+   are the lower bound on total broker throughput; parallel producers
+   are what matters for capacity planning.
+
+See [`bench-nats/produce_test.go`](../../bench-nats/produce_test.go)
+for the NATS harness and [`bench/produce_test.go`](../../bench/produce_test.go)
+for the Holocron side.
