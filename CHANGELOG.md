@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.0 (2026-12-04)
+
+### Features
+
+- **topic:** per-topic compaction policy (9556f6b)
+
 ## 0.4.0 (2026-12-04)
 
 ### Features
