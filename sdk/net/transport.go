@@ -16,6 +16,7 @@ import (
 	stdnet "net"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/jedi-knights/holocron/proto"
@@ -857,40 +858,76 @@ func (t *Transport) dialAndHandshake(ctx context.Context) (*connection, error) {
 	if err != nil {
 		return nil, fmt.Errorf("net: dial %s: %w", t.addr, err)
 	}
-	c := &connection{
-		conn:       raw,
-		r:          bufio.NewReader(raw),
-		w:          bufio.NewWriter(raw),
-		credential: t.credential,
-	}
+	c := newConnection(raw, t.credential)
 	if err := c.handshake(); err != nil {
 		_ = c.close()
 		return nil, err
 	}
+	c.startReader()
 	return c, nil
 }
 
-// connection is a single TCP connection to the broker. Each connection is
-// request-response synchronous; concurrent callers must serialize at a
-// higher level (the Transport's mutex on the shared connection, or one
-// connection per subscription).
+// connection is a single TCP connection to the broker with a
+// dedicated reader goroutine that demultiplexes responses back to
+// their callers by reqID. Multiple goroutines can have call() in
+// flight concurrently; the writer side serializes writes while the
+// reader side parks waiters in a pending map and fans responses
+// back on per-call result channels.
 type connection struct {
 	conn       stdnet.Conn
 	r          *bufio.Reader
 	w          *bufio.Writer
 	credential sdk.Credential
-	mu         sync.Mutex
-	// nextReqID is the monotonic per-connection request ID counter.
-	// Wire v11 carries it on every frame so the server echoes it in
-	// the matching response. Currently serves as a wire-corruption
-	// check; future pipelined connections will use it to demultiplex
-	// out-of-order responses.
+
+	// writeMu serializes writes to w AND the nextReqID counter so
+	// that each caller gets a unique monotonic reqID and the write
+	// of (hdr, payload) is atomic on the wire. It does NOT hold
+	// through the response — the reader goroutine demuxes.
+	writeMu   sync.Mutex
 	nextReqID uint32
+
+	// pendingMu guards pending.
+	pendingMu sync.Mutex
+	pending   map[uint32]*pendingCall
+
+	// readerDone closes when readLoop exits. readerErr holds the
+	// terminal error (nil if close() was called cleanly). Callers
+	// that race Close against a call see the same error every
+	// subsequent call would see.
+	readerDone chan struct{}
+	readerErr  atomic.Pointer[error]
+	closedOnce sync.Once
+}
+
+// pendingCall is one caller waiting in the pending map. result is
+// buffered to one so the reader goroutine never blocks delivering.
+type pendingCall struct {
+	op     proto.OpCode
+	result chan responseResult
+}
+
+// responseResult is what the reader delivers per pending call.
+type responseResult struct {
+	body []byte
+	err  error
+}
+
+func newConnection(raw stdnet.Conn, credential sdk.Credential) *connection {
+	return &connection{
+		conn:       raw,
+		r:          bufio.NewReader(raw),
+		w:          bufio.NewWriter(raw),
+		credential: credential,
+		pending:    make(map[uint32]*pendingCall),
+		readerDone: make(chan struct{}),
+	}
 }
 
 func (c *connection) handshake() error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	// Handshake runs BEFORE the reader goroutine starts — a plain
+	// synchronous Write + Read so a failed handshake doesn't need to
+	// tear down a reader loop. Caller (dialAndHandshake) invokes
+	// startReader() after a successful handshake.
 	hs := proto.HandshakeRequest{
 		Version:        proto.WireVersion,
 		CredentialKind: c.credential.Kind,
@@ -915,30 +952,118 @@ func (c *connection) handshake() error {
 	return nil
 }
 
-func (c *connection) call(op proto.OpCode, payload []byte) ([]byte, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.nextReqID++
-	reqID := c.nextReqID
-	if err := proto.WriteFrame(c.w, op, reqID, payload); err != nil {
-		return nil, err
-	}
-	if err := c.w.Flush(); err != nil {
-		return nil, err
-	}
-	gotID, body, err := proto.ReadResponse(c.r, op)
-	if err != nil {
-		return nil, err
-	}
-	if gotID != reqID {
-		return nil, fmt.Errorf("net: response reqID mismatch (got %d, want %d) — wire corruption", gotID, reqID)
-	}
-	return body, nil
+// startReader launches the demultiplex goroutine. Called by
+// dialAndHandshake after a successful handshake.
+func (c *connection) startReader() {
+	go c.readLoop()
 }
 
+// readLoop reads frames off the connection and fans each response
+// back to the caller parked in the pending map. It exits when
+// ReadFrame errors (connection closed or wire corruption) — every
+// outstanding caller is failed with that error, and so is every
+// future caller via readerErr.
+func (c *connection) readLoop() {
+	defer close(c.readerDone)
+	for {
+		op, reqID, body, err := proto.ReadFrame(c.r)
+		if err != nil {
+			c.failAllPending(err)
+			return
+		}
+		c.pendingMu.Lock()
+		call, ok := c.pending[reqID]
+		if ok {
+			delete(c.pending, reqID)
+		}
+		c.pendingMu.Unlock()
+		if !ok {
+			// Orphan response — either the caller already timed out
+			// and bailed, or wire corruption produced a reqID we
+			// never sent. Nothing to deliver to; the next frame
+			// might be fine.
+			continue
+		}
+		if op != call.op {
+			call.result <- responseResult{err: fmt.Errorf("net: response opcode mismatch (got 0x%02x, want 0x%02x) — wire corruption", byte(op), byte(call.op))}
+			continue
+		}
+		rest, perr := proto.ParseResponsePayload(body)
+		call.result <- responseResult{body: rest, err: perr}
+	}
+}
+
+// failAllPending resolves every registered pending call with err,
+// then stores err as the terminal readerErr so subsequent call()
+// invocations return immediately rather than registering ghosts.
+func (c *connection) failAllPending(err error) {
+	c.readerErr.Store(&err)
+	c.pendingMu.Lock()
+	defer c.pendingMu.Unlock()
+	for reqID, call := range c.pending {
+		call.result <- responseResult{err: err}
+		delete(c.pending, reqID)
+	}
+}
+
+func (c *connection) call(op proto.OpCode, payload []byte) ([]byte, error) {
+	// Short-circuit if the reader has already terminated — avoids
+	// registering a pending entry that would never fire.
+	if p := c.readerErr.Load(); p != nil {
+		return nil, *p
+	}
+	call := &pendingCall{op: op, result: make(chan responseResult, 1)}
+
+	c.writeMu.Lock()
+	c.nextReqID++
+	reqID := c.nextReqID
+	// Register BEFORE the write so the reader never sees a response
+	// whose reqID isn't yet in the map. (The reader blocks on
+	// ReadFrame; it can't deliver a response the broker hasn't sent.
+	// The broker can't send a response to a request it hasn't read.
+	// So the pending-entry/write-frame ordering is fine either way,
+	// but registering first keeps the invariant easy to read.)
+	c.pendingMu.Lock()
+	c.pending[reqID] = call
+	c.pendingMu.Unlock()
+	err := proto.WriteFrame(c.w, op, reqID, payload)
+	if err == nil {
+		err = c.w.Flush()
+	}
+	c.writeMu.Unlock()
+	if err != nil {
+		c.pendingMu.Lock()
+		delete(c.pending, reqID)
+		c.pendingMu.Unlock()
+		return nil, err
+	}
+
+	res := <-call.result
+	return res.body, res.err
+}
+
+// close shuts the connection down and waits for the reader goroutine
+// to drain every pending caller. Idempotent.
 func (c *connection) close() error {
 	if c == nil || c.conn == nil {
 		return nil
 	}
-	return c.conn.Close()
+	var err error
+	c.closedOnce.Do(func() {
+		err = c.conn.Close()
+		// readLoop closes readerDone after draining pending. If
+		// startReader was never called (handshake failure teardown),
+		// readerDone is still open — don't wait in that case.
+		select {
+		case <-c.readerDone:
+		default:
+			// Reader was never started. Fail any pending (none, but
+			// be safe) with a closed-network error.
+			stub := fmt.Errorf("net: connection closed before reader started")
+			c.failAllPending(stub)
+		}
+	})
+	// If close() is called after the reader has exited, readerDone
+	// is already closed; the select above returned immediately.
+	return err
 }

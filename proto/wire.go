@@ -290,19 +290,28 @@ func ReadResponse(r io.Reader, op OpCode) (uint32, []byte, error) {
 	if got != op {
 		return 0, nil, fmt.Errorf("proto: expected opcode 0x%02x, got 0x%02x", byte(op), byte(got))
 	}
+	rest, perr := ParseResponsePayload(body)
+	return reqID, rest, perr
+}
+
+// ParseResponsePayload decodes a response's status byte and either
+// returns the OK body or a *ProtocolError. Exposed so a pipelined
+// client that reads frames with ReadFrame (and demuxes by reqID) can
+// reuse the same error decoding as the synchronous ReadResponse path.
+func ParseResponsePayload(body []byte) ([]byte, error) {
 	if len(body) == 0 {
-		return 0, nil, errors.New("proto: response missing status byte")
+		return nil, errors.New("proto: response missing status byte")
 	}
 	status := Status(body[0])
 	rest := body[1:]
 	if status == StatusOK {
-		return reqID, rest, nil
+		return rest, nil
 	}
 	msg, _, err := decodeString(rest)
 	if err != nil {
 		msg = ""
 	}
-	return reqID, nil, &ProtocolError{Status: status, Message: msg}
+	return nil, &ProtocolError{Status: status, Message: msg}
 }
 
 // ===== Request / Response payload types =====
