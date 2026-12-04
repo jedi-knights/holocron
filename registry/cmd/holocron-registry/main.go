@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/jedi-knights/holocron/proto"
+	"github.com/jedi-knights/holocron/sdk"
 	holocronnet "github.com/jedi-knights/holocron/sdk/net"
 
 	"github.com/jedi-knights/holocron/registry"
@@ -47,7 +48,7 @@ func run(args []string) error {
 	}
 	defer tr.Close()
 
-	if err := tr.CreateTopic(ctx, *topic, 1); err != nil && !proto.IsStatus(err, proto.StatusInvalidRequest) {
+	if err := tr.CreateTopic(ctx, sdk.TopicSpec{Name: *topic, PartitionCount: 1}); err != nil && !proto.IsStatus(err, proto.StatusInvalidRequest) {
 		return fmt.Errorf("create %s: %w", *topic, err)
 	}
 

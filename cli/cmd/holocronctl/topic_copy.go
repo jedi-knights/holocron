@@ -164,5 +164,6 @@ type Transport interface {
 	Heartbeat(ctx context.Context, group, memberID string, generation int32, maxWait time.Duration) (sdk.HeartbeatResult, error)
 	LeaveGroup(ctx context.Context, group, memberID string) error
 	Sync(ctx context.Context, p proto.PartitionRef) error
+	CreateTopic(ctx context.Context, spec sdk.TopicSpec) error
 	Close() error
 }

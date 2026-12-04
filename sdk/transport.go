@@ -2,10 +2,32 @@ package sdk
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/jedi-knights/holocron/proto"
 )
+
+// TopicSpec is the client-side shape of a CreateTopic request. Mirrors
+// the broker-side topic.Spec minus Account, which the server stamps
+// from the authenticated Principal's holocron.account claim and
+// clients cannot set directly.
+type TopicSpec struct {
+	Name           string
+	PartitionCount int32
+	RetentionMs    int64
+	SegmentBytes   int64
+	// Compacted enables Kafka-style log compaction for the topic:
+	// the sweeper (when enabled on the broker) rewrites sealed
+	// segments to keep only the latest record per key. Required by
+	// the kv/ layer; opt-in for everything else.
+	Compacted bool
+}
+
+// ErrTopicExists is returned by Transport.CreateTopic when the named
+// topic already exists. Callers building idempotent create-or-use
+// flows should check with errors.Is.
+var ErrTopicExists = errors.New("sdk: topic already exists")
 
 // Transport is the contract between the SDK and the broker. It is a Strategy:
 // Stage 1 ships an in-process implementation (broker/inproc); Stage 3 ships
@@ -64,6 +86,11 @@ type Transport interface {
 	// for the partition. Used by acks=durable producers; in-memory or
 	// already-durable backends treat it as a no-op.
 	Sync(ctx context.Context, p proto.PartitionRef) error
+
+	// CreateTopic registers a new topic with the given spec. Returns
+	// ErrTopicExists when the name is already taken so idempotent
+	// create-or-use flows can detect the case with errors.Is.
+	CreateTopic(ctx context.Context, spec TopicSpec) error
 
 	Close() error
 }

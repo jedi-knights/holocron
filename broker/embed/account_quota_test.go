@@ -38,7 +38,7 @@ func TestEmbed_AccountQuota_ProduceRateLimited(t *testing.T) {
 	defer alice.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if err := alice.CreateTopic(ctx, "alice.events", 1); err != nil {
+	if err := alice.CreateTopic(ctx, sdk.TopicSpec{Name: "alice.events", PartitionCount: 1}); err != nil {
 		t.Fatalf("CreateTopic: %v", err)
 	}
 	producer, err := sdk.NewProducer(alice)
@@ -84,10 +84,10 @@ func TestEmbed_AccountQuota_IsolatesTenants(t *testing.T) {
 	defer bob.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if err := alice.CreateTopic(ctx, "alice.events", 1); err != nil {
+	if err := alice.CreateTopic(ctx, sdk.TopicSpec{Name: "alice.events", PartitionCount: 1}); err != nil {
 		t.Fatalf("alice CreateTopic: %v", err)
 	}
-	if err := bob.CreateTopic(ctx, "bob.events", 1); err != nil {
+	if err := bob.CreateTopic(ctx, sdk.TopicSpec{Name: "bob.events", PartitionCount: 1}); err != nil {
 		t.Fatalf("bob CreateTopic: %v", err)
 	}
 	bobProducer, err := sdk.NewProducer(bob)
@@ -126,7 +126,7 @@ func TestEmbed_AccountQuota_FetchRateLimited(t *testing.T) {
 	defer alice.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if err := alice.CreateTopic(ctx, "alice.events", 1); err != nil {
+	if err := alice.CreateTopic(ctx, sdk.TopicSpec{Name: "alice.events", PartitionCount: 1}); err != nil {
 		t.Fatalf("CreateTopic: %v", err)
 	}
 

@@ -9,6 +9,7 @@ import (
 	"github.com/jedi-knights/holocron/broker/internal/auth"
 	"github.com/jedi-knights/holocron/proto"
 	holocronnet "github.com/jedi-knights/holocron/sdk/net"
+	"github.com/jedi-knights/holocron/sdk"
 )
 
 // Second slice of multi-tenancy isolation (Wave 1): a tenant Principal
@@ -37,7 +38,7 @@ func TestEmbed_AccountNamespace_TenantMustPrefixWithAccount(t *testing.T) {
 	defer cancel()
 
 	// Act / Assert: the happy path — a topic inside alice's namespace.
-	if err := alice.CreateTopic(ctx, "alice.events", 1); err != nil {
+	if err := alice.CreateTopic(ctx, sdk.TopicSpec{Name: "alice.events", PartitionCount: 1}); err != nil {
 		t.Fatalf("CreateTopic(alice.events): %v", err)
 	}
 
@@ -52,7 +53,7 @@ func TestEmbed_AccountNamespace_TenantMustPrefixWithAccount(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			// Act
-			err := alice.CreateTopic(ctx, tt.topic, 1)
+			err := alice.CreateTopic(ctx, sdk.TopicSpec{Name: tt.topic, PartitionCount: 1})
 			// Assert
 			if err == nil {
 				t.Fatalf("CreateTopic(%q) should have been forbidden", tt.topic)
@@ -82,7 +83,7 @@ func TestEmbed_AccountNamespace_UnauthenticatedBrokerIsUnaffected(t *testing.T) 
 	defer cancel()
 
 	// Act / Assert: an unprefixed name must still work.
-	if err := tr.CreateTopic(ctx, "events", 1); err != nil {
+	if err := tr.CreateTopic(ctx, sdk.TopicSpec{Name: "events", PartitionCount: 1}); err != nil {
 		t.Errorf("anonymous CreateTopic(events): %v — namespace rule should not apply without auth", err)
 	}
 }

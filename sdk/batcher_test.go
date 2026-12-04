@@ -88,7 +88,10 @@ func (t *recordingTransport) Heartbeat(_ context.Context, _, _ string, _ int32, 
 }
 func (t *recordingTransport) LeaveGroup(_ context.Context, _, _ string) error    { return nil }
 func (t *recordingTransport) Sync(_ context.Context, _ proto.PartitionRef) error { return nil }
-func (t *recordingTransport) Close() error                                       { return nil }
+func (t *recordingTransport) CreateTopic(_ context.Context, _ sdk.TopicSpec) error {
+	return nil
+}
+func (t *recordingTransport) Close() error { return nil }
 
 func TestProducer_NoLinger_SendsImmediately(t *testing.T) {
 	// Arrange

@@ -846,6 +846,7 @@ func (s *Server) handleCreateTopic(p auth.Principal, body []byte, w io.Writer) e
 		RetentionMs:    req.RetentionMs,
 		SegmentBytes:   req.SegmentBytes,
 		Account:        p.Account,
+		Compacted:      req.Compacted,
 	})
 	if err != nil {
 		return s.respondError(w, proto.OpCreateTopic, err)
