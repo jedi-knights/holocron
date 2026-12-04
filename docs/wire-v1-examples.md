@@ -1,7 +1,7 @@
 # Wire v1 — byte-level examples
 
 Generated from `scripts/wire-capture/main.go` against `proto.StableAPIVersion = 1`,
-`proto.WireVersion = 10`. Regenerate with:
+`proto.WireVersion = 11`. Regenerate with:
 
 ```
 go run ./scripts/wire-capture --format=markdown > docs/wire-v1-examples.md
@@ -20,7 +20,7 @@ in an SDK test suite rather than parsing these dumps.
 Client identifies itself with an API-key credential at connection open.
 
 ```
-00000000  0a 01 00 00 00 0f 65 78  61 6d 70 6c 65 2d 61 70  |......example-ap|
+00000000  0b 01 00 00 00 0f 65 78  61 6d 70 6c 65 2d 61 70  |......example-ap|
 00000010  69 2d 6b 65 79                                    |i-key|
 ```
 

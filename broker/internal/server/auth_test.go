@@ -180,7 +180,7 @@ func TestServer_SetAPIKeys_EmptyClearsVerifier(t *testing.T) {
 func newHandshakeFrame(t *testing.T, hs proto.HandshakeRequest) (in *bytes.Buffer, out *bytes.Buffer) {
 	t.Helper()
 	in = &bytes.Buffer{}
-	if err := proto.WriteFrame(in, proto.OpHandshake, hs.Encode()); err != nil {
+	if err := proto.WriteFrame(in, proto.OpHandshake, 0, hs.Encode()); err != nil {
 		t.Fatalf("WriteFrame: %v", err)
 	}
 	return in, &bytes.Buffer{}

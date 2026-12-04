@@ -51,7 +51,14 @@ var wireCRCTable = crc32.MakeTable(crc32.Castagnoli)
 //	    bearer is still encodable via CredentialKind=APIKey for
 //	    a pre-alpha transition window; verifier policy moves into
 //	    broker/internal/auth in PR 3.
-const WireVersion uint8 = 10
+//	v11: every frame carries a 4-byte reqID after the opcode so a
+//	    client can pipeline requests on one connection and match
+//	    responses back. The broker echoes the reqID in its matching
+//	    response. The broker still processes one request at a time
+//	    per connection (responses come back in order), so the field
+//	    is also a foundation for broker-side multiplexing without
+//	    another wire break later.
+const WireVersion uint8 = 11
 
 // StableAPIVersion is the externally-stable contract version that
 // non-Go SDKs (holocron-python, holocron-typescript, ...) pin against.
@@ -200,39 +207,51 @@ func IsStatus(err error, s Status) bool {
 
 // Wire frame:
 //
-//	[4 bytes: payload length, BE uint32]
+//	[4 bytes: body length, BE uint32]  (body = op + reqID + payload)
 //	[1 byte:  opcode]
+//	[4 bytes: reqID, BE uint32]        (echoed by the broker in the
+//	                                    matching response; 0 for the
+//	                                    handshake exchange)
 //	[payload]
 //
 // On responses the payload begins with a 1-byte status; status != OK means
 // the rest of the payload is a length-prefixed UTF-8 error message.
+//
+// The reqID exists so a client can pipeline multiple requests on one
+// connection and match responses to requests even though the broker
+// currently processes each request sequentially per connection
+// (responses come back in order). It also future-proofs for broker-
+// side out-of-order processing.
 
-// ReadFrame reads a single wire frame from r. It returns the opcode and
-// the bytes that follow it (i.e., the request or response body).
-func ReadFrame(r io.Reader) (OpCode, []byte, error) {
+// ReadFrame reads a single wire frame from r. It returns the opcode,
+// the request ID, and the bytes that follow (i.e., the request or
+// response payload).
+func ReadFrame(r io.Reader) (OpCode, uint32, []byte, error) {
 	var lenBuf [4]byte
 	if _, err := io.ReadFull(r, lenBuf[:]); err != nil {
-		return 0, nil, err
+		return 0, 0, nil, err
 	}
 	n := binary.BigEndian.Uint32(lenBuf[:])
-	if n == 0 {
-		return 0, nil, errors.New("proto: empty frame")
+	if n < 5 {
+		return 0, 0, nil, fmt.Errorf("proto: short frame (%d bytes)", n)
 	}
 	if n > maxFrameBytes {
-		return 0, nil, fmt.Errorf("proto: frame too large (%d bytes)", n)
+		return 0, 0, nil, fmt.Errorf("proto: frame too large (%d bytes)", n)
 	}
 	body := make([]byte, n)
 	if _, err := io.ReadFull(r, body); err != nil {
-		return 0, nil, err
+		return 0, 0, nil, err
 	}
-	return OpCode(body[0]), body[1:], nil
+	reqID := binary.BigEndian.Uint32(body[1:5])
+	return OpCode(body[0]), reqID, body[5:], nil
 }
 
-// WriteFrame writes opcode + payload to w as a single wire frame.
-func WriteFrame(w io.Writer, op OpCode, payload []byte) error {
-	var hdr [5]byte
-	binary.BigEndian.PutUint32(hdr[:4], uint32(1+len(payload)))
+// WriteFrame writes opcode + reqID + payload to w as a single wire frame.
+func WriteFrame(w io.Writer, op OpCode, reqID uint32, payload []byte) error {
+	var hdr [9]byte
+	binary.BigEndian.PutUint32(hdr[:4], uint32(5+len(payload)))
 	hdr[4] = byte(op)
+	binary.BigEndian.PutUint32(hdr[5:9], reqID)
 	if _, err := w.Write(hdr[:]); err != nil {
 		return err
 	}
@@ -244,44 +263,46 @@ func WriteFrame(w io.Writer, op OpCode, payload []byte) error {
 	return nil
 }
 
-// WriteResponse writes a response frame with status + body.
-func WriteResponse(w io.Writer, op OpCode, status Status, body []byte) error {
+// WriteResponse writes a response frame carrying the request's reqID,
+// a status byte, and body.
+func WriteResponse(w io.Writer, op OpCode, reqID uint32, status Status, body []byte) error {
 	payload := make([]byte, 0, 1+len(body))
 	payload = append(payload, byte(status))
 	payload = append(payload, body...)
-	return WriteFrame(w, op, payload)
+	return WriteFrame(w, op, reqID, payload)
 }
 
 // WriteErrorResponse writes a non-OK response with a UTF-8 message.
-func WriteErrorResponse(w io.Writer, op OpCode, status Status, msg string) error {
+func WriteErrorResponse(w io.Writer, op OpCode, reqID uint32, status Status, msg string) error {
 	body := encodeString(nil, msg)
-	return WriteResponse(w, op, status, body)
+	return WriteResponse(w, op, reqID, status, body)
 }
 
-// ReadResponse reads a response frame, expecting opcode op. It returns the
-// body that follows the status byte; non-OK responses are returned as a
-// *ProtocolError.
-func ReadResponse(r io.Reader, op OpCode) ([]byte, error) {
-	got, body, err := ReadFrame(r)
+// ReadResponse reads a response frame, expecting opcode op. Returns the
+// reqID and the body that follows the status byte; non-OK responses
+// become *ProtocolError. The caller is expected to have sent a request
+// with the same op; mismatches signal wire corruption.
+func ReadResponse(r io.Reader, op OpCode) (uint32, []byte, error) {
+	got, reqID, body, err := ReadFrame(r)
 	if err != nil {
-		return nil, err
+		return 0, nil, err
 	}
 	if got != op {
-		return nil, fmt.Errorf("proto: expected opcode 0x%02x, got 0x%02x", byte(op), byte(got))
+		return 0, nil, fmt.Errorf("proto: expected opcode 0x%02x, got 0x%02x", byte(op), byte(got))
 	}
 	if len(body) == 0 {
-		return nil, errors.New("proto: response missing status byte")
+		return 0, nil, errors.New("proto: response missing status byte")
 	}
 	status := Status(body[0])
 	rest := body[1:]
 	if status == StatusOK {
-		return rest, nil
+		return reqID, rest, nil
 	}
 	msg, _, err := decodeString(rest)
 	if err != nil {
 		msg = ""
 	}
-	return nil, &ProtocolError{Status: status, Message: msg}
+	return reqID, nil, &ProtocolError{Status: status, Message: msg}
 }
 
 // ===== Request / Response payload types =====
