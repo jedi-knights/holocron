@@ -50,14 +50,14 @@ func (b *batcher) add(ctx context.Context, r proto.Record) (int64, error) {
 	b.results = append(b.results, resultCh)
 	shouldFlush := len(b.pending) >= b.producer.batchSize
 	if !shouldFlush && b.timer == nil {
-		b.timer = time.AfterFunc(b.producer.linger, func() {
-			_ = b.flushNow(context.Background())
-		})
+		b.startLingerTimerLocked()
 	}
 	b.mu.Unlock()
 
 	if shouldFlush {
+		b.producer.flushWG.Add(1)
 		go func() {
+			defer b.producer.flushWG.Done()
 			_ = b.flushNow(context.Background())
 		}()
 	}
@@ -68,6 +68,34 @@ func (b *batcher) add(ctx context.Context, r proto.Record) (int64, error) {
 	case <-ctx.Done():
 		return 0, ctx.Err()
 	}
+}
+
+// startLingerTimerLocked arms the linger-timer flush. Caller must hold
+// b.mu. The timer's AfterFunc runs the flush in its own goroutine —
+// tracked on the Producer's flushWG so Close can drain it. The Add
+// here is balanced either by the AfterFunc's deferred Done (if the
+// timer fires) or by stopLingerTimerLocked (if the timer is cancelled
+// before firing).
+func (b *batcher) startLingerTimerLocked() {
+	b.producer.flushWG.Add(1)
+	b.timer = time.AfterFunc(b.producer.linger, func() {
+		defer b.producer.flushWG.Done()
+		_ = b.flushNow(context.Background())
+	})
+}
+
+// stopLingerTimerLocked cancels an armed linger timer. Caller must
+// hold b.mu. If Stop prevents the AfterFunc from firing, the pre-Add
+// made by startLingerTimerLocked would never be matched by the body's
+// deferred Done — we balance it here. Safe when b.timer is nil.
+func (b *batcher) stopLingerTimerLocked() {
+	if b.timer == nil {
+		return
+	}
+	if b.timer.Stop() {
+		b.producer.flushWG.Done()
+	}
+	b.timer = nil
 }
 
 // addNoWait enqueues r without registering a result channel. The
@@ -84,14 +112,14 @@ func (b *batcher) addNoWait(r proto.Record) error {
 	b.results = append(b.results, nil) // nil result ⇒ no waiter
 	shouldFlush := len(b.pending) >= b.producer.batchSize
 	if !shouldFlush && b.timer == nil {
-		b.timer = time.AfterFunc(b.producer.linger, func() {
-			_ = b.flushNow(context.Background())
-		})
+		b.startLingerTimerLocked()
 	}
 	b.mu.Unlock()
 
 	if shouldFlush {
+		b.producer.flushWG.Add(1)
 		go func() {
+			defer b.producer.flushWG.Done()
 			_ = b.flushNow(context.Background())
 		}()
 	}
@@ -108,6 +136,7 @@ func (b *batcher) addNoWait(r proto.Record) error {
 func (b *batcher) flushNow(ctx context.Context) error {
 	b.mu.Lock()
 	if len(b.pending) == 0 {
+		b.stopLingerTimerLocked()
 		b.mu.Unlock()
 		return nil
 	}
@@ -115,10 +144,7 @@ func (b *batcher) flushNow(ctx context.Context) error {
 	results := b.results
 	b.pending = nil
 	b.results = nil
-	if b.timer != nil {
-		b.timer.Stop()
-		b.timer = nil
-	}
+	b.stopLingerTimerLocked()
 	b.mu.Unlock()
 
 	baseOffset, err := b.producer.transport.PublishBatch(ctx, b.pref, pending)
@@ -164,10 +190,7 @@ func (b *batcher) shutdown() {
 		return
 	}
 	b.closed = true
-	if b.timer != nil {
-		b.timer.Stop()
-		b.timer = nil
-	}
+	b.stopLingerTimerLocked()
 	closedErr := errors.New("sdk: producer closed")
 	for _, ch := range b.results {
 		if ch == nil {

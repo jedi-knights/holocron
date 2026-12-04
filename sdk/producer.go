@@ -130,6 +130,12 @@ type Producer struct {
 	partitionCountCache map[string]int32
 	// Per-partition batchers. Allocated on first Send to that partition.
 	batchers map[proto.PartitionRef]*batcher
+	// flushWG tracks every in-flight async flush goroutine (spawned
+	// by batcher.add / addNoWait when shouldFlush fires, or by the
+	// linger timer's AfterFunc). Close waits on it before returning
+	// so the caller can safely close the Transport without racing a
+	// mid-RPC PublishBatch.
+	flushWG sync.WaitGroup
 	// idempSeqs tracks the next sequence number to stamp per
 	// partition. Only used when idempotent is true.
 	idempSeqs map[proto.PartitionRef]uint64
@@ -724,6 +730,13 @@ func (p *Producer) Close() error {
 	for _, b := range batchers {
 		b.shutdown()
 	}
+	// Drain any in-flight flush goroutines (spawned by shouldFlush
+	// shortcuts or by linger-timer AfterFunc bodies that already
+	// fired). Without this, Close can return while a flushNow is
+	// mid-PublishBatch, and the caller closing the Transport right
+	// after races the RPC — manifesting as "use of closed network
+	// connection" / broken-pipe errors from the transport.
+	p.flushWG.Wait()
 	return nil
 }
 

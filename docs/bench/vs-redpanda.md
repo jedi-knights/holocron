@@ -186,10 +186,11 @@ Holocron now **beats Redpanda on the 100 B and 1 KiB rows**; 10 KiB
 still trails by ~25 %, which tracks the remaining single-connection
 pipelining gap (franz-go overlaps multiple ProduceRequests on one
 connection; the current batcher serializes). 100 KiB is omitted from
-the sequential bench because stacked in-flight flush goroutines can
-back-pressure the connection to the point of closing it mid-run —
-isolating that row and fixing `Producer.Close` to drain outstanding
-flushes is tracked as a follow-up.
+the sequential bench because at batchSize=10 the loop fires thousands
+of flush goroutines back-to-back and one eventually errors out under
+TCP write-side backpressure, cascading via `dropRPC` to the rest. A
+byte-aware flush budget (franz-go's `BatchMaxBytes` equivalent) that
+caps bytes-in-flight per connection would fix this.
 
 ## What this means
 
