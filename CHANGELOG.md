@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.20.0 (2026-12-04)
+
+### Features
+
+- **bench:** port percentile latency harness to NATS and Redpanda (ed94dca)
+
 ## 0.19.0 (2026-12-04)
 
 ### Features
