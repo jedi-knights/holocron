@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.9.0 (2026-12-04)
+
+### Features
+
+- **kv:** network-accessible bucket Manager (7fcd3eb)
+
 ## 0.8.0 (2026-12-04)
 
 ### Features
