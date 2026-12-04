@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.12.0 (2026-12-04)
+
+### Features
+
+- **proto:** wire v1 spec — stable contract for non-Go SDKs (d4ccf86)
+
 ## 0.11.0 (2026-12-04)
 
 ### Features
