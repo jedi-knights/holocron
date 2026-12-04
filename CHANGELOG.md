@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.29.0 (2026-12-04)
+
+### Features
+
+- **sdk:** batcher pipelines up to WithMaxInFlight batches (6db110b)
+
 ## 0.28.0 (2026-12-04)
 
 ### Features
