@@ -11,8 +11,12 @@
 # ConfiguredDiscoverer wins over WorkspaceDiscoverer on first-match
 # semantics, so defining one explicit project with an empty
 # tag_prefix is what actually produces unprefixed `v0.1.0` tags.
+# tag_service.go routes through project_tag_format whenever the
+# project's Name is non-empty, bypassing tag_format. Override both
+# so the explicit `holocron` project doesn't produce `holocron/v…`.
 release_mode: repo
 tag_format: "v{{.Version}}"
+project_tag_format: "v{{.Version}}"
 
 projects:
   - name: holocron
