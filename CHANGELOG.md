@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.8.0 (2026-12-04)
+
+### Features
+
+- **sdk:** CreateTopic on the Transport interface (with Compacted) (7910c14)
+
 ## 0.7.0 (2026-12-04)
 
 ### Features
