@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.23.0 (2026-12-04)
+
+### Features
+
+- **cluster:** FSM fires AppendNotify after applyAppend (8eda574)
+
 ## 0.22.0 (2026-12-04)
 
 ### Features
