@@ -1,0 +1,98 @@
+{
+  "stable_api_version": 1,
+  "wire_version": 10,
+  "entries": [
+    {
+      "name": "HandshakeRequest",
+      "about": "Client identifies itself with an API-key credential at connection open.",
+      "struct": {
+        "CredentialKind": 1,
+        "Credential_b64": "ZXhhbXBsZS1hcGkta2V5",
+        "Version": 10
+      },
+      "hex": "0a010000000f6578616d706c652d6170692d6b6579"
+    },
+    {
+      "name": "ProduceRequest",
+      "about": "Single record append to topic \"events\", partition 0.",
+      "struct": {
+        "Partition": 0,
+        "Record": {
+          "HeaderKeys": [],
+          "Key_b64": "aw==",
+          "Offset": 0,
+          "Timestamp": 0,
+          "Value_b64": "aGVsbG8="
+        },
+        "Topic": "events"
+      },
+      "hex": "000000066576656e74730000000000000000000000000000000000000000000000016b0000000568656c6c6f00000000"
+    },
+    {
+      "name": "ProduceResponse",
+      "about": "Broker acknowledges offset 42.",
+      "struct": {
+        "Offset": 42
+      },
+      "hex": "000000000000002a"
+    },
+    {
+      "name": "FetchRequest",
+      "about": "Long-poll read from topic \"events\", partition 0, starting at offset 100, cap 32 records, 500 ms wait, LZ4 accepted.",
+      "struct": {
+        "AcceptCodec": 1,
+        "FromOffset": 100,
+        "MaxRecords": 32,
+        "MaxWaitMs": 500,
+        "Partition": 0,
+        "Topic": "events"
+      },
+      "hex": "000000066576656e747300000000000000000000006400000020000001f401"
+    },
+    {
+      "name": "CreateTopicRequest",
+      "about": "Register a compacted topic \"kv.config\", 4 partitions, forever retention, 4 KiB segments.",
+      "struct": {
+        "Compacted": true,
+        "Name": "kv.config",
+        "PartitionCount": 4,
+        "RetentionMs": 0,
+        "SegmentBytes": 4096
+      },
+      "hex": "000000096b762e636f6e666967000000040000000000000000000000000000100001"
+    },
+    {
+      "name": "HighWaterRequest",
+      "about": "Ask for the next-to-append offset of topic \"events\", partition 2.",
+      "struct": {
+        "Partition": 2,
+        "Topic": "events"
+      },
+      "hex": "000000066576656e747300000002"
+    },
+    {
+      "name": "HighWaterResponse",
+      "about": "Broker reports high-water = 1000.",
+      "struct": {
+        "HighWater": 1000
+      },
+      "hex": "00000000000003e8"
+    },
+    {
+      "name": "MetadataRequest",
+      "about": "Ask for partition count of topic \"events\".",
+      "struct": {
+        "Topic": "events"
+      },
+      "hex": "000000066576656e7473"
+    },
+    {
+      "name": "MetadataResponse",
+      "about": "Broker reports partition count = 8.",
+      "struct": {
+        "PartitionCount": 8
+      },
+      "hex": "00000008"
+    }
+  ]
+}

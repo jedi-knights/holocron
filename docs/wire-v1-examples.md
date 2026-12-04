@@ -4,14 +4,18 @@ Generated from `scripts/wire-capture/main.go` against `proto.StableAPIVersion = 
 `proto.WireVersion = 10`. Regenerate with:
 
 ```
-go run ./scripts/wire-capture > docs/wire-v1-examples.md
+go run ./scripts/wire-capture --format=markdown > docs/wire-v1-examples.md
 ```
 
 Each block shows the Encode output of a canonical instance of the
 named type. SDK authors can cross-check their own encoders against
 these bytes; if the hex diverges, one side is wrong.
 
-## HandshakeRequest (API key)
+A machine-readable version of the same data (JSON struct pairs + hex)
+lives in [`wire-v1-fixtures.json`](wire-v1-fixtures.json) — load that
+in an SDK test suite rather than parsing these dumps.
+
+## HandshakeRequest
 
 Client identifies itself with an API-key credential at connection open.
 
