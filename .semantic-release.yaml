@@ -22,3 +22,13 @@ projects:
   - name: holocron
     path: .
     tag_prefix: ""
+
+# Let GoReleaser publish the GitHub Release (it already runs on the
+# v*.*.* tag push and produces the artifacts we want attached).
+# Semantic-release's own publish step was 404ing on the Releases API
+# — leaving create_release: true produced a noisy failure signal
+# even though the pipeline was shipping correctly via GoReleaser.
+# With this off, semantic-release's job is strictly: compute next
+# version, write CHANGELOG.md, push tag.
+github:
+  create_release: false
