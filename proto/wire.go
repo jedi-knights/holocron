@@ -53,7 +53,37 @@ var wireCRCTable = crc32.MakeTable(crc32.Castagnoli)
 //	    broker/internal/auth in PR 3.
 const WireVersion uint8 = 10
 
+// StableAPIVersion is the externally-stable contract version that
+// non-Go SDKs (holocron-python, holocron-typescript, ...) pin against.
+// Unlike WireVersion — an internal monotonic counter that bumps on
+// any layout change — StableAPIVersion only advances on a deliberate
+// contract break.
+//
+// v1 commits to:
+//   - the opcode byte-value mapping below (retired opcodes stay
+//     reserved forever; new opcodes allocate upward)
+//   - the current byte layout of every Request/Response type, with
+//     an append-only extension rule: future broker versions may add
+//     fields at the end of any struct; decoders tolerate and ignore
+//     unknown trailing bytes (proof-by-construction in
+//     proto/extensibility_test.go)
+//   - the status-code enum below; new codes allocate above 0xA0 so
+//     v1 clients that don't know them default-case to a generic error
+//   - the holocron.* header-key namespace, reserved for broker use
+//
+// The full byte-level spec lives in docs/wire-v1.md; hex-dump
+// examples per type live in docs/wire-v1-examples.md and can be
+// regenerated with `go run ./scripts/wire-capture`.
+const StableAPIVersion uint8 = 1
+
 // OpCode names a request type. Responses echo the same opcode.
+//
+// StableAPIVersion = 1 freezes the byte-value mapping below. New
+// opcodes allocate the next unused byte upward from 0x1A. Retired
+// opcodes keep their byte value marked reserved forever — never
+// recycle a number, even if its payload has long been removed, so an
+// older client cannot be surprised by a different operation sharing
+// its code.
 type OpCode uint8
 
 const (
@@ -122,6 +152,13 @@ const (
 )
 
 // Status is the first byte of every response body.
+//
+// StableAPIVersion = 1 freezes the byte-value mapping below. New
+// status codes allocate above 0xA0 so v1 clients that don't know
+// them default-case to a generic error (ProtocolError.Status is the
+// raw byte, callers that only know v1 codes still see something
+// meaningful). Codes 0x61..0x9F are reserved for future v1-era
+// additions in the existing ranges.
 type Status uint8
 
 const (
