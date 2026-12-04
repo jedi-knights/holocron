@@ -300,6 +300,39 @@ func TestLatency_EndToEnd_Network(t *testing.T) {
 	}
 }
 
+// TestLatency_EndToEnd_Consumer_Network is the full-SDK path: the
+// consumer side uses sdk.Consumer.Poll (long-poll Fetch under the
+// hood) rather than direct Transport.Fetch busy-polling. Before the
+// broker's notification-driven long-poll landed, this was ~27 ms per
+// iteration (25 ms server-side fetchPollInterval). Now it should
+// track the direct-Fetch Network row above.
+func TestLatency_EndToEnd_Consumer_Network(t *testing.T) {
+	for _, size := range payloadSizes {
+		t.Run(fmt.Sprintf("%dB", size), func(t *testing.T) {
+			broker := embed.NewMemory()
+			t.Cleanup(func() { _ = broker.Close() })
+			addr, err := broker.Listen("127.0.0.1:0")
+			if err != nil {
+				t.Fatalf("Listen: %v", err)
+			}
+			prodTr, err := holocronnet.Dial(addr)
+			if err != nil {
+				t.Fatalf("Dial prod: %v", err)
+			}
+			t.Cleanup(func() { _ = prodTr.Close() })
+			if err := prodTr.CreateTopic(context.Background(), sdk.TopicSpec{Name: "lat", PartitionCount: 1}); err != nil {
+				t.Fatalf("CreateTopic: %v", err)
+			}
+			readTr, err := holocronnet.Dial(addr)
+			if err != nil {
+				t.Fatalf("Dial read: %v", err)
+			}
+			t.Cleanup(func() { _ = readTr.Close() })
+			runEndToEndConsumer(t, prodTr, readTr, size, "EndToEnd/Consumer/Network")
+		})
+	}
+}
+
 // runEndToEnd drives the ping-pong harness. A goroutine busy-polls
 // readTr.Fetch(maxWaitMs=0) and forwards each record onto recCh. The
 // test goroutine publishes one stamped record, waits for its arrival
@@ -334,6 +367,67 @@ func runEndToEnd(t *testing.T, prodTr, readTr sdk.Transport, size int, label str
 				select {
 				case recCh <- rec:
 					cursor = rec.Offset + 1
+				case <-consumerCtx.Done():
+					return
+				}
+			}
+		}
+	}()
+
+	total := e2eWarmupSamples + e2eMeasureSamples
+	latencies := make([]time.Duration, 0, total)
+	payload := make([]byte, size)
+	for i := 0; i < total; i++ {
+		binary.BigEndian.PutUint64(payload[:8], uint64(time.Now().UnixNano()))
+		if _, err := prodTr.Publish(ctx, part, proto.Record{Value: payload}); err != nil {
+			t.Fatalf("publish %d: %v", i, err)
+		}
+		select {
+		case rec := <-recCh:
+			stampNs := int64(binary.BigEndian.Uint64(rec.Value[:8]))
+			latencies = append(latencies, time.Since(time.Unix(0, stampNs)))
+		case <-time.After(5 * time.Second):
+			t.Fatalf("consumer stalled waiting for record %d", i)
+		}
+	}
+
+	h := &latencyHistogram{samples: latencies[e2eWarmupSamples:]}
+	t.Logf("%s/%dB  %s", label, size, h.report())
+}
+
+// runEndToEndConsumer is runEndToEnd but with the consumer side
+// driven by sdk.Consumer.Poll instead of direct Transport.Fetch.
+// Exercises the long-poll wake-up path end to end — the number is
+// the one a realistic SDK consumer actually observes.
+func runEndToEndConsumer(t *testing.T, prodTr, readTr sdk.Transport, size int, label string) {
+	t.Helper()
+	ctx := context.Background()
+	part := proto.PartitionRef{Topic: "lat", Index: 0}
+
+	consumer, err := sdk.NewConsumer(readTr)
+	if err != nil {
+		t.Fatalf("NewConsumer: %v", err)
+	}
+	t.Cleanup(func() { _ = consumer.Close() })
+	if err := consumer.Assign(ctx, part, 0); err != nil {
+		t.Fatalf("Assign: %v", err)
+	}
+
+	recCh := make(chan proto.Record, 1)
+	consumerCtx, stopConsumer := context.WithCancel(ctx)
+	defer stopConsumer()
+	go func() {
+		for {
+			recs, perr := consumer.Poll(consumerCtx, 1)
+			if perr != nil {
+				if consumerCtx.Err() == nil {
+					t.Errorf("Poll: %v", perr)
+				}
+				return
+			}
+			for _, rec := range recs {
+				select {
+				case recCh <- rec:
 				case <-consumerCtx.Done():
 					return
 				}

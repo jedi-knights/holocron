@@ -29,11 +29,6 @@ import (
 	"github.com/jedi-knights/holocron/proto"
 )
 
-// fetchPollInterval is how often a long-poll Fetch checks for new records
-// while waiting. Short enough to feel responsive; long enough to avoid
-// spinning a CPU.
-const fetchPollInterval = 25 * time.Millisecond
-
 // fetchCompressionThreshold is the minimum total payload size at which
 // LZ4 actually beats the codec=None inline path. Below this, the
 // per-response framing overhead and per-call CPU cost outweigh the
@@ -653,11 +648,17 @@ func (s *Server) handleFetch(p auth.Principal, body []byte, w io.Writer) error {
 	}
 
 	for {
+		// Capture the notify channel BEFORE Read so a Publish that
+		// lands between Read and the select arm is still observed:
+		// the channel closes synchronously inside Publish, so even
+		// if the close happens before we park on the select the
+		// receive returns immediately.
+		notify := s.core.AppendNotify(pref)
 		records, err := s.core.Read(context.Background(), pref, req.FromOffset, maxRecs)
 		if err != nil {
 			return proto.WriteErrorResponse(w, proto.OpFetch, classifyBrokerError(err), err.Error())
 		}
-		if len(records) > 0 || time.Now().After(deadline) {
+		if len(records) > 0 || !time.Now().Before(deadline) {
 			if len(records) > 0 {
 				var bytes int64
 				for _, r := range records {
@@ -687,7 +688,14 @@ func (s *Server) handleFetch(p auth.Principal, body []byte, w io.Writer) error {
 			return proto.WriteResponse(w, proto.OpFetch, proto.StatusOK,
 				proto.FetchResponse{Records: records, Codec: codec}.Encode())
 		}
-		time.Sleep(fetchPollInterval)
+		// Wait for the next Publish to this partition or the
+		// deadline, whichever comes first. One wake per iteration;
+		// the next loop pass re-reads and either returns records or
+		// hits the deadline branch above.
+		select {
+		case <-notify:
+		case <-time.After(time.Until(deadline)):
+		}
 	}
 }
 

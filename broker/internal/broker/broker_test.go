@@ -399,3 +399,91 @@ func TestBroker_SubscribeFromOffsetSkipsEarlier(t *testing.T) {
 		}
 	}
 }
+
+// TestBroker_AppendNotifyFiresOnPublish proves that AppendNotify's
+// channel closes when a record is published to the partition. This
+// is the primitive the server-side long-poll Fetch uses to wake up
+// instantly rather than polling every 25 ms.
+func TestBroker_AppendNotifyFiresOnPublish(t *testing.T) {
+	b, p := newTestBroker(t, "t", 1)
+	ctx := context.Background()
+
+	notify := b.AppendNotify(p)
+
+	// Before any Publish the channel must still be open.
+	select {
+	case <-notify:
+		t.Fatal("AppendNotify closed before any Publish")
+	default:
+	}
+
+	if _, err := b.Publish(ctx, p, proto.Record{Value: []byte("x")}); err != nil {
+		t.Fatalf("Publish: %v", err)
+	}
+
+	select {
+	case <-notify:
+	case <-time.After(100 * time.Millisecond):
+		t.Fatal("AppendNotify did not close after Publish")
+	}
+}
+
+// TestBroker_AppendNotifyRearmsAfterFire proves that a fresh
+// AppendNotify after a Publish returns a NEW channel (not the
+// already-closed one). Each consumer registration is good for one
+// Publish and must be re-armed.
+func TestBroker_AppendNotifyRearmsAfterFire(t *testing.T) {
+	b, p := newTestBroker(t, "t", 1)
+	ctx := context.Background()
+
+	first := b.AppendNotify(p)
+	if _, err := b.Publish(ctx, p, proto.Record{Value: []byte("a")}); err != nil {
+		t.Fatalf("Publish a: %v", err)
+	}
+	<-first // consume the fire
+
+	second := b.AppendNotify(p)
+	select {
+	case <-second:
+		t.Fatal("AppendNotify returned an already-closed channel after re-arming")
+	default:
+	}
+
+	if _, err := b.Publish(ctx, p, proto.Record{Value: []byte("b")}); err != nil {
+		t.Fatalf("Publish b: %v", err)
+	}
+	select {
+	case <-second:
+	case <-time.After(100 * time.Millisecond):
+		t.Fatal("re-armed AppendNotify did not close after second Publish")
+	}
+}
+
+// TestBroker_AppendNotifyFanOutToMultipleWaiters proves that every
+// waiter on the same partition's AppendNotify wakes up on Publish —
+// the channel is closed, which releases all receivers at once.
+func TestBroker_AppendNotifyFanOutToMultipleWaiters(t *testing.T) {
+	b, p := newTestBroker(t, "t", 1)
+	ctx := context.Background()
+
+	const waiters = 4
+	notify := b.AppendNotify(p)
+	var wg sync.WaitGroup
+	wg.Add(waiters)
+	for range waiters {
+		go func() {
+			defer wg.Done()
+			select {
+			case <-notify:
+			case <-time.After(500 * time.Millisecond):
+				t.Error("waiter did not wake")
+			}
+		}()
+	}
+	// Give goroutines time to park on the channel.
+	time.Sleep(10 * time.Millisecond)
+	if _, err := b.Publish(ctx, p, proto.Record{Value: []byte("x")}); err != nil {
+		t.Fatalf("Publish: %v", err)
+	}
+	wg.Wait()
+}

@@ -185,30 +185,35 @@ consumer decodes on receipt. Ping-pong shape — one publish, wait for
 the consumer to see it, record, next publish — so the number is
 single-record end-to-end latency, not pipeline throughput.
 
-The consumer uses direct `Transport.Fetch` (`MaxWaitMs=0`, busy-poll)
-rather than the SDK's `Consumer.Poll`. Reason: the current long-poll
-path carries a ~25 ms server-side poll tick that would floor every
-iteration at ~25 ms and mask the broker's actual end-to-end latency.
-Open follow-up: switch the broker's long-poll to notification-driven
-so the default `Consumer.Poll` surface matches the `Fetch` ceiling.
+Three variants:
 
-Snapshot (same box as above):
+- `TestLatency_EndToEnd_Inproc` — producer and consumer both on
+  the embedded broker. Upper-bound ceiling, no wire path.
+- `TestLatency_EndToEnd_Network` — direct `Transport.Fetch`
+  (`MaxWaitMs=0`, busy-polled). Measures the broker + wire floor.
+- `TestLatency_EndToEnd_Consumer_Network` — the ergonomic SDK path:
+  `sdk.Consumer.Poll` over long-poll Fetch. Thanks to the broker's
+  notification-driven long-poll wakeup (`Broker.AppendNotify`), this
+  tracks the direct-Fetch ceiling rather than the old 25 ms
+  server-side poll tick.
+
+Snapshot (same box as above), SDK Consumer path:
 
 | Size | p50 (Inproc) | p50 (Network) | p99 (Network) | p99.9 (Network) |
 |---|---:|---:|---:|---:|
-| 100 B   | 2 µs | 45 µs  | 251 µs | 327 µs |
-| 1 KiB   | 2 µs | 54 µs  | 200 µs | 277 µs |
-| 10 KiB  | 1 µs | 78 µs  | 231 µs | 300 µs |
-| 100 KiB | 1 µs | 282 µs | 521 µs | 606 µs |
+| 100 B   | 2 µs | 42 µs  | 116 µs | 226 µs |
+| 1 KiB   | 2 µs | 58 µs  | 263 µs | 368 µs |
+| 10 KiB  | 1 µs | 69 µs  | 281 µs | 350 µs |
+| 100 KiB | 1 µs | 281 µs | 532 µs | 591 µs |
 
 Comparative end-to-end numbers vs NATS JetStream and Redpanda live in
 [`vs-nats.md`](vs-nats.md) and [`vs-redpanda.md`](vs-redpanda.md).
 
 ## What's missing (Wave 5 follow-up)
 
-- **Broker long-poll → notification-driven**: close the 25 ms floor
-  on `Consumer.Poll` so the default SDK path matches the direct-Fetch
-  ceiling the end-to-end harness reports today.
+- **Cluster-mode notify**: the Raft FSM apply path does not yet fire
+  `AppendNotify`, so followers' long-poll Fetch falls back to the
+  MaxWaitMs ceiling. Wiring the broker into the FSM closes that gap.
 - **TLS on vs off**.
 - **Compacted-topic** throughput (KV + Object store workloads).
 - **Multi-partition** consumer-group throughput (how linearly does

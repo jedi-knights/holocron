@@ -109,39 +109,34 @@ is **6-9× faster on the median and 5-10× tighter at the tail**.
 
 Round-trip time from "Publish stamps now()" to "consumer sees the
 record and decodes the stamp." Ping-pong shape across all three
-brokers. 1,000 samples per size after 100 warmup.
+brokers. 1,000 samples per size after 100 warmup. Each uses the
+ergonomic push-style consumer a real app would reach for:
 
-Consumer shapes:
-- Holocron: direct `Transport.Fetch` (`MaxWaitMs=0`), busy-polled.
+- Holocron: `sdk.Consumer.Poll` over the long-poll Fetch pump,
+  wakeup driven by the broker's notification primitive.
 - NATS: JetStream push consumer (`AckNone`, `DeliverNew`).
 - Redpanda: franz-go `PollFetches` with `FetchMinBytes=1`.
 
-Caveat on the Holocron side: the SDK `Consumer.Poll` path currently
-carries a ~25 ms server-side long-poll tick; the direct `Fetch`
-path does not. Open follow-up: make long-poll notification-driven
-so the default `Consumer.Poll` surface matches the `Fetch` ceiling
-measured here.
-
 | Size | Metric | Holocron | NATS JS | Redpanda | Holo vs NATS | Holo vs Redpanda |
 |---|---|---:|---:|---:|---:|---:|
-| 100 B   | p50   |  45 µs | 195 µs | 251 µs | **4.3×** | **5.6×** |
-|         | p99   | 251 µs | 414 µs | 398 µs | **1.6×** | **1.6×** |
-|         | p99.9 | 327 µs | 807 µs | 542 µs | **2.5×** | **1.7×** |
-| 1 KiB   | p50   |  54 µs | 194 µs | 251 µs | **3.6×** | **4.6×** |
-|         | p99   | 200 µs | 320 µs | 376 µs | **1.6×** | **1.9×** |
-|         | p99.9 | 277 µs |   1.23 ms | 508 µs | **4.4×** | **1.8×** |
-| 10 KiB  | p50   |  78 µs | 214 µs | 258 µs | **2.7×** | **3.3×** |
-|         | p99   | 231 µs | 564 µs | 413 µs | **2.4×** | **1.8×** |
-|         | p99.9 | 300 µs |   3.33 ms | 512 µs | **11×** | **1.7×** |
-| 100 KiB | p50   | 282 µs | 439 µs | 366 µs | **1.6×** | **1.3×** |
-|         | p99   | 521 µs |   1.36 ms | 648 µs | **2.6×** | **1.2×** |
-|         | p99.9 | 606 µs |   2.19 ms | 739 µs | **3.6×** | **1.2×** |
+| 100 B   | p50   |  42 µs | 199 µs | 257 µs | **4.7×** | **6.1×** |
+|         | p99   | 116 µs | 310 µs | 382 µs | **2.7×** | **3.3×** |
+|         | p99.9 | 226 µs | 429 µs | 508 µs | **1.9×** | **2.2×** |
+| 1 KiB   | p50   |  58 µs | 196 µs | 257 µs | **3.4×** | **4.4×** |
+|         | p99   | 263 µs | 337 µs | 379 µs | **1.3×** | **1.4×** |
+|         | p99.9 | 368 µs |   1.26 ms | 502 µs | **3.4×** | **1.4×** |
+| 10 KiB  | p50   |  69 µs | 211 µs | 260 µs | **3.1×** | **3.8×** |
+|         | p99   | 281 µs | 481 µs | 535 µs | **1.7×** | **1.9×** |
+|         | p99.9 | 350 µs |   2.06 ms |   2.04 ms | **5.9×** | **5.8×** |
+| 100 KiB | p50   | 281 µs | 460 µs | 387 µs | **1.6×** | **1.4×** |
+|         | p99   | 532 µs |   1.12 ms | 700 µs | **2.1×** | **1.3×** |
+|         | p99.9 | 591 µs |   1.81 ms | 778 µs | **3.1×** | **1.3×** |
 
 **Interpretation**: an event published to Holocron reaches a
-listening consumer **1.3-5.6× faster on the median** than the same
+listening consumer **1.4-6.1× faster on the median** than the same
 event through NATS or Redpanda. At p99.9, Holocron's tail is
-1.2-11× tighter — NATS's push fan-out is the noisiest tail; Redpanda
-is tighter than NATS but still trails Holocron.
+1.3-5.9× tighter — both competitors' tails stretch past 2 ms on
+larger records; Holocron stays under 600 µs.
 
 ## Pipelined/async throughput
 
