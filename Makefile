@@ -62,6 +62,12 @@ bench:
 bench-json:
 	cd bench && $(GO) test -bench=. -benchtime=5s -benchmem -run=^$$ -json ./...
 
+# Percentile-latency harness — not a go-benchmark; outputs p50/p95/p99
+# distributions per scenario. Fast enough for regression-tripwire
+# use during development (~2 seconds on a dev laptop).
+bench-latency:
+	cd bench && $(GO) test -run TestLatency -v -timeout 120s ./...
+
 # Comparative bench against a running NATS JetStream broker. Requires
 # Docker — `scripts/start-nats.sh` spins up nats:2.10 -js on
 # 127.0.0.1:4222. The bench skips cleanly when no broker is reachable,

@@ -129,10 +129,55 @@ BenchmarkConsumerGroup_JoinLatency_Network-24    742279 ns/op
 - **Inproc numbers are only meaningful as upper bounds**; they don't
   copy record bytes, so the "MB/s" is not a storage-write rate.
 
+## Percentile-latency scenarios
+
+`testing.B` reports arithmetic mean per operation — useful for
+throughput but misleading for latency-sensitive workloads where
+tail behavior matters more than average. The `TestLatency_*` tests
+under [`bench/latency_test.go`](../../bench/latency_test.go) fire a
+fixed sample count (10 K for single-record, 100 batches for
+`PublishBatch`) after a 1 K warmup, record per-call latencies, and
+report p50 / p95 / p99 / p99.9 / max.
+
+Run with:
+
+```
+make bench-latency
+```
+
+### Snapshot (2026-12-04, Apple M2 Ultra, darwin/arm64)
+
+Synchronous single-record publish, Holocron:
+
+| Size | p50 | p95 | p99 | p99.9 | max |
+|---|---:|---:|---:|---:|---:|
+| 100 B   | 18.5 µs | 24.8 µs | 31.1 µs |  79.0 µs | 167.8 µs |
+| 1 KiB   | 18.0 µs | 26.1 µs | 32.9 µs |  83.0 µs | 201.1 µs |
+| 10 KiB  | 22.8 µs | 34.9 µs | 47.7 µs | 105.1 µs | 180.8 µs |
+| 100 KiB | 56.8 µs | 77.9 µs | 92.9 µs | 162.6 µs | 315.1 µs |
+
+Inproc upper bound (no network, no serialization):
+
+| Size | p50 | p95 | p99 | p99.9 | max |
+|---|---:|---:|---:|---:|---:|
+| 100 B   | 500 ns | 750 ns | 875 ns | 33.7 µs |   1.49 ms |
+| 100 KiB | 334 ns | 458 ns | 542 ns | 22.1 µs |   1.03 ms |
+
+**Observations**:
+
+- **Tails are tight**: p99 is ~2× p50 across sizes; p99.9 jumps ~4×
+  to ~80 µs on the 100 B/1 KiB rows. The max column catches OS
+  scheduler blips (167-315 µs) — single-digit per-run rather than
+  systemic.
+- **Record size barely moves p50 under 10 KiB**: 18 µs for 100 B,
+  18 µs for 1 KiB, 23 µs for 10 KiB. The per-call cost dominates
+  until bytes do, at ~10 KiB.
+- **Inproc p99.9 surprise**: 22-34 µs. That's one or two OS
+  context switches per 1000 calls — normal background noise, not a
+  Holocron tail issue.
+
 ## What's missing (Wave 5 follow-up)
 
-- **Percentile latency**: p50/p95/p99/p99.9 at steady state — Go's
-  `testing.B` reports mean/op, not percentiles. Needs a custom harness.
 - **End-to-end latency**: produce timestamp → consume timestamp.
 - **TLS on vs off**.
 - **Compacted-topic** throughput (KV + Object store workloads).
