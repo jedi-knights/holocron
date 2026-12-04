@@ -31,7 +31,7 @@ Without these, no real production user can deploy Holocron. This wave is the gat
 
 NATS JetStream's KV and Object store are heavily used in practice; closing this gap removes the most common reason a team picks JetStream over a Kafka-shaped log.
 
-- [ ] **KV store** built on a compacted holocron topic, with the same get/put/watch shape JetStream users expect.
+- [ ] **KV store** built on a compacted holocron topic, with the same get/put/watch shape JetStream users expect. Prerequisite `Compacted` per-topic flag shipped. Embed-coupled MVP (Get/Put/Delete + Refresh) shipped — still pending: live Watch via long-lived subscription (blocked on a `sdk.Consumer` pump bug around offset gaps), network accessibility (Compacted field on the wire + `sdk.Transport.CreateTopic`), and multi-partition routing.
 - [ ] **Object store** for large blobs, chunked across log records.
 
 ## Wave 3 — Ecosystem reach
