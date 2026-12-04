@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.16.0 (2026-12-04)
+
+### Features
+
+- **bench:** fetch + consumer-group scenarios (26c62a8)
+
 ## 0.15.0 (2026-12-04)
 
 ### Features
