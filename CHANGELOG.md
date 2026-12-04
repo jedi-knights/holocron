@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.19.0 (2026-12-04)
+
+### Features
+
+- **bench:** percentile-latency harness (5563674)
+
 ## 0.18.0 (2026-12-04)
 
 ### Features
