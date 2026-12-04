@@ -49,3 +49,9 @@ jobs:
       - uses: jedi-knights/go-semantic-release@v0
         with:
           github_token: ${{ secrets.GH_TOKEN }}
+          # Pin to an explicit version so the action does not do a
+          # cross-repo API lookup against jedi-knights/go-semantic-release
+          # to resolve 'auto'. That lookup requires a PAT with scope on
+          # the action repo too, which a repo-scoped PAT here does not
+          # have — the fallback 404s and the whole install bails.
+          version: v0.11.3
