@@ -2,10 +2,13 @@ package nats_bench_test
 
 import (
 	"context"
+	"encoding/binary"
 	"fmt"
 	"sort"
 	"testing"
 	"time"
+
+	"github.com/nats-io/nats.go/jetstream"
 )
 
 // Percentile-latency harness for NATS JetStream — direct peer of
@@ -93,6 +96,71 @@ func TestLatency_Produce_Network_NATS(t *testing.T) {
 				h.record(time.Since(start))
 			}
 			t.Logf("Produce/Network/NATS/%dB  %s", size, h.report())
+		})
+	}
+}
+
+// End-to-end ping-pong uses smaller counts — each iteration pays a
+// publish RTT and a push-consumer deliver, so the full 11K sample
+// shape of the sync-publish harness would take minutes.
+const (
+	e2eWarmupSamples  = 100
+	e2eMeasureSamples = 1_000
+)
+
+// TestLatency_EndToEnd_Network_NATS measures end-to-end latency on
+// NATS JetStream: producer stamps time.Now() into the first 8 bytes
+// of the message, consumer decodes it on receipt, test records
+// time.Since(stamp). Ping-pong — one publish, wait for the consumer
+// to see it, record, next publish.
+//
+// Uses a push consumer (AckNone, DeliverAll) so records land on the
+// handler the moment the server pushes them — the same shape as a
+// realistic subscribe. Each test gets a fresh ephemeral consumer on
+// the "bench" stream.
+func TestLatency_EndToEnd_Network_NATS(t *testing.T) {
+	for _, size := range payloadSizes {
+		t.Run(fmt.Sprintf("%dB", size), func(t *testing.T) {
+			js, cleanup := connectJS(t)
+			defer cleanup()
+			ctx := context.Background()
+
+			cons, err := js.CreateOrUpdateConsumer(ctx, "bench", jetstream.ConsumerConfig{
+				AckPolicy:     jetstream.AckNonePolicy,
+				DeliverPolicy: jetstream.DeliverNewPolicy,
+				FilterSubject: "bench.events",
+			})
+			if err != nil {
+				t.Fatalf("CreateOrUpdateConsumer: %v", err)
+			}
+			msgCh := make(chan jetstream.Msg, 1)
+			consumeCtx, err := cons.Consume(func(m jetstream.Msg) {
+				msgCh <- m
+			})
+			if err != nil {
+				t.Fatalf("Consume: %v", err)
+			}
+			defer consumeCtx.Stop()
+
+			total := e2eWarmupSamples + e2eMeasureSamples
+			latencies := make([]time.Duration, 0, total)
+			payload := make([]byte, size)
+			for i := 0; i < total; i++ {
+				binary.BigEndian.PutUint64(payload[:8], uint64(time.Now().UnixNano()))
+				if _, err := js.Publish(ctx, "bench.events", payload); err != nil {
+					t.Fatalf("publish %d: %v", i, err)
+				}
+				select {
+				case m := <-msgCh:
+					stampNs := int64(binary.BigEndian.Uint64(m.Data()[:8]))
+					latencies = append(latencies, time.Since(time.Unix(0, stampNs)))
+				case <-time.After(5 * time.Second):
+					t.Fatalf("consumer stalled waiting for record %d", i)
+				}
+			}
+
+			h := &latencyHistogram{samples: latencies[e2eWarmupSamples:]}
+			t.Logf("EndToEnd/Network/NATS/%dB  %s", size, h.report())
 		})
 	}
 }

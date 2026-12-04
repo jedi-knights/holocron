@@ -176,9 +176,39 @@ Inproc upper bound (no network, no serialization):
   context switches per 1000 calls — normal background noise, not a
   Holocron tail issue.
 
+### End-to-end latency — ping-pong
+
+The `TestLatency_EndToEnd_*` tests measure
+produce-timestamp → consume-timestamp round-trip. The producer stamps
+`time.Now().UnixNano()` into the first 8 bytes of each record; the
+consumer decodes on receipt. Ping-pong shape — one publish, wait for
+the consumer to see it, record, next publish — so the number is
+single-record end-to-end latency, not pipeline throughput.
+
+The consumer uses direct `Transport.Fetch` (`MaxWaitMs=0`, busy-poll)
+rather than the SDK's `Consumer.Poll`. Reason: the current long-poll
+path carries a ~25 ms server-side poll tick that would floor every
+iteration at ~25 ms and mask the broker's actual end-to-end latency.
+Open follow-up: switch the broker's long-poll to notification-driven
+so the default `Consumer.Poll` surface matches the `Fetch` ceiling.
+
+Snapshot (same box as above):
+
+| Size | p50 (Inproc) | p50 (Network) | p99 (Network) | p99.9 (Network) |
+|---|---:|---:|---:|---:|
+| 100 B   | 2 µs | 45 µs  | 251 µs | 327 µs |
+| 1 KiB   | 2 µs | 54 µs  | 200 µs | 277 µs |
+| 10 KiB  | 1 µs | 78 µs  | 231 µs | 300 µs |
+| 100 KiB | 1 µs | 282 µs | 521 µs | 606 µs |
+
+Comparative end-to-end numbers vs NATS JetStream and Redpanda live in
+[`vs-nats.md`](vs-nats.md) and [`vs-redpanda.md`](vs-redpanda.md).
+
 ## What's missing (Wave 5 follow-up)
 
-- **End-to-end latency**: produce timestamp → consume timestamp.
+- **Broker long-poll → notification-driven**: close the 25 ms floor
+  on `Consumer.Poll` so the default SDK path matches the direct-Fetch
+  ceiling the end-to-end harness reports today.
 - **TLS on vs off**.
 - **Compacted-topic** throughput (KV + Object store workloads).
 - **Multi-partition** consumer-group throughput (how linearly does
