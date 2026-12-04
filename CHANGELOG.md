@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.14.0 (2026-12-04)
+
+### Features
+
+- **object:** live Watch via long-lived subscribe (b7384bf)
+
 ## 0.13.0 (2026-12-04)
 
 ### Features
