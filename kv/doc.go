@@ -9,10 +9,15 @@
 // handle's own writes. Refresh() re-materializes to pick up writes
 // from other handles or processes.
 //
-// MVP freshness note: live watch-based updates are not in this
-// package yet (blocked on a separate consumer-pump bug around offset
-// gaps left by compaction). Buckets are consistent with their own
-// writes; cross-handle writes are visible only after Refresh.
+// Freshness: each bucket can register one or more Watchers that
+// stream Updates (Put / Delete + Revision) from the point Watch()
+// was called. A watcher applies each observed update to the bucket's
+// cache before emitting on the channel, so Get stays fresh from any
+// watcher goroutine. Watchers are forward-only in the MVP — they do
+// not replay history; use Refresh() to seed state alongside Watch
+// for the snapshot+stream pattern. Overrun signaling (what dropped
+// when a slow consumer fills the 64-entry buffer) is a known
+// follow-up — Refresh after a suspected drop is the recovery path.
 //
 // This package is embed-coupled for the MVP. A network-accessible KV
 // Manager (over sdk/net.Transport) lands once the wire protocol and
