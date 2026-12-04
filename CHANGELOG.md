@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.7.0 (2026-12-04)
+
+### Features
+
+- **kv:** live Watch via long-lived subscribe (8e192b7)
+
 ## 0.6.1 (2026-12-04)
 
 ### Bug Fixes
