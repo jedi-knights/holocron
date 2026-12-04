@@ -177,14 +177,15 @@ linger + 5 in-flight to match franz-go's `ProducerLinger(5ms)` +
 | 100 KiB | 2434 MB/s | (over broker msg-max) |
 
 Holocron now **beats Redpanda at 100 B**; trails 2-5× at 1-10 KiB.
-The remaining gap is on the broker side: `serveConn` processes one
-request at a time per connection, so even with the client pipelining
-up to 5 in flight, the broker still handles them serially. Wire v11
-reqIDs (shipped) + pipelined client `conn.call` (shipped) are the
-foundation; the next step is broker-side concurrent request handling.
-Multi-partition workloads already parallelize naturally since each
-batcher owns its own goroutine and partitions sit on separate broker
-locks.
+Wire v11 reqIDs, pipelined client `conn.call`, and broker-side
+concurrent request handling are all shipped — `serveConn` spawns
+one handler goroutine per incoming frame and a writer goroutine
+serializes response frames. Single-partition linger throughput is
+dominated by the per-partition append lock on the broker, so
+concurrent handling doesn't lift this bench further; the win is in
+multi-partition workloads, mixed slow+fast ops (long-poll Fetch
+alongside Publish), and multi-client connections that previously
+contended on one `serveConn` goroutine.
 
 **Ordering caveat**: `WithMaxInFlight(n>1)` on the linger path means
 concurrent sub-goroutines race on the shared connection write mutex;
