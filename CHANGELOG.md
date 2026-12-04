@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.15.0 (2026-12-04)
+
+### Features
+
+- **bench:** produce throughput + latency scenarios (3f76288)
+
 ## 0.14.0 (2026-12-04)
 
 ### Features
