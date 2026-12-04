@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.22.0 (2026-12-04)
+
+### Features
+
+- **broker:** notification-driven long-poll Fetch (b587d54)
+
 ## 0.21.0 (2026-12-04)
 
 ### Features
