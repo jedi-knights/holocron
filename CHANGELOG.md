@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.10.0 (2026-12-04)
+
+### Features
+
+- **sdk:** Fetch primitive on the Transport interface (5bf2313)
+
 ## 0.9.0 (2026-12-04)
 
 ### Features
