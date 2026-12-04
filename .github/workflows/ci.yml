@@ -29,15 +29,17 @@ jobs:
         run: test -f LICENSE || (echo "::error::LICENSE file is missing" && exit 1)
 
       # Workspace layout: the repo root is not a module, so `golangci-lint
-      # run` from here cannot resolve `./...`. Iterate the modules listed
-      # in the Makefile. `.golangci.yml` at the repo root configures the
-      # linter set (`govet` + `staticcheck`, matching `make lint`).
+      # run` from here cannot resolve `./...`, and the standard
+      # `golangci-lint-action` always runs the linter in the checkout
+      # root after installing — there's no install-only mode. Install the
+      # binary manually, then iterate the modules the Makefile knows
+      # about. `.golangci.yml` at the repo root configures the linter set
+      # (`govet` + `staticcheck`, matching `make lint`).
       - name: Install golangci-lint
-        uses: golangci/golangci-lint-action@v9
-        with:
-          version: v2.11.4
-          install-mode: binary
-          args: --version
+        run: |
+          curl -sSfL https://raw.githubusercontent.com/golangci/golangci-lint/master/install.sh \
+            | sh -s -- -b "$(go env GOPATH)/bin" v2.11.4
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
 
       - name: Run golangci-lint per module
         run: |
