@@ -41,9 +41,14 @@ projects:
 # still gets pushed, which is why v0.1.0 through v0.2.0 shipped
 # correctly but left no CHANGELOG/VERSION in-tree.
 #
-# `[skip ci]` in the commit message is belt-and-suspenders alongside
-# release.yml's paths-ignore guard. The paths-ignore alone is enough,
-# but the explicit marker makes the intent readable in git log.
+# The commit message intentionally does NOT include `[skip ci]`.
+# GitHub Actions treats `[skip ci]` as "skip ALL workflows for this
+# push" — which also suppresses goreleaser.yml when the tag push
+# sits on top of the `[skip ci]` commit. (Observed 2026-12-04:
+# v0.2.1 tag pushed, zero GoReleaser runs; v0.2.0 tag without
+# the preceding [skip ci] commit fired normally.) The paths-ignore
+# guard on release.yml alone is sufficient to prevent re-firing
+# Release — no belt-and-suspenders needed.
 prepare:
   changelog_file: CHANGELOG.md
   version_file: VERSION
@@ -52,7 +57,7 @@ git:
   assets:
     - CHANGELOG.md
     - VERSION
-  message: "chore(release): {{.Tag}} [skip ci]"
+  message: "chore(release): {{.Tag}}"
 
 # Let GoReleaser publish the GitHub Release (it already runs on the
 # v*.*.* tag push and produces the artifacts we want attached).
