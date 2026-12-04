@@ -127,6 +127,42 @@ sync-publish shape — the one most workloads reach for by default —
 is where Holocron's single-writer-per-partition path shows up most
 clearly against JetStream's Raft-committed-per-subject path.
 
+### End-to-end latency — produce→consume (ping-pong)
+
+Round-trip time from "Publish stamps now()" to "consumer sees the
+record and decodes the stamp." The harness
+(`TestLatency_EndToEnd_Network*`) uses a ping-pong shape: one
+publish, wait for the consumer to receive it, record latency,
+next publish. 1,000 samples per size after 100 warmup.
+
+On the NATS side the consumer is a JetStream push consumer
+(`AckNone`, `DeliverNew`). On the Holocron side the consumer uses
+direct `Transport.Fetch` (non-blocking, `MaxWaitMs=0`), busy-polled.
+Open follow-up: make Holocron's long-poll notification-driven so
+the SDK `Consumer.Poll` path matches this ceiling (today it carries
+a ~25 ms server-side poll tick; the direct `Fetch` path does not).
+
+| Size | Metric | Holocron | NATS JetStream | Holocron tighter by |
+|---|---|---:|---:|---:|
+| 100 B   | p50   |  45 µs | 195 µs | **4.3×** |
+|         | p99   | 251 µs | 414 µs | **1.6×** |
+|         | p99.9 | 327 µs | 807 µs | **2.5×** |
+| 1 KiB   | p50   |  54 µs | 194 µs | **3.6×** |
+|         | p99   | 200 µs | 320 µs | **1.6×** |
+|         | p99.9 | 277 µs |   1.23 ms | **4.4×** |
+| 10 KiB  | p50   |  78 µs | 214 µs | **2.7×** |
+|         | p99   | 231 µs | 564 µs | **2.4×** |
+|         | p99.9 | 300 µs |   3.33 ms | **11×** |
+| 100 KiB | p50   | 282 µs | 439 µs | **1.6×** |
+|         | p99   | 521 µs |   1.36 ms | **2.6×** |
+|         | p99.9 | 606 µs |   2.19 ms | **3.6×** |
+
+**Interpretation**: an event published to Holocron reaches a
+listening consumer **1.6-4.3× faster on the median** than the same
+event through NATS JetStream, and **1.6-11× tighter at the tail**.
+The gap widens at p99.9 because NATS's push fan-out carries higher
+tail variance than Holocron's direct-fetch path.
+
 ## What this means
 
 For workloads where "durable per-record publish latency" matters —
@@ -159,8 +195,8 @@ throughput with Holocron on identical hardware.
 2. **Redpanda comparison** — same scenarios, same box, Redpanda
    via its single-binary mode.
 3. **End-to-end latency** — produce timestamp → consume timestamp
-   percentiles. Produce-ack percentiles are now covered by the custom
-   harness above; produce→consume (full round trip) is still open.
+   percentiles. Covered below — ping-pong produce→consume across all
+   four sizes. Produce-ack percentiles are in the preceding section.
 4. **Replication factor R=3** comparison. All three brokers support
    it; comparing durability-mode throughput is the next honest axis.
 5. **Multi-producer throughput ceiling**. Single-producer numbers

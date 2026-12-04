@@ -105,6 +105,44 @@ write path smooths tails on large records), but on p50 and p99 for
 small records — the event-sourcing and audit-log shape — Holocron
 is **6-9× faster on the median and 5-10× tighter at the tail**.
 
+### Three-way end-to-end latency — produce→consume (ping-pong)
+
+Round-trip time from "Publish stamps now()" to "consumer sees the
+record and decodes the stamp." Ping-pong shape across all three
+brokers. 1,000 samples per size after 100 warmup.
+
+Consumer shapes:
+- Holocron: direct `Transport.Fetch` (`MaxWaitMs=0`), busy-polled.
+- NATS: JetStream push consumer (`AckNone`, `DeliverNew`).
+- Redpanda: franz-go `PollFetches` with `FetchMinBytes=1`.
+
+Caveat on the Holocron side: the SDK `Consumer.Poll` path currently
+carries a ~25 ms server-side long-poll tick; the direct `Fetch`
+path does not. Open follow-up: make long-poll notification-driven
+so the default `Consumer.Poll` surface matches the `Fetch` ceiling
+measured here.
+
+| Size | Metric | Holocron | NATS JS | Redpanda | Holo vs NATS | Holo vs Redpanda |
+|---|---|---:|---:|---:|---:|---:|
+| 100 B   | p50   |  45 µs | 195 µs | 251 µs | **4.3×** | **5.6×** |
+|         | p99   | 251 µs | 414 µs | 398 µs | **1.6×** | **1.6×** |
+|         | p99.9 | 327 µs | 807 µs | 542 µs | **2.5×** | **1.7×** |
+| 1 KiB   | p50   |  54 µs | 194 µs | 251 µs | **3.6×** | **4.6×** |
+|         | p99   | 200 µs | 320 µs | 376 µs | **1.6×** | **1.9×** |
+|         | p99.9 | 277 µs |   1.23 ms | 508 µs | **4.4×** | **1.8×** |
+| 10 KiB  | p50   |  78 µs | 214 µs | 258 µs | **2.7×** | **3.3×** |
+|         | p99   | 231 µs | 564 µs | 413 µs | **2.4×** | **1.8×** |
+|         | p99.9 | 300 µs |   3.33 ms | 512 µs | **11×** | **1.7×** |
+| 100 KiB | p50   | 282 µs | 439 µs | 366 µs | **1.6×** | **1.3×** |
+|         | p99   | 521 µs |   1.36 ms | 648 µs | **2.6×** | **1.2×** |
+|         | p99.9 | 606 µs |   2.19 ms | 739 µs | **3.6×** | **1.2×** |
+
+**Interpretation**: an event published to Holocron reaches a
+listening consumer **1.3-5.6× faster on the median** than the same
+event through NATS or Redpanda. At p99.9, Holocron's tail is
+1.2-11× tighter — NATS's push fan-out is the noisiest tail; Redpanda
+is tighter than NATS but still trails Holocron.
+
 ## Pipelined/async throughput
 
 Each system's ergonomic async primitive is subtly different, so
@@ -174,8 +212,7 @@ Now the same three items as `vs-nats.md`, slightly refined:
 2. **Holocron SDK linger-and-batch** so pipelined throughput is
    comparable to the Kafka/NATS client-side batchers.
 3. **End-to-end latency** — produce→consume percentile histograms.
-   Produce-ack percentiles now covered (see the percentile section
-   above); full round-trip is still open.
+   Covered below — three-way ping-pong across all four sizes.
 4. **Replication factor R=3** comparison across all three brokers.
 5. **Multi-partition / multi-producer** throughput ceilings.
 

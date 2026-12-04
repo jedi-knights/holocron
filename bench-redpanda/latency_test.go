@@ -2,6 +2,7 @@ package redpanda_bench_test
 
 import (
 	"context"
+	"encoding/binary"
 	"fmt"
 	"sort"
 	"testing"
@@ -101,6 +102,106 @@ func TestLatency_Produce_Network_Redpanda(t *testing.T) {
 				h.record(time.Since(start))
 			}
 			t.Logf("Produce/Network/Redpanda/%dB  %s", size, h.report())
+		})
+	}
+}
+
+// End-to-end ping-pong uses smaller counts — each iteration pays a
+// publish RTT and a consume push, so the full 11K sample shape of
+// the sync-publish harness would take minutes.
+const (
+	e2eWarmupSamples  = 100
+	e2eMeasureSamples = 1_000
+)
+
+// TestLatency_EndToEnd_Network_Redpanda measures end-to-end latency
+// on Redpanda via franz-go: producer stamps time.Now() into the first
+// 8 bytes of Value, consumer decodes it on receipt, test records
+// time.Since(stamp). Ping-pong — one publish, wait for the consumer
+// to see it, record, next publish.
+//
+// Uses a separate reader client with ConsumeTopics("bench") and
+// ConsumeResetOffset(NewOffset().AtEnd()) so the consumer only sees
+// records produced after it joined.
+//
+// ImportantPerfTunable: Redpanda's broker-side fetch.max.wait.ms
+// defaults to 500 ms. For ping-pong we override via FetchMaxWait so
+// each fetch returns as soon as a record is available (otherwise the
+// consumer waits ~500 ms per iteration between the publish and the
+// push, flooring p50 near 500 ms).
+func TestLatency_EndToEnd_Network_Redpanda(t *testing.T) {
+	for _, size := range payloadSizes {
+		t.Run(fmt.Sprintf("%dB", size), func(t *testing.T) {
+			prodCl := connectClient(t)
+			defer prodCl.Close()
+			rdCl, err := kgo.NewClient(
+				kgo.SeedBrokers(brokers()...),
+				kgo.ConsumeTopics("bench"),
+				kgo.ConsumeResetOffset(kgo.NewOffset().AtEnd()),
+				// FetchMinBytes=1 makes the broker respond as soon
+				// as a record is available; FetchMaxWait is the
+				// long-poll ceiling (franz-go clamps anything
+				// below 10 ms).
+				kgo.FetchMinBytes(1),
+				kgo.FetchMaxWait(100*time.Millisecond),
+			)
+			if err != nil {
+				t.Skipf("no Redpanda broker: %v", err)
+			}
+			defer rdCl.Close()
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			msgCh := make(chan *kgo.Record, 1)
+			go func() {
+				for {
+					fetches := rdCl.PollFetches(ctx)
+					if ctx.Err() != nil {
+						return
+					}
+					if errs := fetches.Errors(); len(errs) > 0 {
+						for _, e := range errs {
+							if ctx.Err() == nil {
+								t.Errorf("PollFetches: %v", e.Err)
+							}
+						}
+						return
+					}
+					fetches.EachRecord(func(rec *kgo.Record) {
+						select {
+						case msgCh <- rec:
+						case <-ctx.Done():
+						}
+					})
+				}
+			}()
+
+			// Give the reader a moment to establish its fetch loop
+			// before the first publish so record 0 isn't produced
+			// into a cold pump that later discards it with "at end"
+			// semantics.
+			time.Sleep(50 * time.Millisecond)
+
+			total := e2eWarmupSamples + e2eMeasureSamples
+			latencies := make([]time.Duration, 0, total)
+			payload := make([]byte, size)
+			for i := 0; i < total; i++ {
+				binary.BigEndian.PutUint64(payload[:8], uint64(time.Now().UnixNano()))
+				rec := &kgo.Record{Topic: "bench", Value: payload}
+				if err := prodCl.ProduceSync(ctx, rec).FirstErr(); err != nil {
+					t.Fatalf("publish %d: %v", i, err)
+				}
+				select {
+				case m := <-msgCh:
+					stampNs := int64(binary.BigEndian.Uint64(m.Value[:8]))
+					latencies = append(latencies, time.Since(time.Unix(0, stampNs)))
+				case <-time.After(5 * time.Second):
+					t.Fatalf("consumer stalled waiting for record %d", i)
+				}
+			}
+
+			h := &latencyHistogram{samples: latencies[e2eWarmupSamples:]}
+			t.Logf("EndToEnd/Network/Redpanda/%dB  %s", size, h.report())
 		})
 	}
 }
