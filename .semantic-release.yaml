@@ -1,0 +1,8 @@
+# Repo-wide release mode: one tag per release across the whole
+# repository, not one tag per Go module. By default
+# jedi-knights/go-semantic-release discovers the eight modules in
+# go.work and would try to release each as `broker/v0.1.0`,
+# `cli/v0.1.0`, etc. — those per-module tags do not match
+# goreleaser.yml's `v*.*.*` trigger and produce no artifacts.
+release_mode: repo
+tag_format: "v{{.Version}}"
