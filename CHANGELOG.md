@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.13.0 (2026-12-04)
+
+### Features
+
+- **proto:** wire v1 conformance fixtures + SDK test guide (abafcf7)
+
 ## 0.12.0 (2026-12-04)
 
 ### Features
