@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.6.1 (2026-12-04)
+
+### Bug Fixes
+
+- **broker:** advance subscribe cursor past compaction offset gaps (d503eca)
+
 ## 0.6.0 (2026-12-04)
 
 ### Features
