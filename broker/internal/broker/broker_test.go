@@ -274,6 +274,104 @@ func TestBroker_FanOutsToMultipleSubscribers(t *testing.T) {
 	wg.Wait()
 }
 
+// gappedStore wraps a MemoryStore and presents a Read view that omits
+// the first `firstKept` offsets, simulating what a consumer sees of a
+// partition after log compaction has dropped early segments. Non-Read
+// methods delegate to the underlying store.
+type gappedStore struct {
+	*storage.MemoryStore
+	firstKept int64
+	hw        int64
+}
+
+func (g *gappedStore) Read(ctx context.Context, p proto.PartitionRef, fromOffset int64, maxRecords int) ([]proto.Record, error) {
+	if fromOffset < g.firstKept {
+		fromOffset = g.firstKept
+	}
+	return g.MemoryStore.Read(ctx, p, fromOffset, maxRecords)
+}
+
+func (g *gappedStore) HighWater(ctx context.Context, p proto.PartitionRef) (int64, error) {
+	return g.hw, nil
+}
+
+func TestBroker_SubscribeAdvancesCursorPastCompactionGaps(t *testing.T) {
+	// Arrange: 10 records on disk; a gappedStore presents only offsets
+	// 5..9 as readable (compaction has dropped 0..4). A buggy pump
+	// that advances cursor += len(records) would re-read 5..9 twice
+	// (first pass sees 5 records → cursor=5; second pass reads from 5,
+	// sees 5..9 again → cursor=10; loop exits). Correct behavior:
+	// deliver 5..9 exactly once.
+	mem := storage.NewMemoryStore()
+	registry := topic.NewRegistry()
+	if err := registry.Create(topic.Spec{Name: "t", PartitionCount: 1}); err != nil {
+		t.Fatal(err)
+	}
+	p := proto.PartitionRef{Topic: "t", Index: 0}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	for i := 0; i < 10; i++ {
+		if _, err := mem.Append(ctx, p, proto.Record{Value: []byte{byte('a' + i)}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	store := &gappedStore{MemoryStore: mem, firstKept: 5, hw: 10}
+	b := New(store, registry)
+
+	// Act
+	ch, err := b.Subscribe(ctx, p, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := make(map[int64]int)
+	timeout := time.After(1 * time.Second)
+	done := false
+	for !done {
+		select {
+		case r, ok := <-ch:
+			if !ok {
+				done = true
+				break
+			}
+			seen[r.Offset]++
+			// Collecting each kept offset exactly once is enough to
+			// finish the catch-up phase.
+			if len(seen) == 5 {
+				// Drain any leftover for a short window to catch
+				// duplicates the buggy pump would emit.
+				grace := time.After(200 * time.Millisecond)
+			drain:
+				for {
+					select {
+					case r, ok := <-ch:
+						if !ok {
+							break drain
+						}
+						seen[r.Offset]++
+					case <-grace:
+						break drain
+					}
+				}
+				done = true
+			}
+		case <-timeout:
+			t.Fatal("timed out collecting records")
+		}
+	}
+
+	// Assert: exactly offsets 5..9, each exactly once.
+	for off := int64(5); off < 10; off++ {
+		if seen[off] != 1 {
+			t.Errorf("offset %d: got %d deliveries, want 1 (non-1 = pump replay bug)", off, seen[off])
+		}
+	}
+	for off, n := range seen {
+		if off < 5 || off >= 10 {
+			t.Errorf("unexpected offset %d (seen %d times)", off, n)
+		}
+	}
+}
+
 func TestBroker_SubscribeFromOffsetSkipsEarlier(t *testing.T) {
 	b, p := newTestBroker(t, "t", 1)
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)

@@ -490,7 +490,13 @@ func (b *Broker) pump(ctx context.Context, p proto.PartitionRef, fromOffset, hwA
 				return
 			}
 		}
-		cursor += int64(len(records))
+		// Advance past the highest offset actually read, not by batch
+		// length. After log compaction a batch can span offset gaps
+		// (e.g. kept offsets 5..9 arrive in one batch of 5 after a
+		// request from offset 0); using len would set cursor=5 and
+		// the next Read would re-deliver 5..9. Store.Read returns
+		// records in offset order so the last element is the max.
+		cursor = records[len(records)-1].Offset + 1
 	}
 
 	for {
