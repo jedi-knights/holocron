@@ -880,6 +880,12 @@ type connection struct {
 	w          *bufio.Writer
 	credential sdk.Credential
 	mu         sync.Mutex
+	// nextReqID is the monotonic per-connection request ID counter.
+	// Wire v11 carries it on every frame so the server echoes it in
+	// the matching response. Currently serves as a wire-corruption
+	// check; future pipelined connections will use it to demultiplex
+	// out-of-order responses.
+	nextReqID uint32
 }
 
 func (c *connection) handshake() error {
@@ -891,13 +897,15 @@ func (c *connection) handshake() error {
 		Credential:     c.credential.Bytes,
 	}
 	body := hs.Encode()
-	if err := proto.WriteFrame(c.w, proto.OpHandshake, body); err != nil {
+	// Handshake uses reqID=0 by convention — the broker doesn't echo
+	// a reqID that pre-dates the connection's first call.
+	if err := proto.WriteFrame(c.w, proto.OpHandshake, 0, body); err != nil {
 		return err
 	}
 	if err := c.w.Flush(); err != nil {
 		return err
 	}
-	resp, err := proto.ReadResponse(c.r, proto.OpHandshake)
+	_, resp, err := proto.ReadResponse(c.r, proto.OpHandshake)
 	if err != nil {
 		return err
 	}
@@ -910,13 +918,22 @@ func (c *connection) handshake() error {
 func (c *connection) call(op proto.OpCode, payload []byte) ([]byte, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if err := proto.WriteFrame(c.w, op, payload); err != nil {
+	c.nextReqID++
+	reqID := c.nextReqID
+	if err := proto.WriteFrame(c.w, op, reqID, payload); err != nil {
 		return nil, err
 	}
 	if err := c.w.Flush(); err != nil {
 		return nil, err
 	}
-	return proto.ReadResponse(c.r, op)
+	gotID, body, err := proto.ReadResponse(c.r, op)
+	if err != nil {
+		return nil, err
+	}
+	if gotID != reqID {
+		return nil, fmt.Errorf("net: response reqID mismatch (got %d, want %d) — wire corruption", gotID, reqID)
+	}
+	return body, nil
 }
 
 func (c *connection) close() error {

@@ -1,6 +1,6 @@
 {
   "stable_api_version": 1,
-  "wire_version": 10,
+  "wire_version": 11,
   "entries": [
     {
       "name": "HandshakeRequest",
@@ -8,9 +8,9 @@
       "struct": {
         "CredentialKind": 1,
         "Credential_b64": "ZXhhbXBsZS1hcGkta2V5",
-        "Version": 10
+        "Version": 11
       },
-      "hex": "0a010000000f6578616d706c652d6170692d6b6579"
+      "hex": "0b010000000f6578616d706c652d6170692d6b6579"
     },
     {
       "name": "ProduceRequest",

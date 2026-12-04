@@ -8,15 +8,18 @@ import (
 
 func TestFrameRoundTrip(t *testing.T) {
 	var buf bytes.Buffer
-	if err := WriteFrame(&buf, OpProduce, []byte("hello")); err != nil {
+	if err := WriteFrame(&buf, OpProduce, 42, []byte("hello")); err != nil {
 		t.Fatal(err)
 	}
-	op, body, err := ReadFrame(&buf)
+	op, reqID, body, err := ReadFrame(&buf)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if op != OpProduce {
 		t.Fatalf("opcode: got 0x%02x", byte(op))
+	}
+	if reqID != 42 {
+		t.Fatalf("reqID: got %d, want 42", reqID)
 	}
 	if string(body) != "hello" {
 		t.Fatalf("body: got %q", body)
@@ -73,10 +76,13 @@ func TestFetchResponseRoundTrip(t *testing.T) {
 
 func TestErrorResponseDecodes(t *testing.T) {
 	var buf bytes.Buffer
-	if err := WriteErrorResponse(&buf, OpProduce, StatusUnknownTopic, "no such topic: foo"); err != nil {
+	if err := WriteErrorResponse(&buf, OpProduce, 7, StatusUnknownTopic, "no such topic: foo"); err != nil {
 		t.Fatal(err)
 	}
-	_, err := ReadResponse(&buf, OpProduce)
+	reqID, _, err := ReadResponse(&buf, OpProduce)
+	if reqID != 7 {
+		t.Fatalf("reqID: got %d, want 7", reqID)
+	}
 	var pe *ProtocolError
 	if !errors.As(err, &pe) {
 		t.Fatalf("expected ProtocolError, got %T %v", err, err)
@@ -92,12 +98,15 @@ func TestErrorResponseDecodes(t *testing.T) {
 func TestOKResponseDecodes(t *testing.T) {
 	var buf bytes.Buffer
 	body := ProduceResponse{Offset: 42}.Encode()
-	if err := WriteResponse(&buf, OpProduce, StatusOK, body); err != nil {
+	if err := WriteResponse(&buf, OpProduce, 99, StatusOK, body); err != nil {
 		t.Fatal(err)
 	}
-	got, err := ReadResponse(&buf, OpProduce)
+	reqID, got, err := ReadResponse(&buf, OpProduce)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if reqID != 99 {
+		t.Fatalf("reqID: got %d, want 99", reqID)
 	}
 	resp, err := DecodeProduceResponse(got)
 	if err != nil {
@@ -110,8 +119,8 @@ func TestOKResponseDecodes(t *testing.T) {
 
 func TestReadResponseDetectsOpcodeMismatch(t *testing.T) {
 	var buf bytes.Buffer
-	_ = WriteResponse(&buf, OpFetch, StatusOK, nil)
-	_, err := ReadResponse(&buf, OpProduce)
+	_ = WriteResponse(&buf, OpFetch, 1, StatusOK, nil)
+	_, _, err := ReadResponse(&buf, OpProduce)
 	if err == nil {
 		t.Fatal("expected error on opcode mismatch")
 	}
@@ -341,12 +350,14 @@ func TestCreateTopicRequestRoundTrip_CarriesCompactedFlag(t *testing.T) {
 	}
 }
 
-func TestWireVersion_IsTen(t *testing.T) {
-	// Wire v10 is the first version carrying CredentialKind on the
-	// handshake. A regression that bumped it back would cause every
-	// PR 5+ client to silently lose credentials.
-	if WireVersion != 10 {
-		t.Errorf("WireVersion: got %d, want 10", WireVersion)
+func TestWireVersion_IsEleven(t *testing.T) {
+	// Wire v11 adds the 4-byte request ID to every frame header so a
+	// client can pipeline requests on one connection and match
+	// responses back. A regression that reverts past v11 would
+	// silently reintroduce one-RPC-at-a-time semantics on the
+	// transport.
+	if WireVersion != 11 {
+		t.Errorf("WireVersion: got %d, want 11", WireVersion)
 	}
 }
 

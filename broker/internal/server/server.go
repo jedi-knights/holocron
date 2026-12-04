@@ -478,15 +478,15 @@ func (s *Server) serveConn(conn net.Conn) {
 	}
 
 	for {
-		op, body, err := proto.ReadFrame(r)
+		op, reqID, body, err := proto.ReadFrame(r)
 		if err != nil {
 			if !errors.Is(err, io.EOF) && !errors.Is(err, net.ErrClosed) {
-				_ = proto.WriteErrorResponse(w, op, proto.StatusInternal, err.Error())
+				_ = proto.WriteErrorResponse(w, op, reqID, proto.StatusInternal, err.Error())
 				_ = w.Flush()
 			}
 			return
 		}
-		if err := s.dispatch(op, principal, body, w); err != nil {
+		if err := s.dispatch(op, reqID, principal, body, w); err != nil {
 			return
 		}
 		if err := w.Flush(); err != nil {
@@ -502,21 +502,21 @@ func (s *Server) serveConn(conn net.Conn) {
 // Scopes. Anonymous deployments (default AnonymousVerifier) yield the
 // Anonymous principal; the AllowAllAuthorizer admits it everywhere.
 func (s *Server) handshake(r io.Reader, w io.Writer) (auth.Principal, error) {
-	op, body, err := proto.ReadFrame(r)
+	op, reqID, body, err := proto.ReadFrame(r)
 	if err != nil {
 		return auth.Principal{}, err
 	}
 	if op != proto.OpHandshake {
-		_ = proto.WriteErrorResponse(w, op, proto.StatusInvalidRequest, "expected handshake")
+		_ = proto.WriteErrorResponse(w, op, reqID, proto.StatusInvalidRequest, "expected handshake")
 		return auth.Principal{}, errors.New("handshake: wrong opcode")
 	}
 	hs, err := proto.DecodeHandshakeRequest(body)
 	if err != nil {
-		_ = proto.WriteErrorResponse(w, op, proto.StatusInvalidRequest, err.Error())
+		_ = proto.WriteErrorResponse(w, op, reqID, proto.StatusInvalidRequest, err.Error())
 		return auth.Principal{}, err
 	}
 	if hs.Version != proto.WireVersion {
-		_ = proto.WriteErrorResponse(w, op, proto.StatusVersionMismatch,
+		_ = proto.WriteErrorResponse(w, op, reqID, proto.StatusVersionMismatch,
 			fmt.Sprintf("server speaks v%d, client v%d", proto.WireVersion, hs.Version))
 		return auth.Principal{}, errors.New("handshake: version mismatch")
 	}
@@ -529,85 +529,85 @@ func (s *Server) handshake(r io.Reader, w io.Writer) (auth.Principal, error) {
 	}
 	principal, err := verifier.Verify(cred)
 	if err != nil {
-		_ = proto.WriteErrorResponse(w, op, proto.StatusUnauthorized, err.Error())
+		_ = proto.WriteErrorResponse(w, op, reqID, proto.StatusUnauthorized, err.Error())
 		return auth.Principal{}, fmt.Errorf("handshake: %w", err)
 	}
-	return principal, proto.WriteResponse(w, op, proto.StatusOK, []byte{proto.WireVersion})
+	return principal, proto.WriteResponse(w, op, reqID, proto.StatusOK, []byte{proto.WireVersion})
 }
 
-func (s *Server) dispatch(op proto.OpCode, p auth.Principal, body []byte, w io.Writer) error {
+func (s *Server) dispatch(op proto.OpCode, reqID uint32, p auth.Principal, body []byte, w io.Writer) error {
 	switch op {
 	case proto.OpProduce:
-		return s.handleProduce(p, body, w)
+		return s.handleProduce(p, reqID, body, w)
 	case proto.OpFetch:
-		return s.handleFetch(p, body, w)
+		return s.handleFetch(p, reqID, body, w)
 	case proto.OpMetadata:
-		return s.handleMetadata(p, body, w)
+		return s.handleMetadata(p, reqID, body, w)
 	case proto.OpCreateTopic:
-		return s.handleCreateTopic(p, body, w)
+		return s.handleCreateTopic(p, reqID, body, w)
 	case proto.OpHighWater:
-		return s.handleHighWater(body, w)
+		return s.handleHighWater(reqID, body, w)
 	case proto.OpClusterMembers:
-		return s.handleClusterMembers(body, w)
+		return s.handleClusterMembers(reqID, body, w)
 	case proto.OpAddVoter:
-		return s.handleAddVoter(p, body, w)
+		return s.handleAddVoter(p, reqID, body, w)
 	case proto.OpRemoveVoter:
-		return s.handleRemoveVoter(p, body, w)
+		return s.handleRemoveVoter(p, reqID, body, w)
 	case proto.OpListSegments:
-		return s.handleListSegments(body, w)
+		return s.handleListSegments(reqID, body, w)
 	case proto.OpFetchSegmentChunk:
-		return s.handleFetchSegmentChunk(body, w)
+		return s.handleFetchSegmentChunk(reqID, body, w)
 	case proto.OpDeleteTopic:
-		return s.handleDeleteTopic(p, body, w)
+		return s.handleDeleteTopic(p, reqID, body, w)
 	case proto.OpListTopics:
-		return s.handleListTopics(p, w)
+		return s.handleListTopics(p, reqID, w)
 	case proto.OpListGroups:
-		return s.handleListGroups(body, w)
+		return s.handleListGroups(reqID, body, w)
 	case proto.OpDescribeGroup:
-		return s.handleDescribeGroup(body, w)
+		return s.handleDescribeGroup(reqID, body, w)
 	case proto.OpListGroupOffsets:
-		return s.handleListGroupOffsets(body, w)
+		return s.handleListGroupOffsets(reqID, body, w)
 	case proto.OpDeleteGroup:
-		return s.handleDeleteGroup(body, w)
+		return s.handleDeleteGroup(reqID, body, w)
 	case proto.OpClusterStatus:
-		return s.handleClusterStatus(body, w)
+		return s.handleClusterStatus(reqID, body, w)
 	case proto.OpUpdateTopicConfig:
-		return s.handleUpdateTopicConfig(p, body, w)
+		return s.handleUpdateTopicConfig(p, reqID, body, w)
 	case proto.OpCommit:
-		return s.handleCommit(body, w)
+		return s.handleCommit(reqID, body, w)
 	case proto.OpJoinGroup:
-		return s.handleJoinGroup(body, w)
+		return s.handleJoinGroup(reqID, body, w)
 	case proto.OpHeartbeat:
-		return s.handleHeartbeat(body, w)
+		return s.handleHeartbeat(reqID, body, w)
 	case proto.OpLeaveGroup:
-		return s.handleLeaveGroup(body, w)
+		return s.handleLeaveGroup(reqID, body, w)
 	case proto.OpSync:
-		return s.handleSync(body, w)
+		return s.handleSync(reqID, body, w)
 	case proto.OpProduceBatch:
-		return s.handleProduceBatch(p, body, w)
+		return s.handleProduceBatch(p, reqID, body, w)
 	default:
-		return proto.WriteErrorResponse(w, op, proto.StatusInvalidRequest,
+		return proto.WriteErrorResponse(w, op, reqID, proto.StatusInvalidRequest,
 			fmt.Sprintf("unknown opcode 0x%02x", byte(op)))
 	}
 }
 
-func (s *Server) handleProduce(p auth.Principal, body []byte, w io.Writer) error {
+func (s *Server) handleProduce(p auth.Principal, reqID uint32, body []byte, w io.Writer) error {
 	req, err := proto.DecodeProduceRequest(body)
 	if err != nil {
-		return proto.WriteErrorResponse(w, proto.OpProduce, proto.StatusInvalidRequest, err.Error())
+		return proto.WriteErrorResponse(w, proto.OpProduce, reqID, proto.StatusInvalidRequest, err.Error())
 	}
 	if err := s.authorize(p, auth.ActionProduce, req.Topic); err != nil {
-		return proto.WriteErrorResponse(w, proto.OpProduce, proto.StatusForbidden, err.Error())
+		return proto.WriteErrorResponse(w, proto.OpProduce, reqID, proto.StatusForbidden, err.Error())
 	}
 	if limiter := s.limiterFor(p.Subject); limiter != nil {
 		if !limiter.take(int64(len(req.Record.Value))) {
-			return proto.WriteErrorResponse(w, proto.OpProduce, proto.StatusRateLimited,
+			return proto.WriteErrorResponse(w, proto.OpProduce, reqID, proto.StatusRateLimited,
 				"produce quota exceeded")
 		}
 	}
 	if limiter := s.accountLimiterFor(p.Account); limiter != nil {
 		if !limiter.take(int64(len(req.Record.Value))) {
-			return proto.WriteErrorResponse(w, proto.OpProduce, proto.StatusRateLimited,
+			return proto.WriteErrorResponse(w, proto.OpProduce, reqID, proto.StatusRateLimited,
 				"account produce quota exceeded")
 		}
 	}
@@ -615,30 +615,30 @@ func (s *Server) handleProduce(p auth.Principal, body []byte, w io.Writer) error
 	ctx := auth.WithPrincipal(context.Background(), p)
 	offset, err := s.core.Publish(ctx, pref, req.Record)
 	if err != nil {
-		return s.respondError(w, proto.OpProduce, err)
+		return s.respondError(w, proto.OpProduce, reqID, err)
 	}
-	return proto.WriteResponse(w, proto.OpProduce, proto.StatusOK,
+	return proto.WriteResponse(w, proto.OpProduce, reqID, proto.StatusOK,
 		proto.ProduceResponse{Offset: offset}.Encode())
 }
 
 // respondError writes the appropriate wire response for a broker error,
 // translating cluster-mode "not leader" into StatusNotLeader with the
 // leader's network address as the message body so the SDK can redirect.
-func (s *Server) respondError(w io.Writer, op proto.OpCode, err error) error {
+func (s *Server) respondError(w io.Writer, op proto.OpCode, reqID uint32, err error) error {
 	var notLeader *broker.ErrNotLeader
 	if errors.As(err, &notLeader) {
-		return proto.WriteErrorResponse(w, op, proto.StatusNotLeader, notLeader.LeaderAddr)
+		return proto.WriteErrorResponse(w, op, reqID, proto.StatusNotLeader, notLeader.LeaderAddr)
 	}
-	return proto.WriteErrorResponse(w, op, classifyBrokerError(err), err.Error())
+	return proto.WriteErrorResponse(w, op, reqID, classifyBrokerError(err), err.Error())
 }
 
-func (s *Server) handleFetch(p auth.Principal, body []byte, w io.Writer) error {
+func (s *Server) handleFetch(p auth.Principal, reqID uint32, body []byte, w io.Writer) error {
 	req, err := proto.DecodeFetchRequest(body)
 	if err != nil {
-		return proto.WriteErrorResponse(w, proto.OpFetch, proto.StatusInvalidRequest, err.Error())
+		return proto.WriteErrorResponse(w, proto.OpFetch, reqID, proto.StatusInvalidRequest, err.Error())
 	}
 	if err := s.authorize(p, auth.ActionConsume, req.Topic); err != nil {
-		return proto.WriteErrorResponse(w, proto.OpFetch, proto.StatusForbidden, err.Error())
+		return proto.WriteErrorResponse(w, proto.OpFetch, reqID, proto.StatusForbidden, err.Error())
 	}
 	pref := proto.PartitionRef{Topic: req.Topic, Index: req.Partition}
 	deadline := time.Now().Add(time.Duration(req.MaxWaitMs) * time.Millisecond)
@@ -656,7 +656,7 @@ func (s *Server) handleFetch(p auth.Principal, body []byte, w io.Writer) error {
 		notify := s.core.AppendNotify(pref)
 		records, err := s.core.Read(context.Background(), pref, req.FromOffset, maxRecs)
 		if err != nil {
-			return proto.WriteErrorResponse(w, proto.OpFetch, classifyBrokerError(err), err.Error())
+			return proto.WriteErrorResponse(w, proto.OpFetch, reqID, classifyBrokerError(err), err.Error())
 		}
 		if len(records) > 0 || !time.Now().Before(deadline) {
 			if len(records) > 0 {
@@ -666,13 +666,13 @@ func (s *Server) handleFetch(p auth.Principal, body []byte, w io.Writer) error {
 				}
 				if limiter := s.fetchLimiterFor(p.Subject); limiter != nil {
 					if !limiter.take(bytes) {
-						return proto.WriteErrorResponse(w, proto.OpFetch, proto.StatusRateLimited,
+						return proto.WriteErrorResponse(w, proto.OpFetch, reqID, proto.StatusRateLimited,
 							"fetch quota exceeded")
 					}
 				}
 				if limiter := s.accountFetchLimiterFor(p.Account); limiter != nil {
 					if !limiter.take(bytes) {
-						return proto.WriteErrorResponse(w, proto.OpFetch, proto.StatusRateLimited,
+						return proto.WriteErrorResponse(w, proto.OpFetch, reqID, proto.StatusRateLimited,
 							"account fetch quota exceeded")
 					}
 				}
@@ -685,7 +685,7 @@ func (s *Server) handleFetch(p auth.Principal, body []byte, w io.Writer) error {
 			if req.AcceptCodec == proto.CodecLZ4 && fetchCompressionWorthIt(records) {
 				codec = proto.CodecLZ4
 			}
-			return proto.WriteResponse(w, proto.OpFetch, proto.StatusOK,
+			return proto.WriteResponse(w, proto.OpFetch, reqID, proto.StatusOK,
 				proto.FetchResponse{Records: records, Codec: codec}.Encode())
 		}
 		// Wait for the next Publish to this partition or the
@@ -699,23 +699,23 @@ func (s *Server) handleFetch(p auth.Principal, body []byte, w io.Writer) error {
 	}
 }
 
-func (s *Server) handleMetadata(p auth.Principal, body []byte, w io.Writer) error {
+func (s *Server) handleMetadata(p auth.Principal, reqID uint32, body []byte, w io.Writer) error {
 	req, err := proto.DecodeMetadataRequest(body)
 	if err != nil {
-		return proto.WriteErrorResponse(w, proto.OpMetadata, proto.StatusInvalidRequest, err.Error())
+		return proto.WriteErrorResponse(w, proto.OpMetadata, reqID, proto.StatusInvalidRequest, err.Error())
 	}
 	cfg, err := s.core.Registry().Get(req.Topic)
 	if err != nil {
-		return proto.WriteErrorResponse(w, proto.OpMetadata, proto.StatusUnknownTopic, err.Error())
+		return proto.WriteErrorResponse(w, proto.OpMetadata, reqID, proto.StatusUnknownTopic, err.Error())
 	}
 	// Fail-closed: a cross-tenant request replies as if the topic
 	// does not exist. Any other status (Forbidden, Unauthorized) would
 	// leak the topic's existence to the wrong tenant.
 	if !accountVisibleTo(p.Account, cfg.Account) {
-		return proto.WriteErrorResponse(w, proto.OpMetadata, proto.StatusUnknownTopic,
+		return proto.WriteErrorResponse(w, proto.OpMetadata, reqID, proto.StatusUnknownTopic,
 			fmt.Sprintf("unknown topic: %q", req.Topic))
 	}
-	return proto.WriteResponse(w, proto.OpMetadata, proto.StatusOK,
+	return proto.WriteResponse(w, proto.OpMetadata, reqID, proto.StatusOK,
 		proto.MetadataResponse{PartitionCount: cfg.PartitionCount}.Encode())
 }
 
@@ -748,14 +748,14 @@ func enforceAccountNamespace(account, topicName string) error {
 
 // handleClusterMembers reports the current Raft membership. Available
 // on every node — followers don't redirect.
-func (s *Server) handleClusterMembers(body []byte, w io.Writer) error {
+func (s *Server) handleClusterMembers(reqID uint32, body []byte, w io.Writer) error {
 	_, err := proto.DecodeClusterMembersRequest(body)
 	if err != nil {
-		return proto.WriteErrorResponse(w, proto.OpClusterMembers, proto.StatusInvalidRequest, err.Error())
+		return proto.WriteErrorResponse(w, proto.OpClusterMembers, reqID, proto.StatusInvalidRequest, err.Error())
 	}
 	cluster := s.core.Cluster()
 	if cluster == nil {
-		return proto.WriteResponse(w, proto.OpClusterMembers, proto.StatusOK,
+		return proto.WriteResponse(w, proto.OpClusterMembers, reqID, proto.StatusOK,
 			proto.ClusterMembersResponse{}.Encode())
 	}
 	peers := cluster.Members()
@@ -765,85 +765,85 @@ func (s *Server) handleClusterMembers(body []byte, w io.Writer) error {
 	for _, p := range peers {
 		out.Members = append(out.Members, proto.ClusterMember{ID: p.ID, Addr: p.Addr})
 	}
-	return proto.WriteResponse(w, proto.OpClusterMembers, proto.StatusOK, out.Encode())
+	return proto.WriteResponse(w, proto.OpClusterMembers, reqID, proto.StatusOK, out.Encode())
 }
 
 // handleAddVoter is leader-only. Followers redirect via StatusNotLeader
 // so the SDK can re-dial the leader. Cluster ops require the bare-verb
 // admin scope (resource = "") since they don't target a specific topic.
-func (s *Server) handleAddVoter(p auth.Principal, body []byte, w io.Writer) error {
+func (s *Server) handleAddVoter(p auth.Principal, reqID uint32, body []byte, w io.Writer) error {
 	if err := s.authorize(p, auth.ActionAdmin, ""); err != nil {
-		return proto.WriteErrorResponse(w, proto.OpAddVoter, proto.StatusForbidden, err.Error())
+		return proto.WriteErrorResponse(w, proto.OpAddVoter, reqID, proto.StatusForbidden, err.Error())
 	}
 	req, err := proto.DecodeAddVoterRequest(body)
 	if err != nil {
-		return proto.WriteErrorResponse(w, proto.OpAddVoter, proto.StatusInvalidRequest, err.Error())
+		return proto.WriteErrorResponse(w, proto.OpAddVoter, reqID, proto.StatusInvalidRequest, err.Error())
 	}
 	cl := s.core.Cluster()
 	if cl == nil {
-		return proto.WriteErrorResponse(w, proto.OpAddVoter, proto.StatusInvalidRequest,
+		return proto.WriteErrorResponse(w, proto.OpAddVoter, reqID, proto.StatusInvalidRequest,
 			"broker is not part of a cluster")
 	}
 	if !cl.IsLeader() {
-		return proto.WriteErrorResponse(w, proto.OpAddVoter, proto.StatusNotLeader, cl.LeaderWireAddr())
+		return proto.WriteErrorResponse(w, proto.OpAddVoter, reqID, proto.StatusNotLeader, cl.LeaderWireAddr())
 	}
 	if err := cl.AddVoter(cluster.Peer{ID: req.ID, Addr: req.Addr}); err != nil {
-		return proto.WriteErrorResponse(w, proto.OpAddVoter, proto.StatusInternal, err.Error())
+		return proto.WriteErrorResponse(w, proto.OpAddVoter, reqID, proto.StatusInternal, err.Error())
 	}
-	return proto.WriteResponse(w, proto.OpAddVoter, proto.StatusOK, nil)
+	return proto.WriteResponse(w, proto.OpAddVoter, reqID, proto.StatusOK, nil)
 }
 
 // handleRemoveVoter is leader-only. Cluster ops require the bare-verb
 // admin scope (resource = "").
-func (s *Server) handleRemoveVoter(p auth.Principal, body []byte, w io.Writer) error {
+func (s *Server) handleRemoveVoter(p auth.Principal, reqID uint32, body []byte, w io.Writer) error {
 	if err := s.authorize(p, auth.ActionAdmin, ""); err != nil {
-		return proto.WriteErrorResponse(w, proto.OpRemoveVoter, proto.StatusForbidden, err.Error())
+		return proto.WriteErrorResponse(w, proto.OpRemoveVoter, reqID, proto.StatusForbidden, err.Error())
 	}
 	req, err := proto.DecodeRemoveVoterRequest(body)
 	if err != nil {
-		return proto.WriteErrorResponse(w, proto.OpRemoveVoter, proto.StatusInvalidRequest, err.Error())
+		return proto.WriteErrorResponse(w, proto.OpRemoveVoter, reqID, proto.StatusInvalidRequest, err.Error())
 	}
 	cl := s.core.Cluster()
 	if cl == nil {
-		return proto.WriteErrorResponse(w, proto.OpRemoveVoter, proto.StatusInvalidRequest,
+		return proto.WriteErrorResponse(w, proto.OpRemoveVoter, reqID, proto.StatusInvalidRequest,
 			"broker is not part of a cluster")
 	}
 	if !cl.IsLeader() {
-		return proto.WriteErrorResponse(w, proto.OpRemoveVoter, proto.StatusNotLeader, cl.LeaderWireAddr())
+		return proto.WriteErrorResponse(w, proto.OpRemoveVoter, reqID, proto.StatusNotLeader, cl.LeaderWireAddr())
 	}
 	if err := cl.RemoveVoter(req.ID); err != nil {
-		return proto.WriteErrorResponse(w, proto.OpRemoveVoter, proto.StatusInternal, err.Error())
+		return proto.WriteErrorResponse(w, proto.OpRemoveVoter, reqID, proto.StatusInternal, err.Error())
 	}
-	return proto.WriteResponse(w, proto.OpRemoveVoter, proto.StatusOK, nil)
+	return proto.WriteResponse(w, proto.OpRemoveVoter, reqID, proto.StatusOK, nil)
 }
 
-func (s *Server) handleHighWater(body []byte, w io.Writer) error {
+func (s *Server) handleHighWater(reqID uint32, body []byte, w io.Writer) error {
 	req, err := proto.DecodeHighWaterRequest(body)
 	if err != nil {
-		return proto.WriteErrorResponse(w, proto.OpHighWater, proto.StatusInvalidRequest, err.Error())
+		return proto.WriteErrorResponse(w, proto.OpHighWater, reqID, proto.StatusInvalidRequest, err.Error())
 	}
 	pref := proto.PartitionRef{Topic: req.Topic, Index: req.Partition}
 	hw, err := s.core.HighWater(context.Background(), pref)
 	if err != nil {
-		return proto.WriteErrorResponse(w, proto.OpHighWater, classifyBrokerError(err), err.Error())
+		return proto.WriteErrorResponse(w, proto.OpHighWater, reqID, classifyBrokerError(err), err.Error())
 	}
-	return proto.WriteResponse(w, proto.OpHighWater, proto.StatusOK,
+	return proto.WriteResponse(w, proto.OpHighWater, reqID, proto.StatusOK,
 		proto.HighWaterResponse{HighWater: hw}.Encode())
 }
 
-func (s *Server) handleCreateTopic(p auth.Principal, body []byte, w io.Writer) error {
+func (s *Server) handleCreateTopic(p auth.Principal, reqID uint32, body []byte, w io.Writer) error {
 	req, err := proto.DecodeCreateTopicRequest(body)
 	if err != nil {
-		return proto.WriteErrorResponse(w, proto.OpCreateTopic, proto.StatusInvalidRequest, err.Error())
+		return proto.WriteErrorResponse(w, proto.OpCreateTopic, reqID, proto.StatusInvalidRequest, err.Error())
 	}
 	if err := s.authorize(p, auth.ActionAdmin, req.Name); err != nil {
-		return proto.WriteErrorResponse(w, proto.OpCreateTopic, proto.StatusForbidden, err.Error())
+		return proto.WriteErrorResponse(w, proto.OpCreateTopic, reqID, proto.StatusForbidden, err.Error())
 	}
 	if err := enforceAccountNamespace(p.Account, req.Name); err != nil {
-		return proto.WriteErrorResponse(w, proto.OpCreateTopic, proto.StatusForbidden, err.Error())
+		return proto.WriteErrorResponse(w, proto.OpCreateTopic, reqID, proto.StatusForbidden, err.Error())
 	}
 	if err := s.enforceAccountLimits(p.Account, req.PartitionCount); err != nil {
-		return proto.WriteErrorResponse(w, proto.OpCreateTopic, proto.StatusForbidden, err.Error())
+		return proto.WriteErrorResponse(w, proto.OpCreateTopic, reqID, proto.StatusForbidden, err.Error())
 	}
 	// Server-authoritative: the Principal's account claim owns the
 	// topic. Clients cannot assert ownership on the wire — the
@@ -857,40 +857,40 @@ func (s *Server) handleCreateTopic(p auth.Principal, body []byte, w io.Writer) e
 		Compacted:      req.Compacted,
 	})
 	if err != nil {
-		return s.respondError(w, proto.OpCreateTopic, err)
+		return s.respondError(w, proto.OpCreateTopic, reqID, err)
 	}
-	return proto.WriteResponse(w, proto.OpCreateTopic, proto.StatusOK, nil)
+	return proto.WriteResponse(w, proto.OpCreateTopic, reqID, proto.StatusOK, nil)
 }
 
-func (s *Server) handleUpdateTopicConfig(p auth.Principal, body []byte, w io.Writer) error {
+func (s *Server) handleUpdateTopicConfig(p auth.Principal, reqID uint32, body []byte, w io.Writer) error {
 	req, err := proto.DecodeUpdateTopicConfigRequest(body)
 	if err != nil {
-		return proto.WriteErrorResponse(w, proto.OpUpdateTopicConfig, proto.StatusInvalidRequest, err.Error())
+		return proto.WriteErrorResponse(w, proto.OpUpdateTopicConfig, reqID, proto.StatusInvalidRequest, err.Error())
 	}
 	if err := s.authorize(p, auth.ActionAdmin, req.Name); err != nil {
-		return proto.WriteErrorResponse(w, proto.OpUpdateTopicConfig, proto.StatusForbidden, err.Error())
+		return proto.WriteErrorResponse(w, proto.OpUpdateTopicConfig, reqID, proto.StatusForbidden, err.Error())
 	}
 	if err := s.core.UpdateTopicConfig(req.Name, req.RetentionMs, req.SegmentBytes); err != nil {
-		return s.respondError(w, proto.OpUpdateTopicConfig, err)
+		return s.respondError(w, proto.OpUpdateTopicConfig, reqID, err)
 	}
-	return proto.WriteResponse(w, proto.OpUpdateTopicConfig, proto.StatusOK, nil)
+	return proto.WriteResponse(w, proto.OpUpdateTopicConfig, reqID, proto.StatusOK, nil)
 }
 
-func (s *Server) handleDeleteTopic(p auth.Principal, body []byte, w io.Writer) error {
+func (s *Server) handleDeleteTopic(p auth.Principal, reqID uint32, body []byte, w io.Writer) error {
 	req, err := proto.DecodeDeleteTopicRequest(body)
 	if err != nil {
-		return proto.WriteErrorResponse(w, proto.OpDeleteTopic, proto.StatusInvalidRequest, err.Error())
+		return proto.WriteErrorResponse(w, proto.OpDeleteTopic, reqID, proto.StatusInvalidRequest, err.Error())
 	}
 	if err := s.authorize(p, auth.ActionAdmin, req.Name); err != nil {
-		return proto.WriteErrorResponse(w, proto.OpDeleteTopic, proto.StatusForbidden, err.Error())
+		return proto.WriteErrorResponse(w, proto.OpDeleteTopic, reqID, proto.StatusForbidden, err.Error())
 	}
 	if err := s.core.DeleteTopic(req.Name); err != nil {
-		return s.respondError(w, proto.OpDeleteTopic, err)
+		return s.respondError(w, proto.OpDeleteTopic, reqID, err)
 	}
-	return proto.WriteResponse(w, proto.OpDeleteTopic, proto.StatusOK, nil)
+	return proto.WriteResponse(w, proto.OpDeleteTopic, reqID, proto.StatusOK, nil)
 }
 
-func (s *Server) handleListTopics(p auth.Principal, w io.Writer) error {
+func (s *Server) handleListTopics(p auth.Principal, reqID uint32, w io.Writer) error {
 	all := s.core.Registry().List()
 	visible := make([]proto.TopicConfig, 0, len(all))
 	for _, cfg := range all {
@@ -898,14 +898,14 @@ func (s *Server) handleListTopics(p auth.Principal, w io.Writer) error {
 			visible = append(visible, cfg)
 		}
 	}
-	return proto.WriteResponse(w, proto.OpListTopics, proto.StatusOK,
+	return proto.WriteResponse(w, proto.OpListTopics, reqID, proto.StatusOK,
 		proto.ListTopicsResponse{Topics: visible}.Encode())
 }
 
-func (s *Server) handleListGroups(_ []byte, w io.Writer) error {
+func (s *Server) handleListGroups(reqID uint32, _ []byte, w io.Writer) error {
 	mgr := s.core.Groups()
 	if mgr == nil {
-		return proto.WriteResponse(w, proto.OpListGroups, proto.StatusOK,
+		return proto.WriteResponse(w, proto.OpListGroups, reqID, proto.StatusOK,
 			proto.ListGroupsResponse{}.Encode())
 	}
 	summaries := mgr.List()
@@ -916,19 +916,19 @@ func (s *Server) handleListGroups(_ []byte, w io.Writer) error {
 			MemberCount: g.MemberCount, Topics: g.Topics,
 		}
 	}
-	return proto.WriteResponse(w, proto.OpListGroups, proto.StatusOK,
+	return proto.WriteResponse(w, proto.OpListGroups, reqID, proto.StatusOK,
 		proto.ListGroupsResponse{Groups: out}.Encode())
 }
 
-func (s *Server) handleClusterStatus(_ []byte, w io.Writer) error {
+func (s *Server) handleClusterStatus(reqID uint32, _ []byte, w io.Writer) error {
 	cl := s.core.Cluster()
 	if cl == nil {
 		// Non-clustered broker reports an empty status — caller
 		// surfaces that as "not part of a cluster."
-		return proto.WriteResponse(w, proto.OpClusterStatus, proto.StatusOK,
+		return proto.WriteResponse(w, proto.OpClusterStatus, reqID, proto.StatusOK,
 			proto.ClusterStatusResponse{}.Encode())
 	}
-	return proto.WriteResponse(w, proto.OpClusterStatus, proto.StatusOK,
+	return proto.WriteResponse(w, proto.OpClusterStatus, reqID, proto.StatusOK,
 		proto.ClusterStatusResponse{
 			NodeID:     cl.NodeID(),
 			IsLeader:   cl.IsLeader(),
@@ -937,19 +937,19 @@ func (s *Server) handleClusterStatus(_ []byte, w io.Writer) error {
 		}.Encode())
 }
 
-func (s *Server) handleDescribeGroup(body []byte, w io.Writer) error {
+func (s *Server) handleDescribeGroup(reqID uint32, body []byte, w io.Writer) error {
 	req, err := proto.DecodeDescribeGroupRequest(body)
 	if err != nil {
-		return proto.WriteErrorResponse(w, proto.OpDescribeGroup, proto.StatusInvalidRequest, err.Error())
+		return proto.WriteErrorResponse(w, proto.OpDescribeGroup, reqID, proto.StatusInvalidRequest, err.Error())
 	}
 	mgr := s.core.Groups()
 	if mgr == nil {
-		return proto.WriteErrorResponse(w, proto.OpDescribeGroup, proto.StatusUnknownMember,
+		return proto.WriteErrorResponse(w, proto.OpDescribeGroup, reqID, proto.StatusUnknownMember,
 			"server has no group manager")
 	}
 	details, err := mgr.Describe(req.Group)
 	if err != nil {
-		return proto.WriteErrorResponse(w, proto.OpDescribeGroup, proto.StatusUnknownMember, err.Error())
+		return proto.WriteErrorResponse(w, proto.OpDescribeGroup, reqID, proto.StatusUnknownMember, err.Error())
 	}
 	members := make([]proto.MemberAssignment, len(details.Members))
 	for i, m := range details.Members {
@@ -958,21 +958,21 @@ func (s *Server) handleDescribeGroup(body []byte, w io.Writer) error {
 			Partitions: append([]proto.PartitionRef(nil), m.Partitions...),
 		}
 	}
-	return proto.WriteResponse(w, proto.OpDescribeGroup, proto.StatusOK,
+	return proto.WriteResponse(w, proto.OpDescribeGroup, reqID, proto.StatusOK,
 		proto.DescribeGroupResponse{
 			Name: details.Name, Generation: details.Generation,
 			Topics: details.Topics, Members: members,
 		}.Encode())
 }
 
-func (s *Server) handleListGroupOffsets(body []byte, w io.Writer) error {
+func (s *Server) handleListGroupOffsets(reqID uint32, body []byte, w io.Writer) error {
 	req, err := proto.DecodeListGroupOffsetsRequest(body)
 	if err != nil {
-		return proto.WriteErrorResponse(w, proto.OpListGroupOffsets, proto.StatusInvalidRequest, err.Error())
+		return proto.WriteErrorResponse(w, proto.OpListGroupOffsets, reqID, proto.StatusInvalidRequest, err.Error())
 	}
 	mgr := s.core.Groups()
 	if mgr == nil {
-		return proto.WriteResponse(w, proto.OpListGroupOffsets, proto.StatusOK,
+		return proto.WriteResponse(w, proto.OpListGroupOffsets, reqID, proto.StatusOK,
 			proto.ListGroupOffsetsResponse{}.Encode())
 	}
 	committed := mgr.ListOffsets(req.Group)
@@ -992,18 +992,18 @@ func (s *Server) handleListGroupOffsets(body []byte, w io.Writer) error {
 			HighWater: hw,
 		})
 	}
-	return proto.WriteResponse(w, proto.OpListGroupOffsets, proto.StatusOK,
+	return proto.WriteResponse(w, proto.OpListGroupOffsets, reqID, proto.StatusOK,
 		proto.ListGroupOffsetsResponse{Entries: entries}.Encode())
 }
 
-func (s *Server) handleDeleteGroup(body []byte, w io.Writer) error {
+func (s *Server) handleDeleteGroup(reqID uint32, body []byte, w io.Writer) error {
 	req, err := proto.DecodeDeleteGroupRequest(body)
 	if err != nil {
-		return proto.WriteErrorResponse(w, proto.OpDeleteGroup, proto.StatusInvalidRequest, err.Error())
+		return proto.WriteErrorResponse(w, proto.OpDeleteGroup, reqID, proto.StatusInvalidRequest, err.Error())
 	}
 	mgr := s.core.Groups()
 	if mgr == nil {
-		return proto.WriteErrorResponse(w, proto.OpDeleteGroup, proto.StatusUnknownMember,
+		return proto.WriteErrorResponse(w, proto.OpDeleteGroup, reqID, proto.StatusUnknownMember,
 			"server has no group manager")
 	}
 	if err := mgr.Delete(req.Group); err != nil {
@@ -1011,41 +1011,41 @@ func (s *Server) handleDeleteGroup(body []byte, w io.Writer) error {
 		// StatusInternal so the operator distinguishes "name was
 		// wrong" from "broker had a problem".
 		if errors.Is(err, groups.ErrUnknownGroup) {
-			return proto.WriteErrorResponse(w, proto.OpDeleteGroup, proto.StatusUnknownMember, err.Error())
+			return proto.WriteErrorResponse(w, proto.OpDeleteGroup, reqID, proto.StatusUnknownMember, err.Error())
 		}
-		return proto.WriteErrorResponse(w, proto.OpDeleteGroup, proto.StatusInternal, err.Error())
+		return proto.WriteErrorResponse(w, proto.OpDeleteGroup, reqID, proto.StatusInternal, err.Error())
 	}
-	return proto.WriteResponse(w, proto.OpDeleteGroup, proto.StatusOK, nil)
+	return proto.WriteResponse(w, proto.OpDeleteGroup, reqID, proto.StatusOK, nil)
 }
 
-func (s *Server) handleCommit(body []byte, w io.Writer) error {
+func (s *Server) handleCommit(reqID uint32, body []byte, w io.Writer) error {
 	req, err := proto.DecodeCommitRequest(body)
 	if err != nil {
-		return proto.WriteErrorResponse(w, proto.OpCommit, proto.StatusInvalidRequest, err.Error())
+		return proto.WriteErrorResponse(w, proto.OpCommit, reqID, proto.StatusInvalidRequest, err.Error())
 	}
 	mgr := s.core.Groups()
 	if mgr == nil {
-		return proto.WriteResponse(w, proto.OpCommit, proto.StatusOK, nil)
+		return proto.WriteResponse(w, proto.OpCommit, reqID, proto.StatusOK, nil)
 	}
 	if err := mgr.Commit(req.Group, req.Topic, req.Partition, req.Offset); err != nil {
-		return proto.WriteErrorResponse(w, proto.OpCommit, proto.StatusInternal, err.Error())
+		return proto.WriteErrorResponse(w, proto.OpCommit, reqID, proto.StatusInternal, err.Error())
 	}
-	return proto.WriteResponse(w, proto.OpCommit, proto.StatusOK, nil)
+	return proto.WriteResponse(w, proto.OpCommit, reqID, proto.StatusOK, nil)
 }
 
-func (s *Server) handleJoinGroup(body []byte, w io.Writer) error {
+func (s *Server) handleJoinGroup(reqID uint32, body []byte, w io.Writer) error {
 	req, err := proto.DecodeJoinGroupRequest(body)
 	if err != nil {
-		return proto.WriteErrorResponse(w, proto.OpJoinGroup, proto.StatusInvalidRequest, err.Error())
+		return proto.WriteErrorResponse(w, proto.OpJoinGroup, reqID, proto.StatusInvalidRequest, err.Error())
 	}
 	mgr := s.core.Groups()
 	if mgr == nil {
-		return proto.WriteErrorResponse(w, proto.OpJoinGroup, proto.StatusInvalidRequest,
+		return proto.WriteErrorResponse(w, proto.OpJoinGroup, reqID, proto.StatusInvalidRequest,
 			"server has no group manager")
 	}
 	res, err := mgr.Join(req.Group, req.MemberID, req.Topics)
 	if err != nil {
-		return proto.WriteErrorResponse(w, proto.OpJoinGroup, classifyBrokerError(err), err.Error())
+		return proto.WriteErrorResponse(w, proto.OpJoinGroup, reqID, classifyBrokerError(err), err.Error())
 	}
 	resp := proto.JoinGroupResponse{
 		MemberID:    res.MemberID,
@@ -1059,17 +1059,17 @@ func (s *Server) handleJoinGroup(body []byte, w io.Writer) error {
 			CommittedOffset: a.CommittedOffset,
 		})
 	}
-	return proto.WriteResponse(w, proto.OpJoinGroup, proto.StatusOK, resp.Encode())
+	return proto.WriteResponse(w, proto.OpJoinGroup, reqID, proto.StatusOK, resp.Encode())
 }
 
-func (s *Server) handleHeartbeat(body []byte, w io.Writer) error {
+func (s *Server) handleHeartbeat(reqID uint32, body []byte, w io.Writer) error {
 	req, err := proto.DecodeHeartbeatRequest(body)
 	if err != nil {
-		return proto.WriteErrorResponse(w, proto.OpHeartbeat, proto.StatusInvalidRequest, err.Error())
+		return proto.WriteErrorResponse(w, proto.OpHeartbeat, reqID, proto.StatusInvalidRequest, err.Error())
 	}
 	mgr := s.core.Groups()
 	if mgr == nil {
-		return proto.WriteErrorResponse(w, proto.OpHeartbeat, proto.StatusInvalidRequest,
+		return proto.WriteErrorResponse(w, proto.OpHeartbeat, reqID, proto.StatusInvalidRequest,
 			"server has no group manager")
 	}
 
@@ -1091,7 +1091,7 @@ func (s *Server) handleHeartbeat(body []byte, w io.Writer) error {
 			// as a no-rebalance response so the SDK can decide whether
 			// to reconnect; the conn close that follows will surface
 			// the real failure.
-			return proto.WriteResponse(w, proto.OpHeartbeat, proto.StatusOK,
+			return proto.WriteResponse(w, proto.OpHeartbeat, reqID, proto.StatusOK,
 				proto.HeartbeatResponse{}.Encode())
 		}
 	} else {
@@ -1099,9 +1099,9 @@ func (s *Server) handleHeartbeat(body []byte, w io.Writer) error {
 	}
 	if err != nil {
 		// Unknown member is reported as RebalanceNeeded so the SDK rejoins.
-		return proto.WriteErrorResponse(w, proto.OpHeartbeat, proto.StatusUnknownMember, err.Error())
+		return proto.WriteErrorResponse(w, proto.OpHeartbeat, reqID, proto.StatusUnknownMember, err.Error())
 	}
-	return proto.WriteResponse(w, proto.OpHeartbeat, proto.StatusOK,
+	return proto.WriteResponse(w, proto.OpHeartbeat, reqID, proto.StatusOK,
 		proto.HeartbeatResponse{RebalanceNeeded: res.RebalanceNeeded}.Encode())
 }
 
@@ -1110,23 +1110,23 @@ func (s *Server) handleHeartbeat(body []byte, w io.Writer) error {
 // a stale or buggy SDK can't pin a goroutine for hours.
 const serverHeartbeatWaitCap = 30 * time.Second
 
-func (s *Server) handleListSegments(body []byte, w io.Writer) error {
+func (s *Server) handleListSegments(reqID uint32, body []byte, w io.Writer) error {
 	req, err := proto.DecodeListSegmentsRequest(body)
 	if err != nil {
-		return proto.WriteErrorResponse(w, proto.OpListSegments, proto.StatusInvalidRequest, err.Error())
+		return proto.WriteErrorResponse(w, proto.OpListSegments, reqID, proto.StatusInvalidRequest, err.Error())
 	}
 	infos, err := s.core.ListSegments(s.ctx, proto.PartitionRef{
 		Topic: req.Topic,
 		Index: req.Partition,
 	})
 	if err != nil {
-		return s.respondError(w, proto.OpListSegments, err)
+		return s.respondError(w, proto.OpListSegments, reqID, err)
 	}
 	wireInfos := make([]proto.SegmentInfo, len(infos))
 	for i, in := range infos {
 		wireInfos[i] = proto.SegmentInfo{Base: in.Base, LogSize: in.LogSize, IdxSize: in.IdxSize}
 	}
-	return proto.WriteResponse(w, proto.OpListSegments, proto.StatusOK,
+	return proto.WriteResponse(w, proto.OpListSegments, reqID, proto.StatusOK,
 		proto.ListSegmentsResponse{Segments: wireInfos}.Encode())
 }
 
@@ -1136,10 +1136,10 @@ func (s *Server) handleListSegments(body []byte, w io.Writer) error {
 // SDKs request chunks well below this.
 const segmentChunkServerCap = 4 << 20 // 4 MiB
 
-func (s *Server) handleFetchSegmentChunk(body []byte, w io.Writer) error {
+func (s *Server) handleFetchSegmentChunk(reqID uint32, body []byte, w io.Writer) error {
 	req, err := proto.DecodeFetchSegmentChunkRequest(body)
 	if err != nil {
-		return proto.WriteErrorResponse(w, proto.OpFetchSegmentChunk, proto.StatusInvalidRequest, err.Error())
+		return proto.WriteErrorResponse(w, proto.OpFetchSegmentChunk, reqID, proto.StatusInvalidRequest, err.Error())
 	}
 	max := int(req.MaxBytes)
 	if max <= 0 || max > segmentChunkServerCap {
@@ -1149,22 +1149,22 @@ func (s *Server) handleFetchSegmentChunk(body []byte, w io.Writer) error {
 		proto.PartitionRef{Topic: req.Topic, Index: req.Partition},
 		req.Base, log.SegmentKind(req.Kind), req.Offset, max)
 	if err != nil {
-		return s.respondError(w, proto.OpFetchSegmentChunk, err)
+		return s.respondError(w, proto.OpFetchSegmentChunk, reqID, err)
 	}
-	return proto.WriteResponse(w, proto.OpFetchSegmentChunk, proto.StatusOK,
+	return proto.WriteResponse(w, proto.OpFetchSegmentChunk, reqID, proto.StatusOK,
 		proto.FetchSegmentChunkResponse{Bytes: bytes}.Encode())
 }
 
-func (s *Server) handleProduceBatch(p auth.Principal, body []byte, w io.Writer) error {
+func (s *Server) handleProduceBatch(p auth.Principal, reqID uint32, body []byte, w io.Writer) error {
 	req, err := proto.DecodeProduceBatchRequest(body)
 	if err != nil {
-		return proto.WriteErrorResponse(w, proto.OpProduceBatch, proto.StatusInvalidRequest, err.Error())
+		return proto.WriteErrorResponse(w, proto.OpProduceBatch, reqID, proto.StatusInvalidRequest, err.Error())
 	}
 	if err := s.authorize(p, auth.ActionProduce, req.Topic); err != nil {
-		return proto.WriteErrorResponse(w, proto.OpProduceBatch, proto.StatusForbidden, err.Error())
+		return proto.WriteErrorResponse(w, proto.OpProduceBatch, reqID, proto.StatusForbidden, err.Error())
 	}
 	if len(req.Records) == 0 {
-		return proto.WriteResponse(w, proto.OpProduceBatch, proto.StatusOK,
+		return proto.WriteResponse(w, proto.OpProduceBatch, reqID, proto.StatusOK,
 			proto.ProduceBatchResponse{}.Encode())
 	}
 	var totalBytes int64
@@ -1173,13 +1173,13 @@ func (s *Server) handleProduceBatch(p auth.Principal, body []byte, w io.Writer) 
 	}
 	if limiter := s.limiterFor(p.Subject); limiter != nil {
 		if !limiter.take(totalBytes) {
-			return proto.WriteErrorResponse(w, proto.OpProduceBatch, proto.StatusRateLimited,
+			return proto.WriteErrorResponse(w, proto.OpProduceBatch, reqID, proto.StatusRateLimited,
 				"produce quota exceeded")
 		}
 	}
 	if limiter := s.accountLimiterFor(p.Account); limiter != nil {
 		if !limiter.take(totalBytes) {
-			return proto.WriteErrorResponse(w, proto.OpProduceBatch, proto.StatusRateLimited,
+			return proto.WriteErrorResponse(w, proto.OpProduceBatch, reqID, proto.StatusRateLimited,
 				"account produce quota exceeded")
 		}
 	}
@@ -1187,42 +1187,42 @@ func (s *Server) handleProduceBatch(p auth.Principal, body []byte, w io.Writer) 
 	ctx := auth.WithPrincipal(context.Background(), p)
 	baseOffset, err := s.core.Publish(ctx, pref, req.Records[0])
 	if err != nil {
-		return s.respondError(w, proto.OpProduceBatch, err)
+		return s.respondError(w, proto.OpProduceBatch, reqID, err)
 	}
 	for i := 1; i < len(req.Records); i++ {
 		if _, err := s.core.Publish(ctx, pref, req.Records[i]); err != nil {
-			return s.respondError(w, proto.OpProduceBatch, err)
+			return s.respondError(w, proto.OpProduceBatch, reqID, err)
 		}
 	}
-	return proto.WriteResponse(w, proto.OpProduceBatch, proto.StatusOK,
+	return proto.WriteResponse(w, proto.OpProduceBatch, reqID, proto.StatusOK,
 		proto.ProduceBatchResponse{BaseOffset: baseOffset, Count: int32(len(req.Records))}.Encode())
 }
 
-func (s *Server) handleSync(body []byte, w io.Writer) error {
+func (s *Server) handleSync(reqID uint32, body []byte, w io.Writer) error {
 	req, err := proto.DecodeSyncRequest(body)
 	if err != nil {
-		return proto.WriteErrorResponse(w, proto.OpSync, proto.StatusInvalidRequest, err.Error())
+		return proto.WriteErrorResponse(w, proto.OpSync, reqID, proto.StatusInvalidRequest, err.Error())
 	}
 	pref := proto.PartitionRef{Topic: req.Topic, Index: req.Partition}
 	if err := s.core.Sync(context.Background(), pref); err != nil {
-		return s.respondError(w, proto.OpSync, err)
+		return s.respondError(w, proto.OpSync, reqID, err)
 	}
-	return proto.WriteResponse(w, proto.OpSync, proto.StatusOK, nil)
+	return proto.WriteResponse(w, proto.OpSync, reqID, proto.StatusOK, nil)
 }
 
-func (s *Server) handleLeaveGroup(body []byte, w io.Writer) error {
+func (s *Server) handleLeaveGroup(reqID uint32, body []byte, w io.Writer) error {
 	req, err := proto.DecodeLeaveGroupRequest(body)
 	if err != nil {
-		return proto.WriteErrorResponse(w, proto.OpLeaveGroup, proto.StatusInvalidRequest, err.Error())
+		return proto.WriteErrorResponse(w, proto.OpLeaveGroup, reqID, proto.StatusInvalidRequest, err.Error())
 	}
 	mgr := s.core.Groups()
 	if mgr == nil {
-		return proto.WriteResponse(w, proto.OpLeaveGroup, proto.StatusOK, nil)
+		return proto.WriteResponse(w, proto.OpLeaveGroup, reqID, proto.StatusOK, nil)
 	}
 	if err := mgr.Leave(req.Group, req.MemberID); err != nil {
-		return proto.WriteErrorResponse(w, proto.OpLeaveGroup, proto.StatusInternal, err.Error())
+		return proto.WriteErrorResponse(w, proto.OpLeaveGroup, reqID, proto.StatusInternal, err.Error())
 	}
-	return proto.WriteResponse(w, proto.OpLeaveGroup, proto.StatusOK, nil)
+	return proto.WriteResponse(w, proto.OpLeaveGroup, reqID, proto.StatusOK, nil)
 }
 
 // classifyBrokerError maps internal broker errors to wire status codes.
