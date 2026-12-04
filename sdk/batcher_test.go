@@ -91,6 +91,9 @@ func (t *recordingTransport) Sync(_ context.Context, _ proto.PartitionRef) error
 func (t *recordingTransport) CreateTopic(_ context.Context, _ sdk.TopicSpec) error {
 	return nil
 }
+func (t *recordingTransport) Fetch(_ context.Context, _ proto.PartitionRef, _ int64, _ int32) ([]proto.Record, error) {
+	return nil, nil
+}
 func (t *recordingTransport) Close() error { return nil }
 
 func TestProducer_NoLinger_SendsImmediately(t *testing.T) {

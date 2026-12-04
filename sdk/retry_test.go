@@ -53,6 +53,9 @@ func (t *flakyTransport) Sync(_ context.Context, _ proto.PartitionRef) error {
 func (t *flakyTransport) CreateTopic(_ context.Context, _ sdk.TopicSpec) error {
 	return nil
 }
+func (t *flakyTransport) Fetch(_ context.Context, _ proto.PartitionRef, _ int64, _ int32) ([]proto.Record, error) {
+	return nil, nil
+}
 func (t *flakyTransport) Close() error { return nil }
 
 func (t *flakyTransport) callCount() int {

@@ -177,6 +177,15 @@ func (t *Transport) EnsureTopic(ctx context.Context, name string, partitions int
 	return err
 }
 
+// Fetch returns up to maxRecords records from p starting at
+// fromOffset. Synchronous and bounded — satisfies sdk.Transport.Fetch.
+func (t *Transport) Fetch(ctx context.Context, p proto.PartitionRef, fromOffset int64, maxRecords int32) ([]proto.Record, error) {
+	if maxRecords <= 0 {
+		return nil, nil
+	}
+	return t.b.Read(ctx, p, fromOffset, int(maxRecords))
+}
+
 // CreateTopic registers a topic via the embedded broker. Maps
 // topic.ErrTopicExists to sdk.ErrTopicExists so callers (notably
 // the kv/ layer) can detect the idempotent-create case without
