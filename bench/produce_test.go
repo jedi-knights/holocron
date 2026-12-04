@@ -144,12 +144,13 @@ func BenchmarkProduceBatch_Network(b *testing.B) {
 // Holocron only measured raw PublishBatch (caller-assembled batch),
 // which wasn't apples-to-apples with franz-go's linger-driven flow.
 //
-// The 100 KiB row is omitted: when the suite runs sequentially, the
-// large-record subtest can't keep up with flush pressure from prior
-// subtests' in-flight flush goroutines, and the connection drops
-// mid-benchmark. The row runs clean in isolation. Fixing the
-// producer-side close path to drain outstanding flushes before
-// returning is a follow-up.
+// The 100 KiB row is omitted: at batchSize = 10 (one MiB batch
+// budget / 100 KiB), the benchmark fires thousands of flush
+// goroutines back-to-back and one of them eventually errors out
+// (TCP write-side backpressure on the shared connection), causing
+// a dropRPC that cascades to the rest. A byte-aware flush budget
+// (franz-go's BatchMaxBytes equivalent) that caps bytes-in-flight
+// per connection would fix this — tracked as a follow-up.
 func BenchmarkProduceLinger_Network(b *testing.B) {
 	for _, size := range payloadSizes {
 		if size >= 100*1024 {

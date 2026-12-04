@@ -665,3 +665,77 @@ func TestStickyPartitioner_KeyedRecordsBypass(t *testing.T) {
 		}
 	}
 }
+
+// TestProducer_CloseDrainsInflightFlush proves Close waits for every
+// in-flight flush goroutine to complete before returning. Previous
+// behavior: Close marked the Producer closed and returned, leaving
+// flush goroutines to finish their PublishBatch RPC against a
+// Transport the caller might already be closing — manifesting as
+// "use of closed network connection" / broken-pipe errors from the
+// transport, surfaced via the async-error counter.
+func TestProducer_CloseDrainsInflightFlush(t *testing.T) {
+	// Arrange — a transport whose PublishBatch holds on a gate until
+	// the test releases it. One SendNoWait with a full batch spawns
+	// an in-flight flush that parks on the gate. Close must not
+	// return until that flush completes.
+	tr := newRecordingTransport(1)
+	released := make(chan struct{})
+	tr.publishHook = func() { <-released }
+	// publishHook fires in Publish too; redirect PublishBatch to the
+	// same gate via a wrapper so the linger-driven flush path hits it.
+	gated := &gatedBatchTransport{recordingTransport: tr, gate: released}
+
+	p, err := sdk.NewProducer(gated,
+		sdk.WithLinger(5*time.Millisecond),
+		sdk.WithBatchSize(1),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Act — fire one SendNoWait. batchSize=1 → shouldFlush=true →
+	// flushNow goroutine spawned, parks in PublishBatch waiting on
+	// the gate.
+	if err := p.SendNoWait(context.Background(), "t", proto.Record{Value: []byte("x")}); err != nil {
+		t.Fatalf("SendNoWait: %v", err)
+	}
+	// Give the spawned flush goroutine a scheduling tick so it has
+	// actually entered PublishBatch before we close.
+	time.Sleep(10 * time.Millisecond)
+
+	closeReturned := make(chan struct{})
+	go func() {
+		_ = p.Close()
+		close(closeReturned)
+	}()
+
+	// Close must block on the in-flight flush. If the drain is
+	// missing, closeReturned fires before we release the gate.
+	select {
+	case <-closeReturned:
+		t.Fatal("Close returned before in-flight flush completed")
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	// Release the gate; Close should now return promptly.
+	close(released)
+	select {
+	case <-closeReturned:
+	case <-time.After(1 * time.Second):
+		t.Fatal("Close did not return after in-flight flush completed")
+	}
+}
+
+// gatedBatchTransport wraps recordingTransport and routes PublishBatch
+// through the same gate as Publish so linger-path flushes can be
+// parked in a test. recordingTransport only gates Publish out of the
+// box.
+type gatedBatchTransport struct {
+	*recordingTransport
+	gate chan struct{}
+}
+
+func (t *gatedBatchTransport) PublishBatch(ctx context.Context, p proto.PartitionRef, records []proto.Record) (int64, error) {
+	<-t.gate
+	return t.recordingTransport.PublishBatch(ctx, p, records)
+}
