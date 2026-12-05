@@ -2,6 +2,7 @@ package holocron
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"sync"
@@ -24,6 +25,11 @@ type SourceConfig struct {
 	// Credential authenticates the mirror against the remote broker.
 	// Zero value means anonymous handshake.
 	Credential sdk.Credential
+	// TLSConfig configures TLS for the remote dial. Nil means
+	// plain TCP (the broker must also be listening without
+	// embed.WithTLS). Clients that need a custom CA pool or a
+	// mutual-TLS client cert pass it here.
+	TLSConfig *tls.Config
 	// SourceTopic is the topic to read from on the remote cluster.
 	SourceTopic string
 	// TargetTopic is the topic the Connect worker publishes to on the
@@ -53,6 +59,22 @@ func NewSource(cfg SourceConfig) *Source { return &Source{cfg: cfg} }
 
 // Name implements connect.SourceConnector.
 func (s *Source) Name() string { return s.cfg.Name }
+
+// dialOptions returns the holocronnet.Dial options for the source
+// config — credential + optional TLS. Shared by the probe dial in
+// Tasks() and the per-task Init() dial via dialOptionsFor.
+func (s *Source) dialOptions() []holocronnet.Option { return dialOptionsFor(s.cfg) }
+
+// dialOptionsFor builds Dial options from a SourceConfig; exposed as
+// a package helper so sourceTask.Init can call it without a back-
+// reference to Source.
+func dialOptionsFor(cfg SourceConfig) []holocronnet.Option {
+	opts := []holocronnet.Option{holocronnet.WithCredential(cfg.Credential)}
+	if cfg.TLSConfig != nil {
+		opts = append(opts, holocronnet.WithTLS(cfg.TLSConfig))
+	}
+	return opts
+}
 
 // LagReport is one partition's mirror progress: how far the task has
 // read against the remote's current high-water. Lag is
@@ -134,7 +156,7 @@ func (s *Source) Tasks(maxTasks int) ([]connect.SourceTask, error) {
 
 	// Dial the remote broker once to resolve partition count, then
 	// close the probe connection. Each task will dial its own.
-	probe, err := holocronnet.Dial(s.cfg.Addr, holocronnet.WithCredential(s.cfg.Credential))
+	probe, err := holocronnet.Dial(s.cfg.Addr, s.dialOptions()...)
 	if err != nil {
 		return nil, fmt.Errorf("holocron mirror: probe dial: %w", err)
 	}
@@ -255,7 +277,7 @@ func (t *sourceTask) Init(ctx context.Context, storedOffsets []map[string]any) e
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
-	tr, err := holocronnet.Dial(t.cfg.Addr, holocronnet.WithCredential(t.cfg.Credential))
+	tr, err := holocronnet.Dial(t.cfg.Addr, dialOptionsFor(t.cfg)...)
 	if err != nil {
 		return fmt.Errorf("holocron mirror: dial %s: %w", t.cfg.Addr, err)
 	}

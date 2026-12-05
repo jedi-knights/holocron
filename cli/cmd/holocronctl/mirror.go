@@ -103,9 +103,14 @@ func runMirrorStart(args []string) error {
 	}
 
 	src := mirror.NewSource(mirror.SourceConfig{
-		Name:        connectorName,
-		Addr:        *from,
-		Credential:  remoteCred,
+		Name:       connectorName,
+		Addr:       *from,
+		Credential: remoteCred,
+		// Same TLS config applies to both ends — the v1 shape
+		// assumes same-cert infra. Per-side TLS flags are a
+		// follow-up when operators show up with mismatched trust
+		// stores.
+		TLSConfig:   cfg,
 		SourceTopic: *topic,
 		TargetTopic: *target,
 	})
