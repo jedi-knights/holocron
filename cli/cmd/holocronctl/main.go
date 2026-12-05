@@ -34,6 +34,7 @@ Commands:
   cluster leave     Remove a voter (leader-only)
   auth issue        Sign a JWT with the operator's Ed25519 private key
   auth inspect      Decode a JWT and print its header + claims (no verification)
+  mirror start      Mirror a topic from a remote broker into this one
 
   --version         Print build version and Go runtime info
 
@@ -101,6 +102,7 @@ func run(args []string) error {
 		{"tail", runTail},
 		{"ping", runPing},
 		{"auth", runAuth},
+		{"mirror", runMirror},
 	}
 	for _, c := range commands {
 		if c.name == args[0] {
