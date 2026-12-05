@@ -234,19 +234,35 @@ pipelined `conn.call` demultiplexing concurrent long-poll Fetches by
 reqID. Each Poll iteration delivers one record — buffered via
 `Poll(256)` so the measurement isn't bottlenecked on Poll-call RTT.
 
+Snapshot 2026-12-05 (post #93 `seedProducerSpread` PublishBatch fix):
+
 | Record size | 1 partition | 2 partitions | 4 partitions | 8 partitions |
 |---|---:|---:|---:|---:|
-| 1 KiB  | 24 MB/s | 33 MB/s | 46 MB/s | **59 MB/s** |
-| 10 KiB | 217 MB/s | 281 MB/s | 385 MB/s | **471 MB/s** |
+| 1 KiB  |  579 MB/s |  762 MB/s |  **887 MB/s** |  668 MB/s |
+| 10 KiB | 1039 MB/s | 1768 MB/s | 2585 MB/s | **2894 MB/s** |
 
-Consumer-side scales 2.2-2.5× at 8 partitions. The scaling is
-sub-linear because the single shared connection's write mutex and
-the Consumer's central fan-in channel still serialise briefly, but
-the architectural win — **one TCP connection, N partitions,
-pipelined long-poll Fetches, broker-side concurrent handlers** — is
-symmetric with the producer-side win above. That's the whole
-pipelining stack paying off top to bottom on both halves of the
-SDK.
+Two distinct ceilings surface:
+
+- **At 10 KiB** the pipelining stack scales cleanly to **2.8× at p=8**
+  (1039 → 2894 MB/s). The architectural win — one TCP connection,
+  N partitions, pipelined long-poll Fetches, broker-side concurrent
+  handlers — delivers top-to-bottom on both halves of the SDK.
+- **At 1 KiB** scaling peaks at p=4 (887 MB/s) and *regresses* at
+  p=8 (668 MB/s). The Consumer's single Poll loop draining the
+  shared fan-in channel becomes the bottleneck when per-record
+  overhead dominates, and adding more partition pumps past p=4
+  adds coordination cost without useful parallelism.
+
+The prior snapshot (24-59 MB/s at 1 KiB, 217-471 MB/s at 10 KiB,
+"2.2-2.5× at 8 partitions, sub-linear") measured a bench that was
+mostly producer-starved: `seedProducerSpread` used single-record
+`Publish`, which capped the producer at ~35k records/sec per
+partition. With the seed producer switched to `PublishBatch`
+(#93), the consumer finally sees enough records to measure its own
+ceiling — which is much higher than the old numbers suggested
+across the board (24× at 1 KiB/p=1, 6× at 10 KiB/p=8), and reveals
+the real scaling curve (not the apparent sub-linear one that was
+actually masking the producer-side cap).
 
 **Ordering caveat**: `WithMaxInFlight(n>1)` on the linger path means
 concurrent sub-goroutines race on the shared connection write mutex;
