@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.39.0 (2026-12-05)
+
+### Features
+
+- **cli:** holocronctl mirror status (bdbe10c)
+
 ## 0.38.0 (2026-12-05)
 
 ### Features
