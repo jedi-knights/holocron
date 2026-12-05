@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.39.2 (2026-12-05)
+
+### Bug Fixes
+
+- **sdk:** robust test for batcher flush serialization (e46f8dc)
+
 ## 0.39.1 (2026-12-05)
 
 ### Performance Improvements
