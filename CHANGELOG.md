@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.34.0 (2026-12-05)
+
+### Features
+
+- **connect:** per-partition mirror lag metric (cd131a9)
+
 ## 0.33.0 (2026-12-05)
 
 ### Features
