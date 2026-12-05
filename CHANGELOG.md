@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.35.0 (2026-12-05)
+
+### Features
+
+- **connect:** TLSConfig on SourceConfig + end-to-end TLS/auth test (9a8c334)
+
 ## 0.34.0 (2026-12-05)
 
 ### Features
