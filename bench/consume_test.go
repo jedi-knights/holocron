@@ -211,20 +211,42 @@ func BenchmarkConsumerGroup_JoinLatency_Network(b *testing.B) {
 // pre-seeds `initial` records across every partition and keeps one
 // background goroutine per partition filling that partition
 // continuously. The per-partition goroutines run in parallel so the
-// seed rate scales with partition count — otherwise a single-threaded
-// seeder would cap the consumer bench at one-partition's Publish
-// latency and mask the fan-in parallelism we want to observe.
-func seedProducerSpread(ctx context.Context, tr sdk.Transport, topic string, numParts int32, payloadSize int, initial int) func() {
+// seed rate scales with partition count.
+//
+// Uses PublishBatch (mirroring #89) so the aggregate producer rate
+// across N partitions can keep up with a well-scaling consumer. The
+// previous single-record-Publish implementation left the consumer
+// bench measuring producer throughput at larger partition counts
+// (profile showed 42% of bench func1 in seedProducerSpread). When
+// cursor is non-nil, the producer paces itself to stay at most
+// maxAhead records ahead of cursor.Load() summed across partitions
+// — same pattern as seedProducer in fetch_test.go.
+func seedProducerSpread(ctx context.Context, tr sdk.Transport, topic string, numParts int32, payloadSize int, initial int, cursor *atomic.Int64, maxAhead int) func() {
 	payload := make([]byte, payloadSize)
 	for i := range payload {
 		payload[i] = byte(i % 251)
 	}
-	// Pre-seed `initial` records spread evenly across partitions so
-	// the Consumer's first Polls never wait on an empty partition.
-	for i := 0; i < initial; i++ {
-		part := proto.PartitionRef{Topic: topic, Index: int32(i) % numParts}
-		_, _ = tr.Publish(ctx, part, proto.Record{Value: payload})
+	// Records share the payload slice; the SDK/broker treat Value
+	// as read-only. The records slice itself is reused per batch.
+	batch := make([]proto.Record, seedBatchSize)
+	for i := range batch {
+		batch[i] = proto.Record{Value: payload}
 	}
+
+	// Pre-seed roughly `initial/numParts` records per partition so
+	// no pump stalls on an empty partition during measurement.
+	// Rounds up to the next multiple of seedBatchSize (over-seeding
+	// slightly is harmless).
+	perPartition := (initial + int(numParts) - 1) / int(numParts)
+	var produced atomic.Int64
+	for pi := int32(0); pi < numParts; pi++ {
+		part := proto.PartitionRef{Topic: topic, Index: pi}
+		for seeded := 0; seeded < perPartition; seeded += seedBatchSize {
+			_, _ = tr.PublishBatch(ctx, part, batch)
+			produced.Add(int64(seedBatchSize))
+		}
+	}
+
 	stop := make(chan struct{})
 	var wg sync.WaitGroup
 	for pi := int32(0); pi < numParts; pi++ {
@@ -237,8 +259,19 @@ func seedProducerSpread(ctx context.Context, tr sdk.Transport, topic string, num
 				case <-stop:
 					return
 				default:
-					_, _ = tr.Publish(ctx, part, proto.Record{Value: payload})
 				}
+				if cursor != nil && produced.Load()-cursor.Load() > int64(maxAhead) {
+					// Reader(s) fall behind enough that buffering
+					// more would grow MemoryStore unboundedly.
+					select {
+					case <-stop:
+						return
+					case <-time.After(100 * time.Microsecond):
+					}
+					continue
+				}
+				_, _ = tr.PublishBatch(ctx, part, batch)
+				produced.Add(int64(seedBatchSize))
 			}
 		}()
 	}
@@ -283,7 +316,8 @@ func BenchmarkConsumerPollMultiPartition_Network(b *testing.B) {
 				}
 				// Pre-seed 4096 per partition so no pump stalls on
 				// an empty partition during measurement.
-				stop := seedProducerSpread(ctx, seedTr, "bench", parts, size, 4096*int(parts))
+				var cursor atomic.Int64
+				stop := seedProducerSpread(ctx, seedTr, "bench", parts, size, 4096*int(parts), &cursor, 4096*int(parts))
 				b.Cleanup(stop)
 
 				readTr, err := holocronnet.Dial(addr)
@@ -328,6 +362,7 @@ func BenchmarkConsumerPollMultiPartition_Network(b *testing.B) {
 							b.Fatalf("Poll: %v", err)
 						}
 						buf = recs
+						cursor.Add(int64(len(recs)))
 					}
 					buf = buf[1:]
 				}
