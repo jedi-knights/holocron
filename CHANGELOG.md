@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.31.0 (2026-12-05)
+
+### Features
+
+- **sdk/net:** consumer subscribePump shares the rpc connection (10b46ec)
+
 ## 0.30.0 (2026-12-04)
 
 ### Features
