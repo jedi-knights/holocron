@@ -212,6 +212,29 @@ batcher multi-in-flight + broker concurrent handlers) is what makes
 that fan-out actually realise N× speedup on one connection instead
 of being bottlenecked by the SDK or broker serialising requests.
 
+### Multi-partition consumer throughput — the symmetric payoff
+
+`BenchmarkConsumerPollMultiPartition_Network` sweeps partition count
+on the Consumer side. All partition pumps share one TCP connection
+(the rpcConn refactor from the consumer-share-conn change) with
+pipelined `conn.call` demultiplexing concurrent long-poll Fetches by
+reqID. Each Poll iteration delivers one record — buffered via
+`Poll(256)` so the measurement isn't bottlenecked on Poll-call RTT.
+
+| Record size | 1 partition | 2 partitions | 4 partitions | 8 partitions |
+|---|---:|---:|---:|---:|
+| 1 KiB  | 24 MB/s | 33 MB/s | 46 MB/s | **59 MB/s** |
+| 10 KiB | 217 MB/s | 281 MB/s | 385 MB/s | **471 MB/s** |
+
+Consumer-side scales 2.2-2.5× at 8 partitions. The scaling is
+sub-linear because the single shared connection's write mutex and
+the Consumer's central fan-in channel still serialise briefly, but
+the architectural win — **one TCP connection, N partitions,
+pipelined long-poll Fetches, broker-side concurrent handlers** — is
+symmetric with the producer-side win above. That's the whole
+pipelining stack paying off top to bottom on both halves of the
+SDK.
+
 **Ordering caveat**: `WithMaxInFlight(n>1)` on the linger path means
 concurrent sub-goroutines race on the shared connection write mutex;
 Go's scheduler picks which wins first, so strict per-partition

@@ -3,6 +3,7 @@ package bench_test
 import (
 	"context"
 	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -195,5 +196,134 @@ func BenchmarkConsumerGroup_JoinLatency_Network(b *testing.B) {
 		}
 		_ = consumer.Close()
 		_ = readTr.Close()
+	}
+}
+
+// seedProducerSpread is seedProducer for a multi-partition topic:
+// pre-seeds `initial` records across every partition and keeps one
+// background goroutine per partition filling that partition
+// continuously. The per-partition goroutines run in parallel so the
+// seed rate scales with partition count — otherwise a single-threaded
+// seeder would cap the consumer bench at one-partition's Publish
+// latency and mask the fan-in parallelism we want to observe.
+func seedProducerSpread(ctx context.Context, tr sdk.Transport, topic string, numParts int32, payloadSize int, initial int) func() {
+	payload := make([]byte, payloadSize)
+	for i := range payload {
+		payload[i] = byte(i % 251)
+	}
+	// Pre-seed `initial` records spread evenly across partitions so
+	// the Consumer's first Polls never wait on an empty partition.
+	for i := 0; i < initial; i++ {
+		part := proto.PartitionRef{Topic: topic, Index: int32(i) % numParts}
+		_, _ = tr.Publish(ctx, part, proto.Record{Value: payload})
+	}
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	for pi := int32(0); pi < numParts; pi++ {
+		part := proto.PartitionRef{Topic: topic, Index: pi}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					_, _ = tr.Publish(ctx, part, proto.Record{Value: payload})
+				}
+			}
+		}()
+	}
+	return func() { close(stop); wg.Wait() }
+}
+
+// BenchmarkConsumerPollMultiPartition_Network sweeps partition count
+// on the Consumer side to show the architectural symmetry with the
+// producer-side multi-partition bench (PR #73). Each partition
+// subscription spawns its own pump goroutine on the SDK side; those
+// pumps all share one TCP connection via rpcConn (PR #74) and
+// pipelined conn.call (PR #70) demultiplexes concurrent long-poll
+// Fetches by wire v11 reqID. The broker's serveConn (PR #72) spawns
+// a handler goroutine per request so N partitions' Fetches resolve
+// in parallel on their per-partition locks.
+//
+// One iteration = one record delivered via Poll(1). Throughput
+// should scale with partition count up to the point where the
+// per-partition append lock on the seed producer side or the
+// single-connection write mutex becomes the ceiling.
+func BenchmarkConsumerPollMultiPartition_Network(b *testing.B) {
+	sizes := []int{1024, 10240}
+	partitionCounts := []int32{1, 2, 4, 8}
+	for _, size := range sizes {
+		for _, parts := range partitionCounts {
+			b.Run(fmt.Sprintf("%dB/p%d", size, parts), func(b *testing.B) {
+				broker := embed.NewMemory()
+				b.Cleanup(func() { _ = broker.Close() })
+				addr, err := broker.Listen("127.0.0.1:0")
+				if err != nil {
+					b.Fatalf("Listen: %v", err)
+				}
+
+				seedTr, err := holocronnet.Dial(addr)
+				if err != nil {
+					b.Fatalf("Dial seed: %v", err)
+				}
+				b.Cleanup(func() { _ = seedTr.Close() })
+				ctx := context.Background()
+				if err := seedTr.CreateTopic(ctx, sdk.TopicSpec{Name: "bench", PartitionCount: parts}); err != nil {
+					b.Fatalf("CreateTopic: %v", err)
+				}
+				// Pre-seed 4096 per partition so no pump stalls on
+				// an empty partition during measurement.
+				stop := seedProducerSpread(ctx, seedTr, "bench", parts, size, 4096*int(parts))
+				b.Cleanup(stop)
+
+				readTr, err := holocronnet.Dial(addr)
+				if err != nil {
+					b.Fatalf("Dial read: %v", err)
+				}
+				b.Cleanup(func() { _ = readTr.Close() })
+
+				consumer, err := sdk.NewConsumer(readTr)
+				if err != nil {
+					b.Fatalf("NewConsumer: %v", err)
+				}
+				b.Cleanup(func() { _ = consumer.Close() })
+				// Assign every partition so each one gets its own pump.
+				// Subscribe would pick the partitions up implicitly, but
+				// Assign is the Self-Managed shape measured by the
+				// single-partition bench above — keep the two directly
+				// comparable.
+				for pi := int32(0); pi < parts; pi++ {
+					if err := consumer.Assign(ctx, proto.PartitionRef{Topic: "bench", Index: pi}, 0); err != nil {
+						b.Fatalf("Assign p%d: %v", pi, err)
+					}
+				}
+
+				b.ReportAllocs()
+				b.SetBytes(int64(size))
+				b.ResetTimer()
+
+				// Use a buffered Poll(256) cadence so each op
+				// corresponds to one record delivered, not one
+				// Poll RTT. Without this the benchmark measures
+				// Poll-call overhead (~40 µs) instead of the
+				// aggregated pump throughput we want to observe
+				// scaling.
+				var buf []proto.Record
+				for i := 0; i < b.N; i++ {
+					for len(buf) == 0 {
+						pollCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+						recs, err := consumer.Poll(pollCtx, 256)
+						cancel()
+						if err != nil && ctx.Err() == nil {
+							b.Fatalf("Poll: %v", err)
+						}
+						buf = recs
+					}
+					buf = buf[1:]
+				}
+			})
+		}
 	}
 }
