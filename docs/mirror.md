@@ -178,16 +178,31 @@ mirror lag p=1 remote-hw=1380 last-off=1380 lag=0
 
 - **records / bytes**: cumulative count the Connect worker's `Stats()`
   reports for this connector's tasks since they started.
-- **lag**: `remote.HighWater - task.LastDeliveredOffset - 1`, clamped
-  to `>= 0`. This is **source-side lag** — how far the SourceTask has
-  read; publishing to the local destination still has to happen but
-  the backlog there is bounded. The Sink side doesn't expose Lag yet
-  (tracked as a follow-up); Stats records/bytes is the primary signal.
+- **lag** (pull only): `remote.HighWater - task.LastDeliveredOffset - 1`,
+  clamped to `>= 0`. Source-side lag — how far the SourceTask has read.
 
-Go API: `(*mirror.Source).Lag(ctx)` returns `[]LagReport{Partition,
-RemoteHW, LastOffset, Lag}` with one entry per owned partition. One
-HighWater RPC per partition per call — safe on a timer, not on a hot
-loop.
+Push-side progress adds publish-side counters per task:
+
+```
+mirror push task=0 published=1420 async-errors=0 pending=12
+```
+
+- **published**: records successfully handed to the remote producer
+  (cumulative). Sourced from the Producer's `SendCount()`.
+- **async-errors**: cumulative publish failures. These are replayed
+  on the next Flush cycle; non-zero and growing means the remote is
+  rejecting records (quota, auth, broker down).
+- **pending**: records in the Producer's batcher waiting to flush to
+  the remote.
+
+Go API:
+
+- `(*mirror.Source).Lag(ctx)` returns `[]LagReport{Partition, RemoteHW,
+  LastOffset, Lag}`. One HighWater RPC per partition per call — safe
+  on a timer, not on a hot loop.
+- `(*mirror.Sink).Progress()` returns `[]SinkReport{TaskIndex,
+  Published, AsyncErrors, Pending}`. Pure counter read — zero RPCs,
+  safe to call frequently.
 
 ## Semantics and caveats
 

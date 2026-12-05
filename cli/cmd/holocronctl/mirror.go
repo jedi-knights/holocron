@@ -296,6 +296,7 @@ func runMirrorPush(args []string) error {
 			return nil
 		case <-tickerC(ticker):
 			printMirrorProgress(w, connectorName)
+			printSinkProgress(sink)
 		}
 	}
 }
@@ -354,6 +355,18 @@ func printMirrorProgress(w *connect.Worker, connectorName string) {
 		}
 		fmt.Fprintf(os.Stderr, "mirror %s task=%d records=%d bytes=%d\n",
 			connectorName, s.TaskIndex, s.Records, s.Bytes)
+	}
+}
+
+// printSinkProgress emits the sink's per-task publish counters
+// alongside the worker's own records/bytes summary. Published and
+// AsyncErrors come from the underlying sdk.Producer; Pending is the
+// batcher queue depth. Symmetric with printMirrorLag on the pull
+// side — one per --stats-interval tick.
+func printSinkProgress(sink *mirror.Sink) {
+	for _, r := range sink.Progress() {
+		fmt.Fprintf(os.Stderr, "mirror push task=%d published=%d async-errors=%d pending=%d\n",
+			r.TaskIndex, r.Published, r.AsyncErrors, r.Pending)
 	}
 }
 

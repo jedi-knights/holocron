@@ -196,3 +196,85 @@ func TestMirrorSink_LingerBatches(t *testing.T) {
 		t.Fatalf("saw %d records on B, want 20", seen)
 	}
 }
+
+// TestMirrorSink_Progress proves Sink.Progress returns per-task
+// publish counters sourced from the underlying sdk.Producer.
+// Seeds records on A, mirrors them to B, polls Progress until the
+// published count reaches the seeded count, asserts the final
+// AsyncErrors stays at 0 (happy-path).
+func TestMirrorSink_Progress(t *testing.T) {
+	ba := embed.NewMemory()
+	defer ba.Close()
+	if err := ba.CreateTopic(embed.TopicSpec{Name: "events", PartitionCount: 1}); err != nil {
+		t.Fatalf("CreateTopic A: %v", err)
+	}
+	bb := embed.NewMemory()
+	defer bb.Close()
+	addrB, err := bb.Listen("127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("Listen B: %v", err)
+	}
+	if err := bb.CreateTopic(embed.TopicSpec{Name: "events", PartitionCount: 1}); err != nil {
+		t.Fatalf("CreateTopic B: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	const want = 7
+	for i := 0; i < want; i++ {
+		if _, err := ba.Transport().Publish(ctx, proto.PartitionRef{Topic: "events", Index: 0},
+			proto.Record{Value: []byte{byte(i)}}); err != nil {
+			t.Fatalf("seed %d: %v", i, err)
+		}
+	}
+
+	w, err := connect.NewWorker(ba.Transport())
+	if err != nil {
+		t.Fatal(err)
+	}
+	sink := mirror.NewSink(mirror.SinkConfig{
+		Name:        "mirror-sink-progress",
+		Addr:        addrB,
+		SourceTopic: "events",
+	})
+	if err := w.AddSink(sink, 1); err != nil {
+		t.Fatalf("AddSink: %v", err)
+	}
+	if err := w.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = w.Stop() }()
+
+	// Wait until every record is published or we hit the deadline.
+	deadline := time.Now().Add(5 * time.Second)
+	var last []mirror.SinkReport
+	for time.Now().Before(deadline) {
+		reports := sink.Progress()
+		if len(reports) > 0 {
+			last = reports
+			var total int64
+			for _, r := range reports {
+				total += r.Published
+			}
+			if total >= int64(want) {
+				break
+			}
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	if len(last) == 0 {
+		t.Fatalf("Progress never returned a report")
+	}
+	var published, asyncErrors int64
+	for _, r := range last {
+		published += r.Published
+		asyncErrors += r.AsyncErrors
+	}
+	if published < int64(want) {
+		t.Errorf("Published across tasks: got %d, want >= %d", published, want)
+	}
+	if asyncErrors != 0 {
+		t.Errorf("AsyncErrors: got %d, want 0 (happy path)", asyncErrors)
+	}
+}

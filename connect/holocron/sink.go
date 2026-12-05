@@ -61,6 +61,56 @@ type SinkConfig struct {
 // counterpart to Source's "pull."
 type Sink struct {
 	cfg SinkConfig
+
+	// tasks is populated when the Worker calls Tasks(); Progress()
+	// reads through the slice to aggregate per-task publish counts.
+	// Guarded by mu so Progress() races with a re-registration
+	// cleanly.
+	mu    sync.Mutex
+	tasks []*sinkTask
+}
+
+// SinkReport is one sink task's publishing-side progress snapshot:
+// records successfully handed to the remote Producer, async publish
+// failures that will replay on the next consume cycle, and how many
+// records are currently sitting in the producer's batcher waiting to
+// be flushed to the remote.
+//
+// Symmetric with Source.Lag's LagReport: Source reports CONSUME lag
+// against the remote high-water; Sink reports PUBLISH progress on
+// the writer side.
+type SinkReport struct {
+	TaskIndex   int   // position in Tasks()'s returned slice
+	Published   int64 // sdk.Producer.SendCount — cumulative successful records
+	AsyncErrors int64 // sdk.Producer.AsyncErrors — cumulative publish failures
+	Pending     int   // sdk.Producer.PendingCount — records in the batcher
+}
+
+// Progress returns per-task publish snapshots. Safe to call
+// concurrently with Put; returns an empty slice when no tasks have
+// been constructed yet or every task is closed.
+//
+// Callers (typically operational tooling — see
+// `holocronctl mirror push --stats-interval`) should call this on a
+// timer, not inside a hot loop.
+func (s *Sink) Progress() []SinkReport {
+	s.mu.Lock()
+	tasks := append([]*sinkTask(nil), s.tasks...)
+	s.mu.Unlock()
+	reports := make([]SinkReport, 0, len(tasks))
+	for i, t := range tasks {
+		pub, errs, pending, ok := t.producerSnapshot()
+		if !ok {
+			continue
+		}
+		reports = append(reports, SinkReport{
+			TaskIndex:   i,
+			Published:   pub,
+			AsyncErrors: errs,
+			Pending:     pending,
+		})
+	}
+	return reports
 }
 
 // NewSink returns a mirror Sink with the supplied config.
@@ -93,9 +143,18 @@ func (s *Sink) Tasks(maxTasks int) ([]connect.SinkTask, error) {
 		return nil, errors.New("holocron mirror sink: maxTasks must be > 0")
 	}
 	tasks := make([]connect.SinkTask, maxTasks)
+	built := make([]*sinkTask, maxTasks)
 	for i := range tasks {
-		tasks[i] = &sinkTask{cfg: s.cfg}
+		t := &sinkTask{cfg: s.cfg}
+		tasks[i] = t
+		built[i] = t
 	}
+	// Stash the concrete tasks so Progress() can reach them without
+	// requiring the caller to thread them back through the Connect
+	// framework. Mirrors the Source side's Tasks()/Lag() plumbing.
+	s.mu.Lock()
+	s.tasks = built
+	s.mu.Unlock()
 	return tasks, nil
 }
 
@@ -111,6 +170,20 @@ type sinkTask struct {
 	tr       *holocronnet.Transport
 	producer *sdk.Producer
 	closed   bool
+}
+
+// producerSnapshot returns a (published, asyncErrors, pending, ok)
+// tuple from the task's remote sdk.Producer. ok=false when the task
+// hasn't been initialized or has already closed — Progress() skips
+// those entries. Safe to call concurrently with Put.
+func (t *sinkTask) producerSnapshot() (int64, int64, int, bool) {
+	t.mu.Lock()
+	p := t.producer
+	t.mu.Unlock()
+	if p == nil {
+		return 0, 0, 0, false
+	}
+	return p.SendCount(), p.AsyncErrors(), p.PendingCount(), true
 }
 
 func (t *sinkTask) Init(_ context.Context) error {
