@@ -28,13 +28,23 @@ type batcher struct {
 	producer *Producer
 	pref     proto.PartitionRef
 
-	mu       sync.Mutex
+	mu sync.Mutex
+	// pending and results are a parallel-slice deque. Records queued
+	// but not yet handed to a flush live at indices [head, len). head
+	// advances on dequeue; the slices compact back to zero-length when
+	// fully drained. This avoids the O(remaining) shift that
+	// append(slice[:0], slice[take:]...) would do per flush.
 	pending  []proto.Record
 	results  []chan batchResult
+	head     int
 	timer    *time.Timer
 	closed   bool
 	flushing bool // one in-flight flush goroutine owns the batcher
 }
+
+// queuedLocked returns the number of records waiting to be flushed.
+// Caller must hold b.mu.
+func (b *batcher) queuedLocked() int { return len(b.pending) - b.head }
 
 type batchResult struct {
 	offset int64
@@ -57,7 +67,7 @@ func (b *batcher) add(ctx context.Context, r proto.Record) (int64, error) {
 	}
 	b.pending = append(b.pending, r)
 	b.results = append(b.results, resultCh)
-	shouldFlush := len(b.pending) >= b.producer.batchSize
+	shouldFlush := b.queuedLocked() >= b.producer.batchSize
 	if !shouldFlush && b.timer == nil {
 		b.startLingerTimerLocked()
 	}
@@ -134,14 +144,14 @@ func (b *batcher) flushLoop(ctx context.Context) error {
 	var subWG sync.WaitGroup
 	for {
 		b.mu.Lock()
-		if len(b.pending) == 0 {
+		if b.queuedLocked() == 0 {
 			b.mu.Unlock()
 			// Wait for any in-flight sub-goroutines to finish so no
 			// record is left unacked when we clear flushing — a
 			// later shouldFlush can then relaunch the loop cleanly.
 			subWG.Wait()
 			b.mu.Lock()
-			if len(b.pending) > 0 {
+			if b.queuedLocked() > 0 {
 				// A record arrived between the Unlock and the Wait.
 				b.mu.Unlock()
 				continue
@@ -151,20 +161,24 @@ func (b *batcher) flushLoop(ctx context.Context) error {
 			b.mu.Unlock()
 			return nil
 		}
-		take := len(b.pending)
+		take := b.queuedLocked()
 		if take > b.producer.batchSize {
 			take = b.producer.batchSize
 		}
-		// Copy the slice headers so a concurrent append to b.pending
-		// (via another SendNoWait) doesn't alias into the batch we
-		// just handed off.
+		// Copy into a fresh batch so a later compaction (or a
+		// concurrent append that grows the backing array) can't
+		// alias into the slice we hand to the sub-goroutine.
 		batch := make([]proto.Record, take)
-		copy(batch, b.pending[:take])
+		copy(batch, b.pending[b.head:b.head+take])
 		results := make([]chan batchResult, take)
-		copy(results, b.results[:take])
-		b.pending = append(b.pending[:0], b.pending[take:]...)
-		b.results = append(b.results[:0], b.results[take:]...)
-		if len(b.pending) == 0 {
+		copy(results, b.results[b.head:b.head+take])
+		b.head += take
+		if b.head >= len(b.pending) {
+			// Fully drained — reset both slices to reuse the
+			// backing arrays and bound len(pending) growth.
+			b.pending = b.pending[:0]
+			b.results = b.results[:0]
+			b.head = 0
 			b.stopLingerTimerLocked()
 		}
 		b.mu.Unlock()
@@ -244,7 +258,7 @@ func (b *batcher) addNoWait(_ context.Context, r proto.Record) error {
 	}
 	b.pending = append(b.pending, r)
 	b.results = append(b.results, nil) // nil result ⇒ no waiter
-	shouldFlush := len(b.pending) >= b.producer.batchSize
+	shouldFlush := b.queuedLocked() >= b.producer.batchSize
 	if !shouldFlush && b.timer == nil {
 		b.startLingerTimerLocked()
 	}
@@ -268,7 +282,7 @@ func (b *batcher) shutdown() {
 	b.closed = true
 	b.stopLingerTimerLocked()
 	closedErr := errors.New("sdk: producer closed")
-	for _, ch := range b.results {
+	for _, ch := range b.results[b.head:] {
 		if ch == nil {
 			b.producer.recordAsyncError(b.pref, closedErr)
 			continue
@@ -277,4 +291,5 @@ func (b *batcher) shutdown() {
 	}
 	b.pending = nil
 	b.results = nil
+	b.head = 0
 }
