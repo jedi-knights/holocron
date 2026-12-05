@@ -260,8 +260,15 @@ func (b *Broker) Publish(ctx context.Context, p proto.PartitionRef, r proto.Reco
 	// this is a retry of an already-applied write — return the
 	// original offset without appending again.
 	producerID, seq, hasIdemp := producerIdempKey(r)
-	now := time.Now()
+	// now is only used inside the idempotent-dedup blocks (eviction
+	// above and checkpoint update below after Append). Skipping the
+	// time.Now() call on the non-idempotent path — which is the
+	// common case — saves ~7% of Broker.Publish CPU on the inproc
+	// hot path (profile showed 19% of Publish CPU in time.Now before
+	// this change).
+	var now time.Time
 	if hasIdemp {
+		now = time.Now()
 		if b.dedupTTL > 0 {
 			b.evictStaleDedupLocked(ps, now)
 		}
