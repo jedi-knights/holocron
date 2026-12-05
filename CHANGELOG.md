@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.39.1 (2026-12-05)
+
+### Performance Improvements
+
+- **sdk:** O(1) dequeue in batcher via head-index deque (8dd4e5b)
+
 ## 0.39.0 (2026-12-05)
 
 ### Features
