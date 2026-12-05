@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.37.0 (2026-12-05)
+
+### Features
+
+- **cli:** holocronctl mirror push (3450e6b)
+
 ## 0.36.0 (2026-12-05)
 
 ### Features
