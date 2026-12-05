@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.39.4 (2026-12-05)
+
+### Bug Fixes
+
+- **ci:** bump go-semantic-release to v0.11.4 (e41dfa1)
+
 ## 0.39.2 (2026-12-05)
 
 ### Bug Fixes
