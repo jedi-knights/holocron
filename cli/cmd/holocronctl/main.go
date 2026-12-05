@@ -34,7 +34,8 @@ Commands:
   cluster leave     Remove a voter (leader-only)
   auth issue        Sign a JWT with the operator's Ed25519 private key
   auth inspect      Decode a JWT and print its header + claims (no verification)
-  mirror start      Mirror a topic from a remote broker into this one
+  mirror start      Mirror a topic FROM a remote broker (pull)
+  mirror push       Mirror a topic TO a remote broker (push)
 
   --version         Print build version and Go runtime info
 

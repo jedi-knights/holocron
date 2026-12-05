@@ -16,17 +16,21 @@ import (
 	"github.com/jedi-knights/holocron/sdk"
 )
 
-// runMirror dispatches `mirror <subcommand>`. For now there's just
-// `start`; `stop` is implicit (SIGINT/SIGTERM exits the running
-// command), and status-style commands can land when the Connect
-// worker gains a querying surface.
+// runMirror dispatches `mirror <subcommand>`:
+//   - `start` (alias: `pull`) runs the SOURCE side — read from --from,
+//     publish to --addr.
+//   - `push` runs the SINK side — read from --addr, publish to --to.
+//
+// `stop` is implicit: SIGINT/SIGTERM exits the running command.
 func runMirror(args []string) error {
 	if len(args) == 0 {
-		return errors.New("mirror: subcommand required (start)")
+		return errors.New("mirror: subcommand required (start|push)")
 	}
 	switch args[0] {
-	case "start":
+	case "start", "pull":
 		return runMirrorStart(args[1:])
+	case "push":
+		return runMirrorPush(args[1:])
 	}
 	return fmt.Errorf("mirror: unknown subcommand %q", args[0])
 }
@@ -168,11 +172,141 @@ func runMirrorStart(args []string) error {
 	}
 }
 
+// runMirrorPush runs a cross-cluster mirror in the SINK direction:
+// reads --topic from the local broker at --addr and publishes it to
+// the remote broker at --to. Blocks until SIGINT/SIGTERM; prints
+// records-mirrored on exit.
+//
+// Thin wrapper over connect/holocron.Sink + a Connect Worker. The
+// Worker's consumer group lives on the local broker; its
+// coordinator spreads partitions across --tasks sink tasks, each of
+// which owns its own producer against the remote.
+//
+//	holocronctl mirror push --addr local:9092 --to remote:9092 --topic events
+func runMirrorPush(args []string) error {
+	fs := flag.NewFlagSet("mirror push", flag.ContinueOnError)
+	// Local side (source of the push).
+	addr := fs.String("addr", "127.0.0.1:9092", "local broker address (source)")
+	apiKey := fs.String("api-key", "", "API key for local-broker handshake")
+	credFile := fs.String("credential-file", os.Getenv("HOLOCRON_CREDENTIAL_FILE"), "JWT path for local broker")
+	tlsCfg := clienttls.RegisterFlags(fs)
+
+	// Remote side (destination of the push).
+	to := fs.String("to", "", "remote broker address (destination) — required")
+	toAPIKey := fs.String("to-api-key", "", "API key for remote-broker handshake (defaults to --api-key)")
+	toCredFile := fs.String("to-credential-file", os.Getenv("HOLOCRON_TO_CREDENTIAL_FILE"), "JWT path for remote broker (defaults to --credential-file)")
+
+	// Mirror config.
+	topic := fs.String("topic", "", "topic to mirror (required)")
+	target := fs.String("target", "", "destination topic name on --to (defaults to --topic)")
+	tasks := fs.Int("tasks", 1, "sink tasks (share the local consumer group's partition load)")
+	name := fs.String("name", "", "connector name + local group ID (defaults to 'mirror-push-<topic>')")
+
+	// Producer throughput knobs.
+	linger := fs.Duration("linger", 0, "sdk.Producer linger window on the remote producer (0 = per-record sync)")
+	maxInFlight := fs.Int("max-in-flight", 0, "cap on concurrent remote Produce RPCs (0 = order-preserving, 1-at-a-time)")
+
+	// Observability.
+	statsInterval := fs.Duration("stats-interval", 10*time.Second, "how often to print mirror progress (0 = never)")
+
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *to == "" {
+		return errors.New("mirror push: --to is required")
+	}
+	if *topic == "" {
+		return errors.New("mirror push: --topic is required")
+	}
+	if *tasks <= 0 {
+		return errors.New("mirror push: --tasks must be > 0")
+	}
+
+	cfg, err := tlsCfg()
+	if err != nil {
+		return err
+	}
+
+	// Dial the local broker.
+	localOpts, err := credentialOpts(*credFile, *apiKey, dialOpts(cfg)...)
+	if err != nil {
+		return err
+	}
+	tr, err := dial(*addr, localOpts...)
+	if err != nil {
+		return fmt.Errorf("dial local %s: %w", *addr, err)
+	}
+	defer tr.Close()
+
+	remoteCred, err := resolveMirrorRemoteCredential(*toCredFile, *credFile, *toAPIKey, *apiKey)
+	if err != nil {
+		return fmt.Errorf("remote credential: %w", err)
+	}
+
+	connectorName := *name
+	if connectorName == "" {
+		connectorName = "mirror-push-" + *topic
+	}
+
+	sink := mirror.NewSink(mirror.SinkConfig{
+		Name:        connectorName,
+		Addr:        *to,
+		Credential:  remoteCred,
+		TLSConfig:   cfg,
+		SourceTopic: *topic,
+		TargetTopic: *target,
+		Linger:      *linger,
+		MaxInFlight: *maxInFlight,
+	})
+
+	w, err := connect.NewWorker(tr)
+	if err != nil {
+		return fmt.Errorf("connect worker: %w", err)
+	}
+	if err := w.AddSink(sink, *tasks); err != nil {
+		return fmt.Errorf("AddSink: %w", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
+
+	fmt.Fprintf(os.Stderr, "mirror push %s/%s → %s/%s — started; press Ctrl-C to stop\n",
+		*addr, *topic, *to, firstNonEmpty(*target, *topic))
+	if err := w.Start(ctx); err != nil {
+		return fmt.Errorf("start: %w", err)
+	}
+
+	var ticker *time.Ticker
+	if *statsInterval > 0 {
+		ticker = time.NewTicker(*statsInterval)
+		defer ticker.Stop()
+	}
+	for {
+		select {
+		case sig := <-sigCh:
+			fmt.Fprintf(os.Stderr, "\nmirror push: received %s — shutting down\n", sig)
+			cancel()
+			if err := w.Stop(); err != nil {
+				return fmt.Errorf("stop: %w", err)
+			}
+			printMirrorFinalStats(w, connectorName)
+			return nil
+		case <-tickerC(ticker):
+			printMirrorProgress(w, connectorName)
+		}
+	}
+}
+
 // resolveMirrorRemoteCredential picks the remote credential with the
 // usual precedence (explicit flag > env var > fallback to local).
 // Both halves may legitimately share the same auth if one tenant
 // controls both clusters, so defaulting the remote to the local
-// flags is the ergonomic path for the common case.
+// flags is the ergonomic path for the common case. The
+// "--from-*/--to-*" naming depends on direction; the helper is
+// agnostic — the caller names the flags.
 func resolveMirrorRemoteCredential(remoteCredFile, localCredFile, remoteAPIKey, localAPIKey string) (sdk.Credential, error) {
 	credFile := remoteCredFile
 	if credFile == "" {
@@ -183,7 +317,7 @@ func resolveMirrorRemoteCredential(remoteCredFile, localCredFile, remoteAPIKey, 
 		apiKey = localAPIKey
 	}
 	if credFile != "" && apiKey != "" {
-		return sdk.Credential{}, errors.New("--from-api-key is mutually exclusive with --from-credential-file")
+		return sdk.Credential{}, errors.New("remote api-key is mutually exclusive with remote credential-file")
 	}
 	if credFile != "" {
 		body, err := os.ReadFile(credFile)
