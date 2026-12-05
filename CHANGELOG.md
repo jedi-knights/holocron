@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.36.0 (2026-12-05)
+
+### Features
+
+- **connect:** mirror sink — push side of the mirror topology (a4a1e6b)
+
 ## 0.35.0 (2026-12-05)
 
 ### Features
