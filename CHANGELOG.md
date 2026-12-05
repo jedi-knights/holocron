@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.33.0 (2026-12-05)
+
+### Features
+
+- **cli:** holocronctl mirror start (ab0ba3e)
+
 ## 0.32.0 (2026-12-05)
 
 ### Features
