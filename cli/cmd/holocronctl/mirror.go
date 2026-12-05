@@ -158,6 +158,7 @@ func runMirrorStart(args []string) error {
 			return nil
 		case <-tickerC(ticker):
 			printMirrorProgress(w, connectorName)
+			printMirrorLag(ctx, src)
 		}
 	}
 }
@@ -214,6 +215,28 @@ func printMirrorProgress(w *connect.Worker, connectorName string) {
 		}
 		fmt.Fprintf(os.Stderr, "mirror %s task=%d records=%d bytes=%d\n",
 			connectorName, s.TaskIndex, s.Records, s.Bytes)
+	}
+}
+
+// printMirrorLag calls Source.Lag for a per-partition snapshot of
+// how far behind the mirror is against the remote's current
+// high-water. One HighWater RPC per partition — fine on a
+// --stats-interval cadence, cheap compared to the publish stream.
+// A short per-call timeout keeps a stalled remote from blocking
+// the whole progress loop.
+func printMirrorLag(ctx context.Context, src *mirror.Source) {
+	lagCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	reports, err := src.Lag(lagCtx)
+	if err != nil {
+		// Transient remote errors shouldn't kill the mirror —
+		// just note and move on.
+		fmt.Fprintf(os.Stderr, "mirror lag: %v\n", err)
+		return
+	}
+	for _, r := range reports {
+		fmt.Fprintf(os.Stderr, "mirror lag p=%d remote-hw=%d last-off=%d lag=%d\n",
+			r.Partition, r.RemoteHW, r.LastOffset, r.Lag)
 	}
 }
 

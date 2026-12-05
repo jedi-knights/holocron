@@ -40,6 +40,12 @@ type SourceConfig struct {
 // from a remote cluster into the local worker's publish stream.
 type Source struct {
 	cfg SourceConfig
+
+	// tasks is populated when the Worker calls Tasks(); Lag() reads
+	// through the slice to aggregate per-partition progress. Guarded
+	// by mu so Lag() races with a re-registration cleanly.
+	mu    sync.Mutex
+	tasks []*sourceTask
 }
 
 // NewSource returns a mirror Source with the supplied config.
@@ -47,6 +53,66 @@ func NewSource(cfg SourceConfig) *Source { return &Source{cfg: cfg} }
 
 // Name implements connect.SourceConnector.
 func (s *Source) Name() string { return s.cfg.Name }
+
+// LagReport is one partition's mirror progress: how far the task has
+// read against the remote's current high-water. Lag is
+// remote.HighWater - LastOffset - 1, clamped at zero.
+//
+// Note: this is source-side lag (what the SourceTask has *delivered*
+// to the Connect worker). The worker still has to publish them to
+// the destination. For end-to-end lag, pair with the worker's Stats
+// — but in steady state the two track closely because the worker's
+// publish backlog is bounded.
+type LagReport struct {
+	Partition  int32 // remote partition index
+	RemoteHW   int64 // next-to-be-appended offset on the source
+	LastOffset int64 // last offset this task delivered (-1 before first)
+	Lag        int64 // RemoteHW - LastOffset - 1 (clamped to >= 0)
+}
+
+// Lag queries the remote broker for current high-water on every
+// partition the running tasks own and returns per-partition lag
+// snapshots. Safe to call concurrently with Poll; returns an error
+// if no tasks have been constructed yet.
+//
+// Callers (typically operational tooling — see
+// `holocronctl mirror start --stats-interval`) should call this on
+// a timer, not inside a hot loop; each call issues one HighWater
+// RPC per partition.
+func (s *Source) Lag(ctx context.Context) ([]LagReport, error) {
+	s.mu.Lock()
+	tasks := append([]*sourceTask(nil), s.tasks...)
+	s.mu.Unlock()
+	if len(tasks) == 0 {
+		return nil, errors.New("holocron mirror: no tasks constructed; call Source.Tasks first")
+	}
+	var reports []LagReport
+	for _, t := range tasks {
+		tr := t.transport()
+		if tr == nil {
+			continue // task not initialized or already closed
+		}
+		for _, p := range t.ownedPartitions() {
+			ref := proto.PartitionRef{Topic: s.cfg.SourceTopic, Index: p}
+			hw, err := tr.HighWater(ctx, ref)
+			if err != nil {
+				return reports, fmt.Errorf("holocron mirror: HighWater %s/%d: %w", s.cfg.SourceTopic, p, err)
+			}
+			last := t.lastDeliveredOffset(p)
+			lag := hw - last - 1
+			if lag < 0 {
+				lag = 0
+			}
+			reports = append(reports, LagReport{
+				Partition:  p,
+				RemoteHW:   hw,
+				LastOffset: last,
+				Lag:        lag,
+			})
+		}
+	}
+	return reports, nil
+}
 
 // Tasks implements connect.SourceConnector. One task per partition
 // on the remote topic (capped at maxTasks). Fewer tasks than
@@ -86,13 +152,22 @@ func (s *Source) Tasks(maxTasks int) ([]connect.SourceTask, error) {
 		numTasks = maxTasks
 	}
 	tasks := make([]connect.SourceTask, numTasks)
+	built := make([]*sourceTask, numTasks)
 	for i := 0; i < numTasks; i++ {
 		owned := partitionsOwnedBy(int32(i), int32(numTasks), n)
-		tasks[i] = &sourceTask{
+		t := &sourceTask{
 			cfg:        s.cfg,
 			partitions: owned,
 		}
+		tasks[i] = t
+		built[i] = t
 	}
+	// Stash the concrete tasks so Lag() can reach them without
+	// requiring the caller to thread them back through the Connect
+	// framework.
+	s.mu.Lock()
+	s.tasks = built
+	s.mu.Unlock()
 	return tasks, nil
 }
 
@@ -119,10 +194,61 @@ type sourceTask struct {
 	cfg        SourceConfig
 	partitions []int32
 
-	mu       sync.Mutex
-	tr       *holocronnet.Transport
-	consumer *sdk.Consumer
-	closed   bool
+	mu         sync.Mutex
+	tr         *holocronnet.Transport
+	consumer   *sdk.Consumer
+	closed     bool
+	lastOffset map[int32]int64 // partition → highest offset delivered to the worker
+}
+
+// transport returns the task's current holocronnet.Transport under
+// lock, or nil if the task hasn't been initialized or has closed.
+// Safe to call from Source.Lag concurrently with Poll.
+func (t *sourceTask) transport() *holocronnet.Transport {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.tr
+}
+
+// ownedPartitions returns a snapshot of the partitions this task
+// is Assigned to. The slice is immutable after Tasks(), but
+// returning a copy keeps the discipline consistent.
+func (t *sourceTask) ownedPartitions() []int32 {
+	return append([]int32(nil), t.partitions...)
+}
+
+// lastDeliveredOffset returns the highest offset this task has
+// emitted for a given partition, or -1 before the first Poll
+// delivered a record for that partition.
+func (t *sourceTask) lastDeliveredOffset(p int32) int64 {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.lastOffset == nil {
+		return -1
+	}
+	if off, ok := t.lastOffset[p]; ok {
+		return off
+	}
+	return -1
+}
+
+// recordDeliveredLocked bumps lastOffset for every partition in the
+// polled batch. Caller must NOT hold t.mu — this method does.
+func (t *sourceTask) recordDelivered(polled []sdk.PolledRecord) {
+	if len(polled) == 0 {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.lastOffset == nil {
+		t.lastOffset = make(map[int32]int64, len(t.partitions))
+	}
+	for _, pr := range polled {
+		p := pr.Partition.Index
+		if pr.Record.Offset > t.lastOffset[p] {
+			t.lastOffset[p] = pr.Record.Offset
+		}
+	}
 }
 
 func (t *sourceTask) Init(ctx context.Context, storedOffsets []map[string]any) error {
@@ -215,6 +341,7 @@ func (t *sourceTask) Poll(ctx context.Context) ([]connect.SourceRecord, error) {
 			},
 		})
 	}
+	t.recordDelivered(polled)
 	return out, nil
 }
 
