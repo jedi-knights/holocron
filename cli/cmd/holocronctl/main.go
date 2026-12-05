@@ -36,6 +36,7 @@ Commands:
   auth inspect      Decode a JWT and print its header + claims (no verification)
   mirror start      Mirror a topic FROM a remote broker (pull)
   mirror push       Mirror a topic TO a remote broker (push)
+  mirror status     Enumerate running push mirrors and their lag
 
   --version         Print build version and Go runtime info
 

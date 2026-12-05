@@ -204,6 +204,34 @@ Go API:
   Published, AsyncErrors, Pending}`. Pure counter read — zero RPCs,
   safe to call frequently.
 
+### Enumerating running mirrors
+
+For push mirrors specifically — `mirror status` queries the local
+broker for consumer groups whose names match the push-mirror
+convention (default prefix `mirror-push-`) and prints per-partition
+lag against each group's current committed offset:
+
+```
+$ holocronctl mirror status --addr local:9092
+mirror mirror-push-events
+  events/0  committed=1420  high-water=1450  lag=30
+mirror mirror-push-audit
+  audit/0   committed=812   high-water=812   lag=0
+```
+
+`--prefix` tunes the match if your push mirrors use a different
+naming scheme (set via `--name` on `mirror push`); `--json` emits a
+flat array of `{group, topic, partition, committed, high_water, lag}`
+for scripting. A push mirror running with its default name shows up
+automatically — nothing to register.
+
+Pull mirrors have no equivalent local-broker trace to enumerate
+from; they Assign remote partitions and publish into local topics,
+both of which are indistinguishable from any other producer traffic
+once the records land. Use the Source side's own
+`--stats-interval` print or wire `Source.Lag` into your own
+monitoring.
+
 ## Semantics and caveats
 
 ### At-least-once

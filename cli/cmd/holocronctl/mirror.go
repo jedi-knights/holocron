@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -20,17 +21,21 @@ import (
 //   - `start` (alias: `pull`) runs the SOURCE side — read from --from,
 //     publish to --addr.
 //   - `push` runs the SINK side — read from --addr, publish to --to.
+//   - `status` enumerates running push mirrors visible on --addr as
+//     consumer groups and prints their per-partition lag.
 //
 // `stop` is implicit: SIGINT/SIGTERM exits the running command.
 func runMirror(args []string) error {
 	if len(args) == 0 {
-		return errors.New("mirror: subcommand required (start|push)")
+		return errors.New("mirror: subcommand required (start|push|status)")
 	}
 	switch args[0] {
 	case "start", "pull":
 		return runMirrorStart(args[1:])
 	case "push":
 		return runMirrorPush(args[1:])
+	case "status":
+		return runMirrorStatus(args[1:])
 	}
 	return fmt.Errorf("mirror: unknown subcommand %q", args[0])
 }
@@ -299,6 +304,107 @@ func runMirrorPush(args []string) error {
 			printSinkProgress(sink)
 		}
 	}
+}
+
+// runMirrorStatus enumerates push-side mirrors visible on the local
+// broker as consumer groups and prints their per-partition lag.
+//
+// Push mirrors are observable this way because mirror.Sink runs its
+// consumer-group machinery on the local broker; the default group
+// naming convention (mirror-push-<topic>, from `holocronctl mirror
+// push`) is what we filter on. Pull mirrors have no local-broker
+// trace to enumerate from — they Assign remote partitions and
+// publish into local topics, both of which are indistinguishable
+// from any other producer traffic once the records land.
+//
+// Operators who run their own custom-named push mirrors can pass
+// --prefix to match a different naming convention.
+func runMirrorStatus(args []string) error {
+	fs := flag.NewFlagSet("mirror status", flag.ContinueOnError)
+	addr := fs.String("addr", "127.0.0.1:9092", "broker address")
+	apiKey := fs.String("api-key", "", "API key for handshake")
+	credFile := fs.String("credential-file", os.Getenv("HOLOCRON_CREDENTIAL_FILE"), "JWT path (mutually exclusive with --api-key)")
+	tlsCfg := clienttls.RegisterFlags(fs)
+	prefix := fs.String("prefix", "mirror-push-", "consumer-group name prefix to match (empty = all groups)")
+	jsonOut := fs.Bool("json", false, "emit machine-readable JSON")
+	timeout := fs.Duration("timeout", 5*time.Second, "RPC timeout")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	cfg, err := tlsCfg()
+	if err != nil {
+		return err
+	}
+	opts, err := credentialOpts(*credFile, *apiKey, dialOpts(cfg)...)
+	if err != nil {
+		return err
+	}
+	tr, err := dial(*addr, opts...)
+	if err != nil {
+		return fmt.Errorf("dial %s: %w", *addr, err)
+	}
+	defer tr.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), *timeout)
+	defer cancel()
+	groups, err := tr.ListGroups(ctx)
+	if err != nil {
+		return fmt.Errorf("ListGroups: %w", err)
+	}
+
+	type mirrorEntry struct {
+		Group     string `json:"group"`
+		Topic     string `json:"topic"`
+		Partition int32  `json:"partition"`
+		Committed int64  `json:"committed"`
+		HighWater int64  `json:"high_water"`
+		Lag       int64  `json:"lag"`
+	}
+	var out []mirrorEntry
+	var matched int
+	for _, g := range groups {
+		if *prefix != "" && !strings.HasPrefix(g.Name, *prefix) {
+			continue
+		}
+		matched++
+		offs, err := tr.ListGroupOffsets(ctx, g.Name)
+		if err != nil {
+			return fmt.Errorf("ListGroupOffsets %q: %w", g.Name, err)
+		}
+		for _, e := range offs {
+			out = append(out, mirrorEntry{
+				Group:     g.Name,
+				Topic:     e.Topic,
+				Partition: e.Partition,
+				Committed: e.Committed,
+				HighWater: e.HighWater,
+				Lag:       lagOf(e.Committed, e.HighWater),
+			})
+		}
+	}
+
+	if *jsonOut {
+		return printJSON(out)
+	}
+	if matched == 0 {
+		if *prefix == "" {
+			fmt.Printf("(no consumer groups on %s)\n", *addr)
+		} else {
+			fmt.Printf("(no groups on %s matching prefix %q)\n", *addr, *prefix)
+		}
+		return nil
+	}
+	currentGroup := ""
+	for _, e := range out {
+		if e.Group != currentGroup {
+			fmt.Printf("mirror %s\n", e.Group)
+			currentGroup = e.Group
+		}
+		fmt.Printf("  %s/%d\tcommitted=%d\thigh-water=%d\tlag=%d\n",
+			e.Topic, e.Partition, e.Committed, e.HighWater, e.Lag)
+	}
+	return nil
 }
 
 // resolveMirrorRemoteCredential picks the remote credential with the
