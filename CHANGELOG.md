@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.38.0 (2026-12-05)
+
+### Features
+
+- **connect:** per-task sink publish-progress metric (40fe3b4)
+
 ## 0.37.0 (2026-12-05)
 
 ### Features
