@@ -41,6 +41,21 @@ func TestCLI_Mirror_DispatchErrors(t *testing.T) {
 			args:     []string{"mirror", "start", "--from", "127.0.0.1:9092", "--topic", "t", "--tasks", "-1"},
 			wantSubs: "--tasks must be >= 0",
 		},
+		{
+			name:     "push without --to",
+			args:     []string{"mirror", "push", "--topic", "events"},
+			wantSubs: "--to is required",
+		},
+		{
+			name:     "push without --topic",
+			args:     []string{"mirror", "push", "--to", "127.0.0.1:9092"},
+			wantSubs: "--topic is required",
+		},
+		{
+			name:     "push with zero --tasks",
+			args:     []string{"mirror", "push", "--to", "127.0.0.1:9092", "--topic", "t", "--tasks", "0"},
+			wantSubs: "--tasks must be > 0",
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
