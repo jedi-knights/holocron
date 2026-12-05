@@ -85,18 +85,29 @@ primitives:
   acks drain in the background via `PublishAsyncComplete`.
 
 To keep the comparison honest, we compare **payload throughput
-(MB/s)** rather than per-call latency:
+(MB/s)** rather than per-call latency.
+
+Snapshot 2026-12-05 (post #86 encode pre-size):
 
 | Record size | Holocron (100-rec batch) | NATS (async) | Ratio |
 |---|---:|---:|---:|
-| 100 B   |  69.7 MB/s |  18.0 MB/s | **3.9×** |
-| 1 KiB   | 498.3 MB/s | 147.7 MB/s | **3.4×** |
-| 10 KiB  | 1354.7 MB/s| 379.7 MB/s | **3.6×** |
-| 100 KiB | 1528.1 MB/s| 846.2 MB/s | **1.8×** |
+| 100 B   |  141 MB/s   |  34.6 MB/s   | **4.1×** |
+| 1 KiB   |  796 MB/s   | 295.6 MB/s   | **2.7×** |
+| 10 KiB  | 2612 MB/s   | (stalled\*)  | Holocron viable |
+| 100 KiB | 2387 MB/s   | 919.3 MB/s   | **2.6×** |
 
-The gap narrows at 100 KiB where both systems are bandwidth-limited
-rather than per-message-overhead-limited, but even there Holocron is
-~2× faster.
+(\*) NATS's `PublishAsync` default has a 4000-outstanding window;
+with Holocron running faster on this hardware, the comparative
+bench pushes NATS past that window at 10 KiB and the client stalls.
+Tuning the window up would re-enable the measurement but changes
+the comparison semantics (tuned-NATS vs default-Holocron).
+
+Prior snapshot (2026-12-04) had the Holocron side at 69.7 / 498.3
+/ 1354.7 / 1528.1 MB/s. The encode-buffer pre-size change in #86
+removes a `growslice` chain that the per-record encode loop
+walked on every `ProduceBatchRequest.Encode`; the lift is most
+visible at 10 KiB (1.9×) and 100 KiB (1.6×) where the pre-size
+avoids the most grow-and-copy steps.
 
 ### Synchronous publish — percentile latency
 
@@ -183,9 +194,11 @@ throughput with Holocron on identical hardware.
    These numbers measure the overlap, not the superset.
 3. The Holocron side uses a single partition; multi-partition
    throughput scaling isn't in this snapshot (follow-up bench).
-4. NATS's `PublishAsync` has a 4000-message outstanding window; if
-   `b.N` is pushed much higher than that, throughput drops. Our runs
-   stayed under.
+4. NATS's `PublishAsync` has a 4000-message outstanding window; the
+   10 KiB row in the pipelined table stalls on that limit now that
+   Holocron pushes harder per unit time. Tuning the window up is
+   available but changes the comparison semantics (tuned-NATS vs
+   default-Holocron).
 
 ## Follow-ups
 
