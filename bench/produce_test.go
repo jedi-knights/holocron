@@ -209,3 +209,84 @@ func BenchmarkProduceLinger_Network(b *testing.B) {
 		})
 	}
 }
+
+// BenchmarkProduceLingerMultiPartition_Network sweeps the producer
+// across partition counts to show the architectural win of the
+// pipelining stack (wire v11 reqIDs + pipelined conn.call + batcher
+// multi-in-flight + broker concurrent handlers).
+//
+// With the whole stack:
+//   - Each partition owns its own batcher goroutine on the producer
+//     side, so N partitions run N flushLoops independently.
+//   - Those flushLoops share one TCP connection, but the pipelined
+//     conn.call lets their PublishBatch RPCs ride in flight together.
+//   - The broker-side serveConn spawns a handler goroutine per
+//     request, so appends to different partitions parallelise on
+//     their per-partition locks instead of queueing on a single
+//     serveConn goroutine.
+//
+// Records carry per-record keys so the DefaultPartitioner hash spreads
+// them evenly across partitions; without a key the auto-wrapped
+// StickyPartitioner would pin every linger window to a single
+// partition and defeat the point.
+func BenchmarkProduceLingerMultiPartition_Network(b *testing.B) {
+	sizes := []int{1024, 10240}
+	partitionCounts := []int32{1, 2, 4, 8}
+	for _, size := range sizes {
+		for _, parts := range partitionCounts {
+			b.Run(fmt.Sprintf("%dB/p%d", size, parts), func(b *testing.B) {
+				broker := embed.NewMemory()
+				b.Cleanup(func() { _ = broker.Close() })
+				addr, err := broker.Listen("127.0.0.1:0")
+				if err != nil {
+					b.Fatalf("Listen: %v", err)
+				}
+				tr, err := holocronnet.Dial(addr)
+				if err != nil {
+					b.Fatalf("Dial: %v", err)
+				}
+				b.Cleanup(func() { _ = tr.Close() })
+				ctx := context.Background()
+				if err := tr.CreateTopic(ctx, sdk.TopicSpec{Name: "bench", PartitionCount: parts}); err != nil {
+					b.Fatalf("CreateTopic: %v", err)
+				}
+				const batchBudget = 1 << 20
+				batchSize := batchBudget / size
+				if batchSize < 10 {
+					batchSize = 10
+				}
+				producer, err := sdk.NewProducer(tr,
+					sdk.WithLinger(5*time.Millisecond),
+					sdk.WithBatchSize(batchSize),
+					sdk.WithMaxInFlight(5),
+				)
+				if err != nil {
+					b.Fatalf("NewProducer: %v", err)
+				}
+				b.Cleanup(func() { _ = producer.Close() })
+
+				payload := make([]byte, size)
+				for i := range payload {
+					payload[i] = byte(i % 251)
+				}
+
+				b.ReportAllocs()
+				b.SetBytes(int64(size))
+				b.ResetTimer()
+
+				for i := 0; i < b.N; i++ {
+					key := []byte{byte(i)}
+					if err := producer.SendNoWait(ctx, "bench", proto.Record{Key: key, Value: payload}); err != nil {
+						b.Fatalf("SendNoWait: %v", err)
+					}
+				}
+				if err := producer.Flush(ctx); err != nil {
+					b.Fatalf("Flush: %v", err)
+				}
+				if n := producer.AsyncErrors(); n > 0 {
+					b.Fatalf("producer saw %d async errors", n)
+				}
+			})
+		}
+	}
+}
