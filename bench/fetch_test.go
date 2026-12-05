@@ -22,17 +22,32 @@ import (
 // Measurement scope is the reader; the producer is throttled-via-
 // natural-pacing to stay just-above where the reader is.
 
+// seedBatchSize bounds records per PublishBatch call. 100 amortizes
+// the RPC round trip (~1 MB wire frame at 10 KiB records — still well
+// under the broker's max-frame limit) and matches
+// BenchmarkFetchBatch_Network's batching granularity.
+const seedBatchSize = 100
+
 // seedProducer runs a goroutine that publishes payload-sized records
-// into (topic, 0) on the given transport. Returns a stop function.
-// Used by every Fetch/Consumer bench so the reader never starves.
+// into (topic, 0) on the given transport via PublishBatch. Returns a
+// stop function. Used by every Fetch/Consumer bench so the reader
+// never starves.
+//
+// Previously used single-record Publish, which capped producer
+// throughput at ~35k records/sec. For Consumer benches whose Poll
+// can run at 200k+/sec, that cap meant the "per-iteration" time
+// measured producer publish latency rather than consumer Poll cost
+// (profile showed 80% of BenchmarkConsumerPoll_Assign_Network.func1
+// in seedProducer, only 8% in Consumer.Poll). PublishBatch lifts
+// the producer ceiling ~50-100×, letting the bench actually measure
+// what it claims to.
 //
 // When cursor is non-nil, the producer paces itself to stay at most
 // maxAhead records ahead of cursor.Load(), bounding in-memory
 // accumulation at approximately payloadSize × maxAhead bytes. The
 // MemoryStore has no retention, so without this cap a producer
-// outrunning its consumer OOMs the process at large payload sizes
-// (observed on BenchmarkFetchBatch_Network/102400B before this
-// change). Callers pass nil only when they genuinely want unbounded
+// outrunning its consumer OOMs the process at large payload sizes.
+// Callers pass nil only when they genuinely want unbounded
 // buffering, which is rarely what you want.
 func seedProducer(ctx context.Context, tr sdk.Transport, topic string, payloadSize int, initial int, cursor *atomic.Int64, maxAhead int) func() {
 	part := proto.PartitionRef{Topic: topic, Index: 0}
@@ -40,12 +55,20 @@ func seedProducer(ctx context.Context, tr sdk.Transport, topic string, payloadSi
 	for i := range payload {
 		payload[i] = byte(i % 251)
 	}
-	// Pre-seed a batch so Consumer.Assign + first Poll never return
-	// empty.
+	// Records share the payload slice — fine because the broker and
+	// SDK treat record Value as read-only. The records slice itself
+	// is reused across batch calls (PublishBatch does not retain it).
+	batch := make([]proto.Record, seedBatchSize)
+	for i := range batch {
+		batch[i] = proto.Record{Value: payload}
+	}
+
+	// Pre-seed enough records for first Poll to never return empty.
+	// Overshoots by at most seedBatchSize - 1 records, which is fine.
 	var produced int64
-	for i := 0; i < initial; i++ {
-		_, _ = tr.Publish(ctx, part, proto.Record{Value: payload})
-		produced++
+	for produced < int64(initial) {
+		_, _ = tr.PublishBatch(ctx, part, batch)
+		produced += int64(seedBatchSize)
 	}
 
 	stop := make(chan struct{})
@@ -70,8 +93,8 @@ func seedProducer(ctx context.Context, tr sdk.Transport, topic string, payloadSi
 				}
 				continue
 			}
-			_, _ = tr.Publish(ctx, part, proto.Record{Value: payload})
-			produced++
+			_, _ = tr.PublishBatch(ctx, part, batch)
+			produced += int64(seedBatchSize)
 		}
 	}()
 	return func() { close(stop); wg.Wait() }
