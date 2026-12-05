@@ -609,7 +609,7 @@ func (p *Producer) PendingCount() int {
 	total := 0
 	for _, b := range batchers {
 		b.mu.Lock()
-		total += len(b.pending)
+		total += b.queuedLocked()
 		b.mu.Unlock()
 	}
 	return total
@@ -652,7 +652,7 @@ func (p *Producer) Stats() ProducerStats {
 	pending := 0
 	for _, b := range batchers {
 		b.mu.Lock()
-		pending += len(b.pending)
+		pending += b.queuedLocked()
 		b.mu.Unlock()
 	}
 	return ProducerStats{
