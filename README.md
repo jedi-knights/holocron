@@ -182,6 +182,7 @@ Background, design, integration, and operations docs all live in [`docs/`](docs/
 - [**Integrating from non-Go projects**](docs/integration-other-languages.md) — current state and roadmap
 - [**Operator guide**](docs/operator-guide.md) — running the broker
 - [**TLS**](docs/tls.md) — full TLS surface (server + mTLS + cluster)
+- [**Mirror streams**](docs/mirror.md) — cross-cluster replication (pull + push)
 - [**Architecture**](docs/architecture.md) — module boundaries and design rules
 - [**Data model**](docs/data-model.md) — records, segments, indexes, retention
 - [**Roadmap**](docs/roadmap.md) — what's coming next
