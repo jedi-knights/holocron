@@ -23,11 +23,18 @@ import (
 // natural-pacing to stay just-above where the reader is.
 
 // seedProducer runs a goroutine that publishes payload-sized records
-// as fast as it can into (topic, 0) on the given transport. Returns
-// a stop function. Used by every Fetch/Consumer bench so the reader
-// never starves. The number of records produced is unbounded; the
-// goroutine stops when the returned stop() is called.
-func seedProducer(ctx context.Context, tr sdk.Transport, topic string, payloadSize int, initial int) func() {
+// into (topic, 0) on the given transport. Returns a stop function.
+// Used by every Fetch/Consumer bench so the reader never starves.
+//
+// When cursor is non-nil, the producer paces itself to stay at most
+// maxAhead records ahead of cursor.Load(), bounding in-memory
+// accumulation at approximately payloadSize × maxAhead bytes. The
+// MemoryStore has no retention, so without this cap a producer
+// outrunning its consumer OOMs the process at large payload sizes
+// (observed on BenchmarkFetchBatch_Network/102400B before this
+// change). Callers pass nil only when they genuinely want unbounded
+// buffering, which is rarely what you want.
+func seedProducer(ctx context.Context, tr sdk.Transport, topic string, payloadSize int, initial int, cursor *atomic.Int64, maxAhead int) func() {
 	part := proto.PartitionRef{Topic: topic, Index: 0}
 	payload := make([]byte, payloadSize)
 	for i := range payload {
@@ -35,8 +42,10 @@ func seedProducer(ctx context.Context, tr sdk.Transport, topic string, payloadSi
 	}
 	// Pre-seed a batch so Consumer.Assign + first Poll never return
 	// empty.
+	var produced int64
 	for i := 0; i < initial; i++ {
 		_, _ = tr.Publish(ctx, part, proto.Record{Value: payload})
+		produced++
 	}
 
 	stop := make(chan struct{})
@@ -49,8 +58,20 @@ func seedProducer(ctx context.Context, tr sdk.Transport, topic string, payloadSi
 			case <-stop:
 				return
 			default:
-				_, _ = tr.Publish(ctx, part, proto.Record{Value: payload})
 			}
+			if cursor != nil && produced-cursor.Load() > int64(maxAhead) {
+				// Reader is far enough behind that buffering more
+				// records would grow MemoryStore without bound.
+				// Sleep briefly to let the reader catch up.
+				select {
+				case <-stop:
+					return
+				case <-time.After(100 * time.Microsecond):
+				}
+				continue
+			}
+			_, _ = tr.Publish(ctx, part, proto.Record{Value: payload})
+			produced++
 		}
 	}()
 	return func() { close(stop); wg.Wait() }
@@ -68,7 +89,8 @@ func BenchmarkFetch_Inproc(b *testing.B) {
 			}
 			tr := broker.Transport()
 			ctx := context.Background()
-			stop := seedProducer(ctx, tr, "bench", size, 1024)
+			var cursor atomic.Int64
+			stop := seedProducer(ctx, tr, "bench", size, 1024, &cursor, 4096)
 			b.Cleanup(stop)
 			part := proto.PartitionRef{Topic: "bench", Index: 0}
 
@@ -76,9 +98,8 @@ func BenchmarkFetch_Inproc(b *testing.B) {
 			b.SetBytes(int64(size))
 			b.ResetTimer()
 
-			var cursor int64
 			for i := 0; i < b.N; i++ {
-				recs, err := tr.Fetch(ctx, part, cursor, 1)
+				recs, err := tr.Fetch(ctx, part, cursor.Load(), 1)
 				if err != nil {
 					b.Fatalf("Fetch: %v", err)
 				}
@@ -87,7 +108,7 @@ func BenchmarkFetch_Inproc(b *testing.B) {
 					i--
 					continue
 				}
-				cursor = recs[0].Offset + 1
+				cursor.Store(recs[0].Offset + 1)
 			}
 		})
 	}
@@ -113,7 +134,8 @@ func BenchmarkFetch_Network(b *testing.B) {
 			if err := seedTr.CreateTopic(ctx, sdk.TopicSpec{Name: "bench", PartitionCount: 1}); err != nil {
 				b.Fatalf("CreateTopic: %v", err)
 			}
-			stop := seedProducer(ctx, seedTr, "bench", size, 1024)
+			var cursor atomic.Int64
+			stop := seedProducer(ctx, seedTr, "bench", size, 1024, &cursor, 4096)
 			b.Cleanup(stop)
 
 			// Reader on its own connection so its RTT isn't shared
@@ -129,9 +151,8 @@ func BenchmarkFetch_Network(b *testing.B) {
 			b.SetBytes(int64(size))
 			b.ResetTimer()
 
-			var cursor int64
 			for i := 0; i < b.N; i++ {
-				recs, err := readTr.Fetch(ctx, part, cursor, 1)
+				recs, err := readTr.Fetch(ctx, part, cursor.Load(), 1)
 				if err != nil {
 					b.Fatalf("Fetch: %v", err)
 				}
@@ -139,7 +160,7 @@ func BenchmarkFetch_Network(b *testing.B) {
 					i--
 					continue
 				}
-				cursor = recs[0].Offset + 1
+				cursor.Store(recs[0].Offset + 1)
 			}
 		})
 	}
@@ -169,7 +190,8 @@ func BenchmarkFetchBatch_Network(b *testing.B) {
 			}
 			// Keep the reader well ahead — initial seed is at least
 			// b.N * batchSize to avoid the retry path dominating.
-			stop := seedProducer(ctx, seedTr, "bench", size, 8*batchSize)
+			var cursor atomic.Int64
+			stop := seedProducer(ctx, seedTr, "bench", size, 8*batchSize, &cursor, 4096)
 			b.Cleanup(stop)
 
 			readTr, err := holocronnet.Dial(addr)
@@ -183,10 +205,9 @@ func BenchmarkFetchBatch_Network(b *testing.B) {
 			b.SetBytes(int64(size) * int64(batchSize))
 			b.ResetTimer()
 
-			var cursor int64
 			var remaining = int64(b.N)
 			for atomic.LoadInt64(&remaining) > 0 {
-				recs, err := readTr.Fetch(ctx, part, cursor, batchSize)
+				recs, err := readTr.Fetch(ctx, part, cursor.Load(), batchSize)
 				if err != nil {
 					b.Fatalf("Fetch: %v", err)
 				}
@@ -194,7 +215,7 @@ func BenchmarkFetchBatch_Network(b *testing.B) {
 					time.Sleep(100 * time.Microsecond)
 					continue
 				}
-				cursor = recs[len(recs)-1].Offset + 1
+				cursor.Store(recs[len(recs)-1].Offset + 1)
 				atomic.AddInt64(&remaining, -1)
 			}
 		})

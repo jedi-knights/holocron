@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -39,7 +40,8 @@ func BenchmarkConsumerPoll_Assign_Network(b *testing.B) {
 			if err := seedTr.CreateTopic(ctx, sdk.TopicSpec{Name: "bench", PartitionCount: 1}); err != nil {
 				b.Fatalf("CreateTopic: %v", err)
 			}
-			stop := seedProducer(ctx, seedTr, "bench", size, 4096)
+			var cursor atomic.Int64
+			stop := seedProducer(ctx, seedTr, "bench", size, 4096, &cursor, 4096)
 			b.Cleanup(stop)
 
 			readTr, err := holocronnet.Dial(addr)
@@ -70,6 +72,7 @@ func BenchmarkConsumerPoll_Assign_Network(b *testing.B) {
 						b.Fatalf("Poll: %v", err)
 					}
 					if len(recs) > 0 {
+						cursor.Store(recs[len(recs)-1].Offset + 1)
 						break
 					}
 				}
@@ -100,7 +103,8 @@ func BenchmarkConsumerPoll_Group_Network(b *testing.B) {
 			if err := seedTr.CreateTopic(ctx, sdk.TopicSpec{Name: "bench", PartitionCount: 1}); err != nil {
 				b.Fatalf("CreateTopic: %v", err)
 			}
-			stop := seedProducer(ctx, seedTr, "bench", size, 4096)
+			var cursor atomic.Int64
+			stop := seedProducer(ctx, seedTr, "bench", size, 4096, &cursor, 4096)
 			b.Cleanup(stop)
 
 			readTr, err := holocronnet.Dial(addr)
@@ -131,6 +135,7 @@ func BenchmarkConsumerPoll_Group_Network(b *testing.B) {
 						b.Fatalf("Poll: %v", err)
 					}
 					if len(recs) > 0 {
+						cursor.Store(recs[len(recs)-1].Offset + 1)
 						break
 					}
 				}
@@ -160,8 +165,11 @@ func BenchmarkConsumerGroup_JoinLatency_Network(b *testing.B) {
 	if err := seedTr.CreateTopic(ctx, sdk.TopicSpec{Name: "bench", PartitionCount: 1}); err != nil {
 		b.Fatalf("CreateTopic: %v", err)
 	}
-	// One large seed so every iteration has a record waiting.
-	stop := seedProducer(ctx, seedTr, "bench", 100, 1024)
+	// One large seed so every iteration has a record waiting. The
+	// bench only polls 1 record per iteration; at 100 B payload even
+	// unbounded production over the bench walltime buffers only a
+	// few MB, so no cursor-based backpressure is needed.
+	stop := seedProducer(ctx, seedTr, "bench", 100, 1024, nil, 0)
 	b.Cleanup(stop)
 
 	b.ReportAllocs()
