@@ -2,9 +2,14 @@
 // the wire protocol defined in proto/wire.go.
 //
 // One Transport holds a long-lived TCP connection used for produce,
-// metadata, and commit calls. Subscribe spawns a dedicated connection
-// per partition because long-poll Fetch blocks the connection for the
-// duration of the wait window.
+// metadata, commit, and Subscribe (long-poll Fetch) calls. The
+// connection multiplexes requests via wire v11's per-frame reqID:
+// a writer goroutine serializes writes while a reader goroutine
+// demuxes responses back to waiting callers, so long-poll Fetches
+// no longer block other RPCs. Subscribe used to dial a dedicated
+// connection per partition — a necessary workaround before the
+// pipelining stack landed; the shared-connection design replaced
+// that in the consumer-side-pipelined-fetch refactor.
 package net
 
 import (
@@ -189,24 +194,31 @@ func (t *Transport) Subscribe(ctx context.Context, p proto.PartitionRef, fromOff
 // failure it pushes the error onto errCh before exiting; the records
 // channel always closes via defer so the consumer can distinguish
 // "stream ended" from "stream ended with error" by polling errCh.
+//
+// Uses the Transport's shared rpcConn rather than a dedicated
+// connection — pipelined conn.call demultiplexes concurrent
+// long-poll Fetches by wire v11 reqID, so one TCP connection carries
+// every subscription a Consumer holds. On the broker side, serveConn
+// spawns a handler goroutine per request so one partition's
+// long-poll Fetch never blocks another's.
 func (t *Transport) subscribePump(ctx context.Context, p proto.PartitionRef, fromOffset int64, out chan<- proto.Record, errCh chan<- error) {
 	defer t.subWG.Done()
 	defer close(out)
 	defer close(errCh)
 
-	conn, err := t.dialAndHandshake(ctx)
-	if err != nil {
-		select {
-		case errCh <- err:
-		default:
-		}
-		return
-	}
-	defer conn.close()
-
 	cursor := fromOffset
 	for {
 		if err := ctx.Err(); err != nil {
+			return
+		}
+		conn, err := t.rpcConn(ctx)
+		if err != nil {
+			if ctx.Err() == nil {
+				select {
+				case errCh <- err:
+				default:
+				}
+			}
 			return
 		}
 		req := proto.FetchRequest{
@@ -220,6 +232,11 @@ func (t *Transport) subscribePump(ctx context.Context, p proto.PartitionRef, fro
 		body, err := conn.call(proto.OpFetch, req.Encode())
 		if err != nil {
 			if ctx.Err() == nil {
+				// On a connection-level failure, drop the shared
+				// conn so the next iteration dials fresh. Transient
+				// read/write errors otherwise leave every waiting
+				// caller stuck on a dead conn.
+				t.dropRPC()
 				select {
 				case errCh <- err:
 				default:
