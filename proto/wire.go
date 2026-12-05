@@ -466,12 +466,30 @@ type ProduceBatchRequest struct {
 }
 
 func (r ProduceBatchRequest) Encode() []byte {
-	b := encodeString(nil, r.Topic)
+	// Pre-size the records buffer exactly. Without this, the per-record
+	// encodeBytes calls walk a doubling-append growth curve, and for
+	// 100-record × 10 KiB batches that chain of grows dominated the
+	// wire-encode CPU in BenchmarkProduceLinger_Network.
+	recordsTotal := 0
+	for _, rec := range r.Records {
+		recordsTotal += encodedRecordSize(rec)
+	}
+	// Header: 4 topicLen + topic + 4 partition + 1 codec + 4 recordCount.
+	headerSize := 13 + len(r.Topic)
+	// LZ4 reserves an additional 4-byte uncompressed-length prefix; the
+	// final payload size is unknown pre-compression, so for LZ4 we only
+	// pre-size the header portion and let the compressed-append grow.
+	bCap := headerSize + recordsTotal
+	if r.Codec == CodecLZ4 {
+		bCap = headerSize + 4
+	}
+	b := make([]byte, 0, bCap)
+	b = encodeString(b, r.Topic)
 	b = binary.BigEndian.AppendUint32(b, uint32(r.Partition))
 	b = append(b, byte(r.Codec))
 	b = binary.BigEndian.AppendUint32(b, uint32(len(r.Records)))
 
-	var recordsBuf []byte
+	recordsBuf := make([]byte, 0, recordsTotal)
 	for _, rec := range r.Records {
 		recordsBuf = encodeRecord(recordsBuf, rec)
 	}
@@ -1822,6 +1840,18 @@ func encodeRecord(buf []byte, r Record) []byte {
 		buf = encodeBytes(buf, h.Value)
 	}
 	return buf
+}
+
+// encodedRecordSize returns the exact byte length encodeRecord will
+// append for r. Used by ProduceBatchRequest.Encode to pre-size the
+// records buffer and skip the append-grow memcpy chain.
+func encodedRecordSize(r Record) int {
+	// 8 offset + 8 timestamp + 4 keyLen + key + 4 valueLen + value + 4 hdrCount
+	n := 28 + len(r.Key) + len(r.Value)
+	for _, h := range r.Headers {
+		n += 8 + len(h.Key) + len(h.Value) // 4 keyLen + 4 valLen
+	}
+	return n
 }
 
 func decodeRecord(b []byte) (Record, int, error) {
