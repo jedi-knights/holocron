@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.32.0 (2026-12-05)
+
+### Features
+
+- **connect:** cross-cluster mirror source (f15044c)
+
 ## 0.31.0 (2026-12-05)
 
 ### Features
