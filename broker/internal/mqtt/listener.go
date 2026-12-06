@@ -86,6 +86,12 @@ type Listener struct {
 	// decremented in teardownConn.
 	connectedCount atomic.Int64
 
+	// startedAt is the wall-clock timestamp Listen bound a socket,
+	// used by the $SYS/broker/uptime observability topic (slice 37)
+	// to publish elapsed seconds on each sysStatsLoop tick. Zero
+	// before Listen is called.
+	startedAt time.Time
+
 	// defaultSessionExpiry is the fallback used when a CONNECT
 	// packet omits the Session Expiry Interval property — this is
 	// the server-side knob that controls how long a QoS 1
@@ -204,6 +210,7 @@ func (l *Listener) Listen(addr string, opts ...ListenOption) (net.Addr, error) {
 		return nil, fmt.Errorf("mqtt: listen %s: %w", addr, err)
 	}
 	l.listener = nl
+	l.startedAt = time.Now()
 	l.mu.Unlock()
 
 	// Publish $SYS/broker/version retained so operator clients
@@ -212,12 +219,12 @@ func (l *Listener) Listen(addr string, opts ...ListenOption) (net.Addr, error) {
 	// no router is wired (SetRouter not called).
 	if l.router != nil {
 		_, _ = l.router.PublishRetained(sysVersionTopic, []byte(BrokerVersionString))
-		// Kick off the periodic $SYS/broker/clients/connected
-		// publisher (slice 36). Publishes immediately so a
-		// $SYS/# subscriber sees "0" before the first client
-		// connects, then every tick thereafter.
+		// Kick off the periodic $SYS stats publisher. Publishes
+		// immediately so a $SYS/# subscriber sees the current
+		// clients/connected and uptime snapshot before the first
+		// tick, then every sysStatsTickInterval thereafter.
 		l.wg.Add(1)
-		go l.sysClientsLoop()
+		go l.sysStatsLoop()
 	}
 
 	l.wg.Add(1)
@@ -237,15 +244,32 @@ func (l *Listener) publishConnectedCount() {
 	_, _ = l.router.PublishRetained(sysClientsConnectedTopic, []byte(strconv.FormatInt(n, 10)))
 }
 
-// sysClientsLoop periodically re-publishes the connected-count to
-// $SYS/broker/clients/connected on sysClientsTickInterval. The
-// count is also published on every connect/disconnect transition
-// so the retained snapshot is accurate between ticks. Exits when
-// the listener's ctx is cancelled.
-func (l *Listener) sysClientsLoop() {
+// publishUptime re-publishes $SYS/broker/uptime with elapsed
+// whole seconds since Listen as a retained ASCII decimal payload.
+// Safe to call from any goroutine; routes through the router when
+// it is non-nil (direct-wired listeners without a router skip the
+// metric) and when startedAt is set (post-Listen).
+func (l *Listener) publishUptime() {
+	if l.router == nil || l.startedAt.IsZero() {
+		return
+	}
+	secs := int64(time.Since(l.startedAt) / time.Second)
+	_, _ = l.router.PublishRetained(sysUptimeTopic, []byte(strconv.FormatInt(secs, 10)))
+}
+
+// sysStatsLoop periodically re-publishes the $SYS stats topics
+// (clients/connected and uptime) on sysStatsTickInterval. The
+// clients/connected metric is also published on every
+// connect/disconnect transition so the retained snapshot is
+// accurate between ticks; uptime is tick-only because it changes
+// every second and only needs eventual-consistency semantics for
+// a monitoring consumer. Exits when the listener's ctx is
+// cancelled.
+func (l *Listener) sysStatsLoop() {
 	defer l.wg.Done()
 	l.publishConnectedCount()
-	t := time.NewTicker(sysClientsTickInterval)
+	l.publishUptime()
+	t := time.NewTicker(sysStatsTickInterval)
 	defer t.Stop()
 	for {
 		select {
@@ -253,6 +277,7 @@ func (l *Listener) sysClientsLoop() {
 			return
 		case <-t.C:
 			l.publishConnectedCount()
+			l.publishUptime()
 		}
 	}
 }
@@ -421,15 +446,24 @@ func SysVersionTopic() string { return sysVersionTopic }
 // parse with strconv.Atoi without decoding binary.
 const sysClientsConnectedTopic = "$SYS/broker/clients/connected"
 
-// sysClientsTickInterval is how often the listener republishes
-// $SYS/broker/clients/connected. mosquitto's default is 10 s and
-// matches operator expectations; a smaller value trades load for
-// freshness.
-const sysClientsTickInterval = 10 * time.Second
+// sysUptimeTopic carries whole seconds elapsed since the listener
+// started accepting connections (slice 37). ASCII decimal for the
+// same reason as clients/connected: human- and strconv-parseable.
+const sysUptimeTopic = "$SYS/broker/uptime"
+
+// sysStatsTickInterval is how often the listener republishes the
+// $SYS stats topics (clients/connected, uptime). mosquitto's
+// default is 10 s and matches operator expectations; a smaller
+// value trades load for freshness.
+const sysStatsTickInterval = 10 * time.Second
 
 // SysClientsConnectedTopic returns the topic the broker publishes
 // its connected-client count on.
 func SysClientsConnectedTopic() string { return sysClientsConnectedTopic }
+
+// SysUptimeTopic returns the topic the broker publishes its
+// uptime (whole seconds since Listen) on.
+func SysUptimeTopic() string { return sysUptimeTopic }
 
 // BrokerVersionString is the value emitted at $SYS/broker/version.
 // Exported so deployment-level code can override at link time if
