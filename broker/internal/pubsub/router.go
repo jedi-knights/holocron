@@ -409,6 +409,16 @@ func (r *Router) Publish(topic string, payload []byte) (int, error) {
 	return r.publish(topic, payload, PublishMeta{})
 }
 
+// RetainedCount returns the number of topics currently holding a
+// retained message. Read-only — used by observability metrics
+// (MQTT 5.0 $SYS/broker/retained/count) and by tests. Safe for
+// concurrent use with any other router call.
+func (r *Router) RetainedCount() int {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return len(r.retained)
+}
+
 // PublishRetained publishes and simultaneously stores payload as the
 // retained message for topic (MQTT 5.0 §3.3.1.3 + ADR-0002). New
 // subscribers whose filters match topic receive the retained payload
