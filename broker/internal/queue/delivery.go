@@ -70,4 +70,17 @@ var (
 	// ErrInvalidQueueName is returned by CreateQueue when the name is
 	// empty or starts with a reserved prefix (see ADR-0006).
 	ErrInvalidQueueName = errors.New("queue: invalid queue name")
+
+	// ErrDeadLetterQueueNotFound is returned by CreateQueue when the
+	// caller requests a dead-letter queue (via WithDeadLetterQueue)
+	// whose target name is not already registered. Dead-letter
+	// routing requires the DLQ exist before the source queue is
+	// created so misrouted messages do not fall into a hole.
+	ErrDeadLetterQueueNotFound = errors.New("queue: dead-letter queue not found")
+
+	// ErrInvalidMaxDeliveryCount is returned by CreateQueue when
+	// WithMaxDeliveryCount is supplied a non-positive value. The
+	// option is meaningless at <= 0 — a zero bound means "deliver
+	// zero times," which no caller intends.
+	ErrInvalidMaxDeliveryCount = errors.New("queue: max delivery count must be positive")
 )

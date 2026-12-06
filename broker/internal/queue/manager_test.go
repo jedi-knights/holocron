@@ -604,3 +604,236 @@ func TestManager_Serve_SweepsPeriodically(t *testing.T) {
 		t.Errorf("DeliveryCount: got %d, want %d", got, want)
 	}
 }
+
+// TestManager_CreateQueue_WithMissingDLQ_Returns_ErrDeadLetterQueueNotFound
+// enforces the "DLQ must exist first" contract: creating a source queue
+// that references an unknown DLQ fails cleanly instead of leaving the
+// source queue registered with a dangling target.
+func TestManager_CreateQueue_WithMissingDLQ_Returns_ErrDeadLetterQueueNotFound(t *testing.T) {
+	// Arrange
+	m := queue.NewManager()
+
+	// Act
+	err := m.CreateQueue("src",
+		queue.WithMaxDeliveryCount(3),
+		queue.WithDeadLetterQueue("does-not-exist"),
+	)
+
+	// Assert
+	if !errors.Is(err, queue.ErrDeadLetterQueueNotFound) {
+		t.Fatalf("got %v, want wrapping ErrDeadLetterQueueNotFound", err)
+	}
+	// And the source queue is NOT registered — a Publish must fail
+	// with ErrQueueNotFound rather than silently succeeding.
+	if err := m.Publish(context.Background(), "src", proto.Record{}); !errors.Is(err, queue.ErrQueueNotFound) {
+		t.Errorf("Publish on half-created queue: got %v, want wrapping ErrQueueNotFound", err)
+	}
+}
+
+// TestManager_CreateQueue_WithNegativeMaxDeliveryCount_ReturnsError validates
+// the positive-only contract on WithMaxDeliveryCount. Zero is legal (= no
+// cap); negative is a programmer error that should fail loudly rather
+// than silently round to zero.
+func TestManager_CreateQueue_WithNegativeMaxDeliveryCount_ReturnsError(t *testing.T) {
+	// Arrange
+	m := queue.NewManager()
+
+	// Act
+	err := m.CreateQueue("q", queue.WithMaxDeliveryCount(-1))
+
+	// Assert
+	if !errors.Is(err, queue.ErrInvalidMaxDeliveryCount) {
+		t.Errorf("got %v, want wrapping ErrInvalidMaxDeliveryCount", err)
+	}
+}
+
+// TestManager_Nack_AtMaxDeliveryCount_RoutesToDeadLetter is the core
+// slice-3 Nack-path invariant: a message at the delivery cap goes to
+// the configured DLQ on Nack rather than being requeued on the source.
+// Property 8 from docs/multimodel/testing-strategy.md.
+func TestManager_Nack_AtMaxDeliveryCount_RoutesToDeadLetter(t *testing.T) {
+	// Arrange
+	ctx := context.Background()
+	m := queue.NewManager()
+	if err := m.CreateQueue("src.dlq"); err != nil {
+		t.Fatalf("CreateQueue dlq: %v", err)
+	}
+	if err := m.CreateQueue("src",
+		queue.WithMaxDeliveryCount(2),
+		queue.WithDeadLetterQueue("src.dlq"),
+	); err != nil {
+		t.Fatalf("CreateQueue src: %v", err)
+	}
+	if err := m.Publish(ctx, "src", proto.Record{Value: []byte("poison")}); err != nil {
+		t.Fatalf("Publish: %v", err)
+	}
+
+	// Act — consume + nack twice (deliveries 1 and 2). The second
+	// nack is at the cap, so it must route to DLQ instead of requeue.
+	for i := 1; i <= 2; i++ {
+		d, err := m.Consume(ctx, "src", "c")
+		if err != nil || d == nil {
+			t.Fatalf("Consume %d: d=%v err=%v", i, d, err)
+		}
+		if got, want := d.DeliveryCount, int32(i); got != want {
+			t.Errorf("Consume %d DeliveryCount: got %d, want %d", i, got, want)
+		}
+		if err := m.Nack(ctx, d.ID); err != nil {
+			t.Fatalf("Nack %d: %v", i, err)
+		}
+	}
+
+	// Assert — src is empty, DLQ has the record.
+	srcNext, err := m.Consume(ctx, "src", "c")
+	if err != nil {
+		t.Fatalf("Consume src post-DLQ: %v", err)
+	}
+	if srcNext != nil {
+		t.Errorf("src after DLQ-routing: got %+v, want nil", srcNext)
+	}
+	dlqMsg, err := m.Consume(ctx, "src.dlq", "dlq-reader")
+	if err != nil || dlqMsg == nil {
+		t.Fatalf("Consume dlq: d=%v err=%v", dlqMsg, err)
+	}
+	if got, want := string(dlqMsg.Record.Value), "poison"; got != want {
+		t.Errorf("DLQ record.Value: got %q, want %q", got, want)
+	}
+}
+
+// TestManager_Nack_BelowMaxDeliveryCount_Requeues verifies the other
+// side of the branch: a nack below the cap requeues on the source as
+// before, DLQ untouched.
+func TestManager_Nack_BelowMaxDeliveryCount_Requeues(t *testing.T) {
+	// Arrange
+	ctx := context.Background()
+	m := queue.NewManager()
+	if err := m.CreateQueue("src.dlq"); err != nil {
+		t.Fatalf("CreateQueue dlq: %v", err)
+	}
+	if err := m.CreateQueue("src",
+		queue.WithMaxDeliveryCount(3),
+		queue.WithDeadLetterQueue("src.dlq"),
+	); err != nil {
+		t.Fatalf("CreateQueue src: %v", err)
+	}
+	if err := m.Publish(ctx, "src", proto.Record{Value: []byte("retry")}); err != nil {
+		t.Fatalf("Publish: %v", err)
+	}
+
+	// Act — consume + nack once (delivery 1, below cap of 3).
+	d1, err := m.Consume(ctx, "src", "c")
+	if err != nil || d1 == nil {
+		t.Fatalf("Consume 1: d=%v err=%v", d1, err)
+	}
+	if err := m.Nack(ctx, d1.ID); err != nil {
+		t.Fatalf("Nack 1: %v", err)
+	}
+
+	// Assert — src still has the record (as DeliveryCount=2), DLQ empty.
+	d2, err := m.Consume(ctx, "src", "c")
+	if err != nil || d2 == nil {
+		t.Fatalf("Consume 2: d=%v err=%v", d2, err)
+	}
+	if got, want := d2.DeliveryCount, int32(2); got != want {
+		t.Errorf("DeliveryCount: got %d, want %d", got, want)
+	}
+	dlqMsg, err := m.Consume(ctx, "src.dlq", "dlq-reader")
+	if err != nil {
+		t.Fatalf("Consume dlq: %v", err)
+	}
+	if dlqMsg != nil {
+		t.Errorf("DLQ before cap: got %+v, want nil", dlqMsg)
+	}
+}
+
+// TestManager_Sweep_AtMaxDeliveryCount_RoutesToDeadLetter mirrors the
+// Nack test for the visibility-timeout path: a reclaimed delivery at
+// the cap goes to DLQ, not back to the source.
+func TestManager_Sweep_AtMaxDeliveryCount_RoutesToDeadLetter(t *testing.T) {
+	// Arrange
+	ctx := context.Background()
+	clock := newFakeClock(time.Unix(1_700_000_000, 0))
+	m := queue.NewManager(queue.WithClock(clock.Now))
+	if err := m.CreateQueue("src.dlq"); err != nil {
+		t.Fatalf("CreateQueue dlq: %v", err)
+	}
+	if err := m.CreateQueue("src",
+		queue.WithVisibilityTimeout(10*time.Second),
+		queue.WithMaxDeliveryCount(2),
+		queue.WithDeadLetterQueue("src.dlq"),
+	); err != nil {
+		t.Fatalf("CreateQueue src: %v", err)
+	}
+	if err := m.Publish(ctx, "src", proto.Record{Value: []byte("slow-poison")}); err != nil {
+		t.Fatalf("Publish: %v", err)
+	}
+
+	// Act — consume twice, letting each delivery time out via Sweep.
+	for i := 1; i <= 2; i++ {
+		d, err := m.Consume(ctx, "src", "c")
+		if err != nil || d == nil {
+			t.Fatalf("Consume %d: d=%v err=%v", i, d, err)
+		}
+		if got, want := d.DeliveryCount, int32(i); got != want {
+			t.Errorf("Consume %d DeliveryCount: got %d, want %d", i, got, want)
+		}
+		clock.Advance(11 * time.Second)
+		reclaimed := m.Sweep()
+		if reclaimed != 1 {
+			t.Errorf("Sweep %d: reclaimed=%d, want 1", i, reclaimed)
+		}
+	}
+
+	// Assert — src is empty (the second Sweep routed to DLQ), DLQ has the record.
+	srcNext, err := m.Consume(ctx, "src", "c")
+	if err != nil {
+		t.Fatalf("Consume src post-DLQ: %v", err)
+	}
+	if srcNext != nil {
+		t.Errorf("src after DLQ-routing: got %+v, want nil", srcNext)
+	}
+	dlqMsg, err := m.Consume(ctx, "src.dlq", "dlq-reader")
+	if err != nil || dlqMsg == nil {
+		t.Fatalf("Consume dlq: d=%v err=%v", dlqMsg, err)
+	}
+	if got, want := string(dlqMsg.Record.Value), "slow-poison"; got != want {
+		t.Errorf("DLQ record.Value: got %q, want %q", got, want)
+	}
+}
+
+// TestManager_Nack_WithMaxCountButNoDLQ_DropsAtCap verifies that a
+// queue with a max delivery count but no DLQ configured drops messages
+// at the cap rather than falling back to requeue-forever. Silently
+// requeuing past the cap would defeat the cap entirely; dropping with
+// no DLQ matches the "cap means stop redelivering" contract.
+func TestManager_Nack_WithMaxCountButNoDLQ_DropsAtCap(t *testing.T) {
+	// Arrange
+	ctx := context.Background()
+	m := queue.NewManager()
+	if err := m.CreateQueue("src", queue.WithMaxDeliveryCount(2)); err != nil {
+		t.Fatalf("CreateQueue: %v", err)
+	}
+	if err := m.Publish(ctx, "src", proto.Record{Value: []byte("drop-me")}); err != nil {
+		t.Fatalf("Publish: %v", err)
+	}
+
+	// Act — nack twice to hit the cap.
+	for i := 1; i <= 2; i++ {
+		d, err := m.Consume(ctx, "src", "c")
+		if err != nil || d == nil {
+			t.Fatalf("Consume %d: d=%v err=%v", i, d, err)
+		}
+		if err := m.Nack(ctx, d.ID); err != nil {
+			t.Fatalf("Nack %d: %v", i, err)
+		}
+	}
+
+	// Assert — src is empty; no DLQ exists to receive.
+	srcNext, err := m.Consume(ctx, "src", "c")
+	if err != nil {
+		t.Fatalf("Consume post-cap: %v", err)
+	}
+	if srcNext != nil {
+		t.Errorf("src after cap-drop: got %+v, want nil", srcNext)
+	}
+}
