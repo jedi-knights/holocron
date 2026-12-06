@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.43.0 (2026-12-06)
+
+### Features
+
+- **broker/queue:** durable WAL + recovery — slice 4 of M1 (#110) (a77fbfe)
+
 ## 0.42.0 (2026-12-06)
 
 ### Features
