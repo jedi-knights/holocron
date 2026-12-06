@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -134,6 +135,11 @@ type Listener struct {
 	// participates without threading.
 	bytesReceived atomic.Int64
 	bytesSent     atomic.Int64
+
+	// wsServers tracks HTTP servers running under ListenWebSocket
+	// (slice 46) so Close can call Shutdown on each and the
+	// upgraded conns are drained via the usual l.conns tracking.
+	wsServers []*http.Server
 
 	// startedAt is the wall-clock timestamp Listen bound a socket,
 	// used by the $SYS/broker/uptime observability topic (slice 37)
@@ -475,11 +481,22 @@ func (l *Listener) Close() error {
 	for c := range l.conns {
 		conns = append(conns, c)
 	}
+	wsSrvs := l.wsServers
+	l.wsServers = nil
 	l.mu.Unlock()
 	l.cancelCtx()
 	if nl != nil {
 		_ = nl.Close()
 	}
+	// Stop accepting new WebSocket Upgrade requests. Shutdown
+	// closes the net.Listener each http.Server owns so its
+	// goroutine exits via ErrServerClosed. The upgraded conns are
+	// in l.conns above and already get Close'd below.
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	for _, s := range wsSrvs {
+		_ = s.Shutdown(shutdownCtx)
+	}
+	cancel()
 	for _, c := range conns {
 		_ = c.Close()
 	}
