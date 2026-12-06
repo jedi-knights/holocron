@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.56.0 (2026-12-06)
+
+### Features
+
+- **broker/session,embed:** persistence + expiry sweeper — slice 5 of M3 (#124) (4f8860f)
+
 ## 0.55.0 (2026-12-06)
 
 ### Features
