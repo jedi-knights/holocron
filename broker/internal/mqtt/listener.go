@@ -92,6 +92,35 @@ type connOwner struct {
 	done chan struct{}
 }
 
+// protocolError is an error that carries an MQTT 5.0 Reason Code
+// so handleConn can emit a server-initiated DISCONNECT with the
+// right diagnostic before closing the socket (Section 3.14.2.2).
+// Handler helpers return this when they detect a specific
+// protocol violation; generic errors fall through to
+// ReasonUnspecifiedError.
+type protocolError struct {
+	reason ReasonCode
+	msg    string
+}
+
+func (e *protocolError) Error() string { return e.msg }
+
+// newProtoError constructs a protocolError with a reason + message.
+func newProtoError(reason ReasonCode, format string, args ...interface{}) error {
+	return &protocolError{reason: reason, msg: fmt.Sprintf(format, args...)}
+}
+
+// reasonOf extracts the Reason Code from a handler error. Unknown
+// errors default to ReasonUnspecifiedError so the client at least
+// sees a definite close signal rather than a silent TCP RST.
+func reasonOf(err error) ReasonCode {
+	var pe *protocolError
+	if errors.As(err, &pe) {
+		return pe.reason
+	}
+	return ReasonUnspecifiedError
+}
+
 // SetRouter wires a pub/sub router into the listener so MQTT
 // PUBLISH fan out and SUBSCRIBE registrations route through the
 // same broker-wide namespace as the native wire. Call once at
@@ -472,6 +501,14 @@ func (l *Listener) handleConn(conn net.Conn) {
 		}
 		f, err := ReadFrameMax(r, serverMaxPacketSize)
 		if err != nil {
+			// Max-packet-size violation gets a diagnostic
+			// DISCONNECT so the client sees why the socket
+			// dropped (Section 3.14.2.1 Reason 0x95). Every
+			// other read error (EOF, truncation, timeout)
+			// leaves the socket to its deferred Close.
+			if errors.Is(err, ErrPacketTooLarge) {
+				_ = state.send(EncodeDisconnect(ReasonCode(0x95), err.Error()))
+			}
 			return
 		}
 		switch f.Type {
@@ -496,27 +533,33 @@ func (l *Listener) handleConn(conn net.Conn) {
 			}
 		case PacketPublish:
 			if err := l.handlePublish(state, f.Flags, f.Body); err != nil {
+				_ = state.send(EncodeDisconnect(reasonOf(err), err.Error()))
 				return
 			}
 		case PacketSubscribe:
 			if err := l.handleSubscribe(state, f.Flags, f.Body); err != nil {
+				_ = state.send(EncodeDisconnect(reasonOf(err), err.Error()))
 				return
 			}
 		case PacketUnsubscribe:
 			if err := l.handleUnsubscribe(state, f.Flags, f.Body); err != nil {
+				_ = state.send(EncodeDisconnect(reasonOf(err), err.Error()))
 				return
 			}
 		case PacketPuback:
 			if err := l.handlePuback(state, f.Body); err != nil {
+				_ = state.send(EncodeDisconnect(reasonOf(err), err.Error()))
 				return
 			}
 		case PacketPubrel:
 			// Fixed-header flags for PUBREL must be 0x02 per
 			// Section 3.6.1 — any other value is Malformed.
 			if f.Flags != 0x02 {
+				_ = state.send(EncodeDisconnect(ReasonMalformedPacket, "pubrel reserved flags"))
 				return
 			}
 			if err := l.handlePubrel(state, f.Body); err != nil {
+				_ = state.send(EncodeDisconnect(reasonOf(err), err.Error()))
 				return
 			}
 		default:
@@ -635,7 +678,7 @@ func (l *Listener) handlePublish(state *connState, flags byte, body []byte) erro
 		return err
 	}
 	if pub.QoS > 2 {
-		return fmt.Errorf("mqtt: invalid QoS %d", pub.QoS)
+		return newProtoError(ReasonQoSNotSupported, "mqtt: invalid QoS %d", pub.QoS)
 	}
 	// Topic Alias resolution (Section 3.3.2.3.4). The client either
 	//   (a) registers a new alias → topic (TopicAlias + TopicName both set),
@@ -646,14 +689,14 @@ func (l *Listener) handlePublish(state *connState, flags byte, body []byte) erro
 	if pub.TopicAlias != nil {
 		alias := *pub.TopicAlias
 		if alias == 0 || alias > serverTopicAliasMax {
-			return fmt.Errorf("mqtt: topic alias %d out of range", alias)
+			return newProtoError(ReasonProtocolError, "mqtt: topic alias %d out of range", alias)
 		}
 		state.topicAliasMu.Lock()
 		if pub.TopicName == "" {
 			topic, ok := state.topicAliases[alias]
 			if !ok {
 				state.topicAliasMu.Unlock()
-				return fmt.Errorf("mqtt: topic alias %d not registered", alias)
+				return newProtoError(ReasonProtocolError, "mqtt: topic alias %d not registered", alias)
 			}
 			pub.TopicName = topic
 		} else {
@@ -676,7 +719,7 @@ func (l *Listener) handlePublish(state *connState, flags byte, body []byte) erro
 		// cap — that's exactly what the dedup branch is for.
 		if !dup && len(state.qos2Received) >= int(serverReceiveMax) {
 			state.qos2ReceivedMu.Unlock()
-			return fmt.Errorf("mqtt: receive maximum exceeded (%d)", serverReceiveMax)
+			return newProtoError(ReasonReceiveMaximumExceeded, "mqtt: receive maximum exceeded (%d)", serverReceiveMax)
 		}
 		if !dup {
 			state.qos2Received[pub.PacketIdentifier] = struct{}{}

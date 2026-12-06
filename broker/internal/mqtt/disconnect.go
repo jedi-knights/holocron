@@ -21,3 +21,25 @@ func DecodeDisconnect(b []byte) (Disconnect, error) {
 	}
 	return Disconnect{ReasonCode: ReasonCode(b[0])}, nil
 }
+
+// EncodeDisconnect builds a server-initiated DISCONNECT frame
+// carrying reason + (optional) reason string (Section 3.14.2.2).
+// Short-form (no body) is used for Normal + no reason string; any
+// other combination writes the full form so the client sees the
+// code before the socket closes.
+func EncodeDisconnect(reason ReasonCode, reasonString string) []byte {
+	if reason == ReasonNormalDisconnection && reasonString == "" {
+		return []byte{byte(PacketDisconnect) << 4, 0x00}
+	}
+	variable := []byte{byte(reason)}
+	var propBody []byte
+	if reasonString != "" {
+		propBody = append(propBody, propReasonString)
+		propBody = encodeUTF8(propBody, reasonString)
+	}
+	variable = encodeVarint(variable, uint32(len(propBody)))
+	variable = append(variable, propBody...)
+	out := []byte{byte(PacketDisconnect) << 4}
+	out = encodeVarint(out, uint32(len(variable)))
+	return append(out, variable...)
+}
