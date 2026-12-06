@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.44.0 (2026-12-06)
+
+### Features
+
+- **queue:** SDK QueueClient + server dispatch — slice 6 of M1 (#112) (ce7b33f)
+
 ## 0.43.0 (2026-12-06)
 
 ### Features
