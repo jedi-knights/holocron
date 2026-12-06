@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.76.0 (2026-12-06)
+
+### Features
+
+- **broker/mqtt:** maximum packet size — slice 19 of M4 (#144) (bdad355)
+
 ## 0.75.0 (2026-12-06)
 
 ### Features
