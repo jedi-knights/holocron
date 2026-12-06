@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.81.0 (2026-12-06)
+
+### Features
+
+- **broker/mqtt:** Will Delay Interval — slice 25 of M4 (#150) (22452bf)
+
 ## 0.80.0 (2026-12-06)
 
 ### Features
