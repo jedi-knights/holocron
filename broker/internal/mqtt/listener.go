@@ -3,7 +3,9 @@ package mqtt
 import (
 	"bufio"
 	"context"
+	cryptorand "crypto/rand"
 	"crypto/tls"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -696,9 +698,19 @@ func (l *Listener) doHandshake(conn net.Conn, r *bufio.Reader) (handshakeResult,
 		writeConnackFailure(conn, ReasonUnsupportedProtocolVersion, "server requires MQTT 5.0")
 		return handshakeResult{}, false
 	}
+	// Server-assigned ClientID (Section 3.1.3.1, slice 11): empty
+	// ClientID is legal only when CleanStart=1 because there is no
+	// session to resume. Rejecting empty+CleanStart=0 avoids
+	// re-stapling the Server's assigned id to an unrelated prior
+	// session on next connect.
+	assignedClientID := ""
 	if connect.ClientID == "" {
-		writeConnackFailure(conn, ReasonClientIdentifierNotValid, "client id required")
-		return handshakeResult{}, false
+		if !connect.CleanStart {
+			writeConnackFailure(conn, ReasonClientIdentifierNotValid, "empty ClientID requires CleanStart=1")
+			return handshakeResult{}, false
+		}
+		assignedClientID = l.generateAssignedClientID()
+		connect.ClientID = assignedClientID
 	}
 
 	if l.sessions.IsAttached(connect.ClientID) {
@@ -739,6 +751,12 @@ func (l *Listener) doHandshake(conn net.Conn, r *bufio.Reader) (handshakeResult,
 		MaximumQoS:      &maxQoS,
 		RetainAvailable: &retainAvail,
 	}
+	if assignedClientID != "" {
+		// Section 3.1.3.1: a server-assigned ClientID is returned in
+		// the Assigned Client Identifier property so the client can
+		// address its own session on reconnect.
+		connack.AssignedClientIdentifier = &assignedClientID
+	}
 	if _, err := conn.Write(EncodeConnack(connack)); err != nil {
 		_ = l.sessions.Release(connect.ClientID)
 		return handshakeResult{}, false
@@ -751,6 +769,22 @@ func (l *Listener) doHandshake(conn net.Conn, r *bufio.Reader) (handshakeResult,
 		willPayload:     connect.WillPayload,
 		willRetain:      connect.WillRetain,
 	}, true
+}
+
+// generateAssignedClientID returns a 32-char hex string drawn from
+// crypto/rand. Prefixed with "auto-" so logs make the server-
+// assigned ids distinguishable from client-chosen ones at a glance.
+// Section 3.1.3.1 does not constrain the format beyond "unique
+// and valid UTF-8"; the hex form is UTF-8-safe and stays short
+// enough to fit in log columns.
+func (l *Listener) generateAssignedClientID() string {
+	b := make([]byte, 16)
+	if _, err := cryptorand.Read(b); err != nil {
+		// Rand failure is a terminal condition — surface via a
+		// recognisable id so the operator spots it in logs.
+		return fmt.Sprintf("auto-rand-fail-%d", time.Now().UnixNano())
+	}
+	return "auto-" + hex.EncodeToString(b)
 }
 
 // writeConnackFailure sends a CONNACK carrying reason + an optional
