@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.77.0 (2026-12-06)
+
+### Features
+
+- **broker/mqtt:** Receive Maximum — slice 20 of M4 (#145) (4ea3cd6)
+
 ## 0.76.0 (2026-12-06)
 
 ### Features
