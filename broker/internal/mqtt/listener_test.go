@@ -881,3 +881,103 @@ func TestListener_SharedSubscription_RoundRobin(t *testing.T) {
 		t.Errorf("B received a second frame 0x%02x; shared sub should balance", buf[0])
 	}
 }
+
+// encodeConnectWithWill builds a CONNECT carrying a QoS-0 Will
+// message. cleanStart is forced true so the resulting conn always
+// starts a fresh session.
+func encodeConnectWithWill(t *testing.T, clientID, willTopic string, willPayload []byte, willRetain bool) []byte {
+	t.Helper()
+	body := appendUTF8(nil, "MQTT")
+	body = append(body, 5) // MQTT 5.0
+	// Flags: CleanStart | WillFlag | (willRetain? WillRetain : 0).
+	flags := byte(0x02 | 0x04)
+	if willRetain {
+		flags |= 0x20
+	}
+	body = append(body, flags)
+	body = appendUint16(body, 30) // keep-alive
+	body = appendVarint(body, 0)  // no CONNECT properties
+	body = appendUTF8(body, clientID)
+	// Will Properties (empty) + Will Topic + Will Payload.
+	body = appendVarint(body, 0)
+	body = appendUTF8(body, willTopic)
+	// Will Payload is Binary Data (2-byte length prefix).
+	body = appendUint16(body, uint16(len(willPayload)))
+	body = append(body, willPayload...)
+
+	packet := []byte{byte(mqtt.PacketConnect) << 4}
+	packet = appendVarint(packet, uint32(len(body)))
+	return append(packet, body...)
+}
+
+// TestListener_Will_PublishedOnUngracefulDisconnect is the slice-10
+// acceptance: a client that CONNECTs with a Will and then drops the
+// socket without a DISCONNECT frame causes the Will to be published
+// to every subscriber matching the Will Topic.
+func TestListener_Will_PublishedOnUngracefulDisconnect(t *testing.T) {
+	// Arrange
+	addr, _, _, cleanup := newTestListenerWithRouter(t)
+	defer cleanup()
+	sub, _ := net.Dial("tcp", addr)
+	defer sub.Close()
+	mqttConnect(t, sub, "sub-will")
+	if _, err := sub.Write(buildSubscribe(t, 1, "status/#")); err != nil {
+		t.Fatalf("SUBSCRIBE: %v", err)
+	}
+	_ = readPacket(t, sub)
+
+	willer, _ := net.Dial("tcp", addr)
+	if _, err := willer.Write(encodeConnectWithWill(t, "willer", "status/down", []byte("bye"), false)); err != nil {
+		t.Fatalf("CONNECT with Will: %v", err)
+	}
+	_ = readPacket(t, willer) // CONNACK
+
+	// Act — drop the socket without sending DISCONNECT.
+	_ = willer.Close()
+
+	// Assert — subscriber receives the Will.
+	frame := readPacket(t, sub)
+	if frame.Type != mqtt.PacketPublish {
+		t.Fatalf("expected PUBLISH (Will), got %v", frame.Type)
+	}
+	topicLen := int(frame.Body[0])<<8 | int(frame.Body[1])
+	topic := string(frame.Body[2 : 2+topicLen])
+	if topic != "status/down" {
+		t.Errorf("Will topic: got %q, want status/down", topic)
+	}
+	payload := frame.Body[2+topicLen+1:]
+	if string(payload) != "bye" {
+		t.Errorf("Will payload: got %q, want bye", payload)
+	}
+}
+
+// TestListener_Will_DroppedOnCleanDisconnect verifies MQTT 5.0
+// Section 3.14.4: a client that sends DISCONNECT cleanly has its
+// Will discarded. The subscriber should not receive it.
+func TestListener_Will_DroppedOnCleanDisconnect(t *testing.T) {
+	// Arrange
+	addr, _, _, cleanup := newTestListenerWithRouter(t)
+	defer cleanup()
+	sub, _ := net.Dial("tcp", addr)
+	defer sub.Close()
+	mqttConnect(t, sub, "sub-clean")
+	_, _ = sub.Write(buildSubscribe(t, 1, "status/#"))
+	_ = readPacket(t, sub)
+
+	willer, _ := net.Dial("tcp", addr)
+	defer willer.Close()
+	_, _ = willer.Write(encodeConnectWithWill(t, "clean", "status/down", []byte("should-not-see"), false))
+	_ = readPacket(t, willer)
+
+	// Act — clean DISCONNECT.
+	if _, err := willer.Write([]byte{byte(mqtt.PacketDisconnect) << 4, 0x00}); err != nil {
+		t.Fatalf("DISCONNECT: %v", err)
+	}
+
+	// Assert — the subscriber receives no frame within the deadline.
+	_ = sub.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
+	buf := make([]byte, 1)
+	if n, err := sub.Read(buf); err == nil && n > 0 {
+		t.Errorf("clean DISCONNECT still fired Will; got byte 0x%02x", buf[0])
+	}
+}
