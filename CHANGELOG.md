@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.84.0 (2026-12-06)
+
+### Features
+
+- **broker/pubsub,mqtt:** Message Expiry Interval — slice 28 of M4 (#153) (978cb17)
+
 ## 0.83.0 (2026-12-06)
 
 ### Features
