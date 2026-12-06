@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.94.0 (2026-12-06)
+
+### Features
+
+- **broker/mqtt:** $SYS/broker/clients/total observability — slice 38 of M4 (#163) (ae9641d)
+
 ## 0.93.0 (2026-12-06)
 
 ### Features
