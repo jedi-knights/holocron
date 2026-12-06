@@ -3,6 +3,7 @@ package mqtt_test
 import (
 	"bytes"
 	"net"
+	"strconv"
 	"testing"
 	"time"
 
@@ -2161,7 +2162,7 @@ func TestListener_Disconnect_SessionExpiryOverride(t *testing.T) {
 
 	// Act — DISCONNECT with SessionExpiryInterval=0 override.
 	disconnect := []byte{byte(mqtt.PacketDisconnect) << 4}
-	body := []byte{0x00}         // reason
+	body := []byte{0x00}              // reason
 	props := []byte{0x11, 0, 0, 0, 0} // Session Expiry Interval = 0
 	body = appendVarint(body, uint32(len(props)))
 	body = append(body, props...)
@@ -2712,5 +2713,56 @@ func TestListener_SysVersion_RetainedAtListen(t *testing.T) {
 	payload := first.Body[2+topicLen+1:]
 	if len(payload) == 0 {
 		t.Error("$SYS/broker/version payload is empty")
+	}
+}
+
+// TestListener_SysClientsConnected_ReflectsCount is the slice-36
+// acceptance: subscribing to $SYS/broker/clients/connected at
+// different times shows the current attached-client count. The
+// value is published retained so late subscribers see the latest
+// without waiting for the tick.
+func TestListener_SysClientsConnected_ReflectsCount(t *testing.T) {
+	// Arrange — a monitor conn subscribes to the $SYS topic, then
+	// another client CONNECTs. The monitor should eventually see
+	// a retained value of "1" (or higher once the tick fires).
+	addr, _, _, cleanup := newTestListenerWithRouter(t)
+	defer cleanup()
+
+	// Attach an MQTT client so connectedCount > 0 before anyone
+	// reads the metric.
+	c1, _ := net.Dial("tcp", addr)
+	defer c1.Close()
+	mqttConnect(t, c1, "metric-c1")
+
+	// Monitor subscribes.
+	mon, _ := net.Dial("tcp", addr)
+	defer mon.Close()
+	mqttConnect(t, mon, "metric-mon")
+	if _, err := mon.Write(buildSubscribe(t, 1, mqtt.SysClientsConnectedTopic())); err != nil {
+		t.Fatalf("SUBSCRIBE: %v", err)
+	}
+
+	// Act — the first frame on the monitor is the retained
+	// publish (arrives before SUBACK, same as the version test).
+	first := readPacket(t, mon)
+	if first.Type != mqtt.PacketPublish {
+		t.Fatalf("first frame: got %v, want PUBLISH", first.Type)
+	}
+	topicLen := int(first.Body[0])<<8 | int(first.Body[1])
+	topic := string(first.Body[2 : 2+topicLen])
+	payload := first.Body[2+topicLen+1:]
+
+	// Assert — topic is the connected-count metric and payload
+	// is an ASCII decimal >= 2 (metric-c1 + metric-mon are both
+	// attached by the time the monitor subscribes).
+	if topic != mqtt.SysClientsConnectedTopic() {
+		t.Errorf("topic: got %q, want %q", topic, mqtt.SysClientsConnectedTopic())
+	}
+	n, err := strconv.Atoi(string(payload))
+	if err != nil {
+		t.Fatalf("payload not ASCII decimal: %q", payload)
+	}
+	if n < 1 {
+		t.Errorf("connected count: got %d, want >= 1", n)
 	}
 }

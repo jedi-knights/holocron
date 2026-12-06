@@ -10,7 +10,9 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/jedi-knights/holocron/broker/internal/pubsub"
@@ -77,6 +79,12 @@ type Listener struct {
 	// authFn is the optional UserName/Password validator installed
 	// via SetAuth. Nil admits every CONNECT.
 	authFn AuthFunc
+
+	// connectedCount tracks the number of currently-attached MQTT
+	// conns for the $SYS/broker/clients/connected observability
+	// topic (slice 36). Incremented after a successful handshake,
+	// decremented in teardownConn.
+	connectedCount atomic.Int64
 
 	// defaultSessionExpiry is the fallback used when a CONNECT
 	// packet omits the Session Expiry Interval property — this is
@@ -204,11 +212,49 @@ func (l *Listener) Listen(addr string, opts ...ListenOption) (net.Addr, error) {
 	// no router is wired (SetRouter not called).
 	if l.router != nil {
 		_, _ = l.router.PublishRetained(sysVersionTopic, []byte(BrokerVersionString))
+		// Kick off the periodic $SYS/broker/clients/connected
+		// publisher (slice 36). Publishes immediately so a
+		// $SYS/# subscriber sees "0" before the first client
+		// connects, then every tick thereafter.
+		l.wg.Add(1)
+		go l.sysClientsLoop()
 	}
 
 	l.wg.Add(1)
 	go l.acceptLoop(nl)
 	return nl.Addr(), nil
+}
+
+// publishConnectedCount re-publishes $SYS/broker/clients/connected
+// with the current count as a retained ASCII decimal payload. Safe
+// to call from any goroutine; routes through the router when it is
+// non-nil (direct-wired listeners without a router skip the metric).
+func (l *Listener) publishConnectedCount() {
+	if l.router == nil {
+		return
+	}
+	n := l.connectedCount.Load()
+	_, _ = l.router.PublishRetained(sysClientsConnectedTopic, []byte(strconv.FormatInt(n, 10)))
+}
+
+// sysClientsLoop periodically re-publishes the connected-count to
+// $SYS/broker/clients/connected on sysClientsTickInterval. The
+// count is also published on every connect/disconnect transition
+// so the retained snapshot is accurate between ticks. Exits when
+// the listener's ctx is cancelled.
+func (l *Listener) sysClientsLoop() {
+	defer l.wg.Done()
+	l.publishConnectedCount()
+	t := time.NewTicker(sysClientsTickInterval)
+	defer t.Stop()
+	for {
+		select {
+		case <-l.ctx.Done():
+			return
+		case <-t.C:
+			l.publishConnectedCount()
+		}
+	}
 }
 
 // Close stops accepting new connections, closes every live conn, and
@@ -369,6 +415,22 @@ const sysVersionTopic = "$SYS/broker/version"
 // render the literal topic without magic-stringing it.
 func SysVersionTopic() string { return sysVersionTopic }
 
+// sysClientsConnectedTopic carries the current count of fully-
+// attached MQTT connections (post-handshake, pre-teardown). The
+// payload is the ASCII decimal representation so consumers can
+// parse with strconv.Atoi without decoding binary.
+const sysClientsConnectedTopic = "$SYS/broker/clients/connected"
+
+// sysClientsTickInterval is how often the listener republishes
+// $SYS/broker/clients/connected. mosquitto's default is 10 s and
+// matches operator expectations; a smaller value trades load for
+// freshness.
+const sysClientsTickInterval = 10 * time.Second
+
+// SysClientsConnectedTopic returns the topic the broker publishes
+// its connected-client count on.
+func SysClientsConnectedTopic() string { return sysClientsConnectedTopic }
+
 // BrokerVersionString is the value emitted at $SYS/broker/version.
 // Exported so deployment-level code can override at link time if
 // needed; defaults to "holocron" so a basic smoke test does not
@@ -504,6 +566,15 @@ func (l *Listener) handleConn(conn net.Conn) {
 	// kicker can continue.
 	owner := l.registerOwner(hs.clientID, conn)
 	defer l.releaseOwner(hs.clientID, owner)
+	// Observability (slice 36): bump the connected-count metric.
+	// Decremented in teardownConn so the value tracks fully-
+	// attached conns only (not partial handshakes).
+	l.connectedCount.Add(1)
+	l.publishConnectedCount()
+	defer func() {
+		l.connectedCount.Add(-1)
+		l.publishConnectedCount()
+	}()
 	// Non-CleanStart reconnect that resumed a prior attachment:
 	// redeliver every stashed inflight message with DUP=1 so the
 	// subscriber side of the QoS-1 correlation still matches.
