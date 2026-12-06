@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.73.0 (2026-12-06)
+
+### Features
+
+- **broker/mqtt:** DISCONNECT reason codes — slice 16 of M4 (#141) (a5f448a)
+
 ## 0.72.0 (2026-12-06)
 
 ### Features
