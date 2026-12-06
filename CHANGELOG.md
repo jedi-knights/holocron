@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.80.0 (2026-12-06)
+
+### Features
+
+- **broker/pubsub,mqtt:** NoLocal + RetainAsPublished — slice 24 of M4 (#149) (0c928ad)
+
 ## 0.79.0 (2026-12-06)
 
 ### Features
