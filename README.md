@@ -63,6 +63,7 @@ What's shipped today:
 - Optional schema registry (Confluent-shape HTTP API)
 - Stream-processing DSL with stateful operators, windows, joins
 - `holocronctl` operator CLI with full inspection + management surface, `--json` everywhere
+- MQTT 5.0 wire adapter (`holocrond --mqtt-listen :1883`): QoS 0/1/2, retained messages, shared subscriptions, session takeover, Will messages, topic alias, TLS — compliant client libraries (Paho, mosquitto's clients) connect without translation. See [docs/multimodel/roadmap.md](docs/multimodel/roadmap.md#milestone-4--mqtt-50-wire-adapter) for the slice-by-slice compliance surface.
 
 For what's coming next (auth, KV/Object store, non-Go SDKs, geo-replication), see the [Roadmap](docs/roadmap.md).
 
