@@ -697,15 +697,51 @@ func TestRouter_SharedSubscription_Unsubscribe_StopsDelivery(t *testing.T) {
 func TestRouter_SharedSubscription_MalformedFilter_Rejected(t *testing.T) {
 	r := pubsub.NewRouter()
 	cases := []string{
-		"$share//filter",      // empty group
-		"$share/group",        // no filter suffix
-		"$share/group/",       // empty filter suffix
-		"$share/+/filter",     // wildcard in group
-		"$share/#/filter",     // wildcard in group
+		"$share//filter",  // empty group
+		"$share/group",    // no filter suffix
+		"$share/group/",   // empty filter suffix
+		"$share/+/filter", // wildcard in group
+		"$share/#/filter", // wildcard in group
 	}
 	for _, f := range cases {
 		if _, err := r.Subscribe(f, func(string, []byte, pubsub.PublishMeta) {}); err == nil {
 			t.Errorf("Subscribe(%q): got nil, want error", f)
 		}
+	}
+}
+
+// TestRouter_RetainedCount exercises the accessor used by the
+// $SYS/broker/retained/count observability metric: a fresh router
+// reports 0; each PublishRetained with a non-empty payload bumps
+// the count; a PublishRetained with an empty payload (the "clear
+// retained" convention) brings it back down.
+func TestRouter_RetainedCount(t *testing.T) {
+	r := pubsub.NewRouter()
+
+	// Arrange + Act — empty router starts at 0.
+	// Assert
+	if got := r.RetainedCount(); got != 0 {
+		t.Errorf("empty router: got %d, want 0", got)
+	}
+
+	// Act — two retained topics → count = 2.
+	if _, err := r.PublishRetained("workload/a", []byte("1")); err != nil {
+		t.Fatalf("PublishRetained a: %v", err)
+	}
+	if _, err := r.PublishRetained("workload/b", []byte("2")); err != nil {
+		t.Fatalf("PublishRetained b: %v", err)
+	}
+	// Assert
+	if got := r.RetainedCount(); got != 2 {
+		t.Errorf("after two publishes: got %d, want 2", got)
+	}
+
+	// Act — clear workload/a with an empty payload.
+	if _, err := r.PublishRetained("workload/a", nil); err != nil {
+		t.Fatalf("PublishRetained clear: %v", err)
+	}
+	// Assert
+	if got := r.RetainedCount(); got != 1 {
+		t.Errorf("after clear: got %d, want 1", got)
 	}
 }

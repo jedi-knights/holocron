@@ -3177,3 +3177,46 @@ func TestListener_SysSubscriptionsCount_TracksSubAndUnsub(t *testing.T) {
 			afterUnsub, baseline)
 	}
 }
+
+// TestListener_SysRetainedCount_PublishesCount is the slice-43
+// acceptance: subscribing to $SYS/broker/retained/count returns a
+// retained ASCII-decimal payload reflecting the router's retained
+// map size. The metric is tick-only on the publish side, so the
+// test verifies retained-format shape and that the value is at
+// least 1 (the broker publishes several $SYS retained topics at
+// startup — version, clients/*, uptime, retained/count itself).
+func TestListener_SysRetainedCount_PublishesCount(t *testing.T) {
+	// Arrange — monitor subscribes to retained/count.
+	addr, _, _, cleanup := newTestListenerWithRouter(t)
+	defer cleanup()
+
+	mon, _ := net.Dial("tcp", addr)
+	defer mon.Close()
+	mqttConnect(t, mon, "ret-mon")
+	if _, err := mon.Write(buildSubscribe(t, 1, mqtt.SysRetainedCountTopic())); err != nil {
+		t.Fatalf("SUBSCRIBE: %v", err)
+	}
+
+	// Act — first retained PUBLISH on the topic.
+	first := readPacket(t, mon)
+	if first.Type != mqtt.PacketPublish {
+		t.Fatalf("first frame: got %v, want PUBLISH", first.Type)
+	}
+	topicLen := int(first.Body[0])<<8 | int(first.Body[1])
+	topic := string(first.Body[2 : 2+topicLen])
+	payload := first.Body[2+topicLen+1:]
+
+	// Assert — topic matches; payload parses as a decimal >= 1
+	// because at least the retained/count metric itself is a
+	// retained topic by the time the monitor subscribes.
+	if topic != mqtt.SysRetainedCountTopic() {
+		t.Errorf("topic: got %q, want %q", topic, mqtt.SysRetainedCountTopic())
+	}
+	n, err := strconv.Atoi(string(payload))
+	if err != nil {
+		t.Fatalf("payload not ASCII decimal: %q", payload)
+	}
+	if n < 1 {
+		t.Errorf("retained count: got %d, want >= 1", n)
+	}
+}

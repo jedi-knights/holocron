@@ -358,6 +358,20 @@ func (l *Listener) publishSubscriptionCount() {
 	_, _ = l.router.PublishRetained(sysSubscriptionsCountTopic, []byte(strconv.FormatInt(n, 10)))
 }
 
+// publishRetainedCount re-publishes $SYS/broker/retained/count with
+// the current router retained-store size as a retained ASCII-
+// decimal payload. Tick-only — the source of truth is the router's
+// retained map, which already runs under its own write lock on
+// every PublishRetained, so adding per-publish stats fan-out would
+// double the hot path cost.
+func (l *Listener) publishRetainedCount() {
+	if l.router == nil {
+		return
+	}
+	n := l.router.RetainedCount()
+	_, _ = l.router.PublishRetained(sysRetainedCountTopic, []byte(strconv.FormatInt(int64(n), 10)))
+}
+
 // publishUptime re-publishes $SYS/broker/uptime with elapsed
 // whole seconds since Listen as a retained ASCII decimal payload.
 // Safe to call from any goroutine; routes through the router when
@@ -387,6 +401,7 @@ func (l *Listener) sysStatsLoop() {
 	l.publishMessagesReceived()
 	l.publishMessagesSent()
 	l.publishSubscriptionCount()
+	l.publishRetainedCount()
 	l.publishUptime()
 	t := time.NewTicker(sysStatsTickInterval)
 	defer t.Stop()
@@ -401,6 +416,7 @@ func (l *Listener) sysStatsLoop() {
 			l.publishMessagesReceived()
 			l.publishMessagesSent()
 			l.publishSubscriptionCount()
+			l.publishRetainedCount()
 			l.publishUptime()
 		}
 	}
@@ -605,6 +621,11 @@ const sysMessagesSentTopic = "$SYS/broker/messages/sent"
 // amplification from this against clients/connected.
 const sysSubscriptionsCountTopic = "$SYS/broker/subscriptions/count"
 
+// sysRetainedCountTopic carries the current count of topics
+// holding a retained message (slice 43). Includes the $SYS/*
+// retained topics the broker itself emits — mosquitto parity.
+const sysRetainedCountTopic = "$SYS/broker/retained/count"
+
 // sysStatsTickInterval is how often the listener republishes the
 // $SYS stats topics (clients/connected, uptime). mosquitto's
 // default is 10 s and matches operator expectations; a smaller
@@ -638,6 +659,10 @@ func SysMessagesSentTopic() string { return sysMessagesSentTopic }
 // SysSubscriptionsCountTopic returns the topic the broker
 // publishes its active-subscription count on.
 func SysSubscriptionsCountTopic() string { return sysSubscriptionsCountTopic }
+
+// SysRetainedCountTopic returns the topic the broker publishes
+// its retained-messages count on.
+func SysRetainedCountTopic() string { return sysRetainedCountTopic }
 
 // BrokerVersionString is the value emitted at $SYS/broker/version.
 // Exported so deployment-level code can override at link time if
