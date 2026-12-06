@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.60.0 (2026-12-06)
+
+### Features
+
+- **broker/mqtt:** PUBLISH + SUBSCRIBE at QoS 0 — slice 3 of M4 (#128) (00aa167)
+
 ## 0.59.0 (2026-12-06)
 
 ### Features
