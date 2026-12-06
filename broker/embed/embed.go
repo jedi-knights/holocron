@@ -54,6 +54,20 @@ func WithMQTTTLS(cfg *tls.Config) MQTTOption {
 // callers do not need to import broker/internal/mqtt directly.
 type MQTTAuthFunc = mqtt.AuthFunc
 
+// MQTTReasonCode is the embed-level alias for mqtt.ReasonCode so
+// MQTTAuthFunc implementations can return a specific reason
+// without importing the internal package.
+type MQTTReasonCode = mqtt.ReasonCode
+
+// MQTT reason-code constants an MQTTAuthFunc commonly needs. These
+// forward to mqtt's canonical values; add more if an operator
+// callback ever needs a different code.
+const (
+	MQTTReasonSuccess               = mqtt.ReasonSuccess
+	MQTTReasonBadUserNameOrPassword = mqtt.ReasonBadUserNameOrPassword
+	MQTTReasonNotAuthorized         = mqtt.ReasonNotAuthorized
+)
+
 // WithMQTTAuth installs a UserName/Password validator on the MQTT
 // listener. Return ok=false + a reason code to reject the CONNECT;
 // a nil callback (the default) admits every client regardless of
