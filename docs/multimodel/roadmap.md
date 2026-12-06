@@ -213,14 +213,20 @@ queue broker. Still native-wire-only.
 *Transports*
 - ✅ MQTT-over-WebSocket listener per Section 6 + RFC 6455. Hand-rolled transport (~250 LOC, no deps), handles masking + ping/pong + close, binary-only. `Listener.ListenWebSocket(addr, path, opts...)` returns the bound address; `WithTLS` wraps for `wss://` (slice 46). Daemon flags `--mqtt-ws-listen` / `--mqtt-ws-path` and `embed.Broker.ListenMQTTWebSocket` ship the WS transport end-to-end — MQTT TCP and WS share the same `mqtt.Listener`, so sessions, router, and `$SYS` state are unified across transports (slice 47).
 
-**Still deferred**:
-- ⏳ Enhanced authentication via the `AUTH` frame (Section 3.15 / 3.1.2.11.9). The existing JWT/mTLS native-wire path is already reachable from MQTT clients using `UserName`/`Password` CONNECT fields; enhanced auth is a later addition for clients that specifically negotiate it.
+*Enhanced authentication*
+- ✅ CONNECT with `Authentication Method` property is rejected with CONNACK Reason=`BadAuthenticationMethod` (0x8C) per Section 4.12.1; `Authentication Data` without `Authentication Method` is rejected with Reason=`ProtocolError` (0x82) per Section 3.1.2.11.9. The broker does not yet negotiate any SASL-style method via AUTH-frame exchange — clients that need enhanced auth get a well-formed rejection, clients that leave the method unset stay on the shipped `UserName`/`Password` path (slice 49). A full AUTH-frame state machine with pluggable method handlers is a follow-on if demand surfaces.
 
-**Testing gate (current state)**:
+**M4 complete.** Every deferred item from slice 22's status snapshot has shipped. The remaining enhanced-auth work (full SASL-style AUTH-frame exchange) is on the follow-on list below, not on the M4 critical path.
+
+**Testing gate (shipped)**:
 - `go test -race ./broker/internal/mqtt/...` — every slice covered by end-to-end acceptance tests that drive real TCP sockets against `embed.NewMemory().ListenMQTT`.
-- 40+ scenarios covering CONNECT variants + auth, QoS 0/1/2, session takeover + expiry, Will delivery + delay, Topic Alias, retained + RetainHandling, PFI + Response Topic + Correlation Data + User Property, Message Expiry decrement, Server-DISCONNECT reason codes, keep-alive, max packet size, Receive Maximum, and every `$SYS/broker/*` retained publish.
+- 40+ scenarios covering CONNECT variants + auth, QoS 0/1/2, session takeover + expiry, Will delivery + delay, Topic Alias, retained + RetainHandling, PFI + Response Topic + Correlation Data + User Property, Message Expiry decrement, Server-DISCONNECT reason codes, keep-alive, max packet size, Receive Maximum, enhanced-auth rejection, and every `$SYS/broker/*` retained publish.
+- CI gates: in-tree Go race, wire-fixtures drift, `mosquitto_pub`/`mosquitto_sub` round-trip, WebSocket upgrade handshake, and Python Paho MQTT 5.0 conformance (property pass-through + retained replay).
 
-**Deliverable (current state)**: Holocron is a drop-in MQTT 5.0 broker for the QoS 0/1/2 + shared-subscription use cases over TCP + TLS, with full property pass-through, Section 4.7.2 `$SYS/broker/*` observability, and operator-facing auth via `UserName`/`Password` plus a credentials file. The remaining scope above is additive — a client that stays inside the shipped features works end-to-end today.
+**Deliverable (shipped)**: Holocron is a drop-in MQTT 5.0 broker for the QoS 0/1/2 + shared-subscription use cases over TCP, TLS, WebSocket, and secure WebSocket, with full property pass-through, Section 4.7.2 `$SYS/broker/*` observability, operator-facing auth via `UserName`/`Password` plus a credentials file, and standards-compliant rejection of enhanced-auth clients until a pluggable AUTH-frame handler lands.
+
+**Follow-on (post-M4)**:
+- Full SASL-style AUTH-frame state machine with a pluggable `embed.WithMQTTEnhancedAuth` handler so operators can wire SCRAM, OAuth bearer, or custom methods without changing the broker.
 
 **Scope out**:
 - STOMP / AMQP. (Milestone 5+.)

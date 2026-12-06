@@ -1633,6 +1633,28 @@ func (l *Listener) doHandshake(conn net.Conn, r *bufio.Reader) (handshakeResult,
 		writeConnackFailure(conn, ReasonUnsupportedProtocolVersion, "server requires MQTT 5.0")
 		return handshakeResult{}, false
 	}
+
+	// Section 3.1.2.11.9 Authentication Data MUST NOT appear without
+	// Authentication Method — malformed enhanced-auth CONNECTs get a
+	// ProtocolError CONNACK (0x82) rather than silent admission.
+	if connect.AuthenticationMethod == nil && len(connect.AuthenticationData) > 0 {
+		writeConnackFailure(conn, ReasonProtocolError, "Authentication Data without Authentication Method")
+		return handshakeResult{}, false
+	}
+	// Section 4.12.1 enhanced authentication: when the client
+	// advertises an Authentication Method, the server MUST either
+	// negotiate that method or reject with BadAuthenticationMethod
+	// (0x8C). This broker does not yet implement any enhanced-auth
+	// method, so a client advertising one is rejected cleanly here
+	// instead of silently falling back to UserName/Password auth.
+	// The native-wire path (JWT/mTLS) + MQTT UserName/Password
+	// (slice 33) stay available to any client that leaves this
+	// property unset.
+	if connect.AuthenticationMethod != nil {
+		method := *connect.AuthenticationMethod
+		writeConnackFailure(conn, ReasonBadAuthenticationMethod, "enhanced authentication method "+method+" not supported")
+		return handshakeResult{}, false
+	}
 	// Server-assigned ClientID (Section 3.1.3.1, slice 11): empty
 	// ClientID is legal only when CleanStart=1 because there is no
 	// session to resume. Rejecting empty+CleanStart=0 avoids
