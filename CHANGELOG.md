@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.48.0 (2026-12-06)
+
+### Features
+
+- **proto:** wire v12 pub/sub opcodes — slice 3 of M2 (#116) (1ab684a)
+
 ## 0.47.0 (2026-12-06)
 
 ### Features
