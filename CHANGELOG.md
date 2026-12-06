@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.97.0 (2026-12-06)
+
+### Features
+
+- **broker/mqtt:** $SYS/broker/messages/sent observability — slice 41 of M4 (#166) (7104daa)
+
 ## 0.96.0 (2026-12-06)
 
 ### Features
