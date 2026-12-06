@@ -4,6 +4,14 @@
 
 ### Performance Improvements
 
+- **proto:** zero-copy decodeBytes slices into wire buffer (#102) (13a6ee4)
+- **broker/server:** dispatch non-long-poll ops inline on reader loop (#101) (8151ce5)
+- **sdk:** pool Poll's intermediate PolledRecord buffer (#99) (719f14b)
+
+## 0.39.7 (2026-12-06)
+
+### Performance Improvements
+
 - **sdk:** pool Poll's intermediate PolledRecord buffer (#99) (719f14b)
 
 ## 0.39.6 (2026-12-06)
