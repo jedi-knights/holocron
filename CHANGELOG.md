@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.104.0 (2026-12-06)
+
+### Features
+
+- **broker/mqtt:** reject enhanced-auth CONNECTs with BadAuthenticationMethod — slice 49 of M4 (#175) (a241f0f)
+
 ## 0.103.0 (2026-12-06)
 
 ### Features
