@@ -44,6 +44,22 @@ type Publish struct {
 	// non-UTF-8 payloads.
 	PayloadFormatIndicator *uint8
 
+	// ContentType (Section 3.3.2.3.4) names the payload's MIME-like
+	// type (e.g. "application/json"). Pass-through only.
+	ContentType *string
+
+	// ResponseTopic (Section 3.3.2.3.5) is the topic name the
+	// subscriber should publish its reply to. Together with
+	// CorrelationData this implements MQTT request/response.
+	ResponseTopic *string
+
+	// CorrelationData (Section 3.3.2.3.6) is opaque binary the
+	// subscriber echoes on its reply so the publisher can match
+	// response to request. Nil distinguishes "property absent"
+	// from "property present, zero bytes".
+	CorrelationData []byte
+	correlationSet  bool
+
 	// Payload (Section 3.3.3) — raw bytes, caller-owned.
 	Payload []byte
 }
@@ -68,6 +84,18 @@ func EncodePublish(p Publish) []byte {
 	var props []byte
 	if p.PayloadFormatIndicator != nil {
 		props = append(props, 0x01, *p.PayloadFormatIndicator)
+	}
+	if p.ContentType != nil {
+		props = append(props, 0x03)
+		props = encodeUTF8(props, *p.ContentType)
+	}
+	if p.ResponseTopic != nil {
+		props = append(props, 0x08)
+		props = encodeUTF8(props, *p.ResponseTopic)
+	}
+	if p.correlationSet {
+		props = append(props, 0x09)
+		props = encodeBinary(props, p.CorrelationData)
 	}
 	if p.TopicAlias != nil {
 		props = append(props, 0x23)
@@ -207,14 +235,39 @@ func skipPublishProperty(id byte, body *[]byte, p *Publish) (int, error) {
 		}
 		*body = (*body)[2:]
 		return 2, nil
-	case 0x03, 0x08, 0x12, 0x15, 0x1A, 0x1C, 0x1F: // UTF-8 string props
+	case 0x03: // Content Type — UTF-8 string (slice 30)
+		v, n, err := decodeUTF8(*body)
+		if err != nil {
+			return 0, fmt.Errorf("%w: content type: %v", ErrMalformedPacket, err)
+		}
+		p.ContentType = &v
+		*body = (*body)[n:]
+		return n, nil
+	case 0x08: // Response Topic — UTF-8 string (slice 30)
+		v, n, err := decodeUTF8(*body)
+		if err != nil {
+			return 0, fmt.Errorf("%w: response topic: %v", ErrMalformedPacket, err)
+		}
+		p.ResponseTopic = &v
+		*body = (*body)[n:]
+		return n, nil
+	case 0x09: // Correlation Data — Binary (slice 30)
+		v, n, err := decodeBinary(*body)
+		if err != nil {
+			return 0, fmt.Errorf("%w: correlation data: %v", ErrMalformedPacket, err)
+		}
+		p.CorrelationData = v
+		p.correlationSet = true
+		*body = (*body)[n:]
+		return n, nil
+	case 0x12, 0x15, 0x1A, 0x1C, 0x1F: // other UTF-8 string props
 		_, n, err := decodeUTF8(*body)
 		if err != nil {
 			return 0, fmt.Errorf("%w: string property 0x%02x: %v", ErrMalformedPacket, id, err)
 		}
 		*body = (*body)[n:]
 		return n, nil
-	case 0x09, 0x16: // Binary Data props: Correlation Data, Authentication Data
+	case 0x16: // Binary Data: Authentication Data (length-skipped)
 		_, n, err := decodeBinary(*body)
 		if err != nil {
 			return 0, fmt.Errorf("%w: binary property 0x%02x: %v", ErrMalformedPacket, id, err)

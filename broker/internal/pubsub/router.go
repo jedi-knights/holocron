@@ -41,6 +41,15 @@ type PublishMeta struct {
 	// UTF-8-aware clients can skip decoding when the publisher
 	// asserts a non-text payload.
 	PayloadFormatIndicator *uint8
+
+	// User-visible publish properties the broker passes through
+	// unchanged (Sections 3.3.2.3.4 ContentType, 3.3.2.3.5
+	// ResponseTopic, 3.3.2.3.6 CorrelationData). Together these
+	// implement MQTT request/response.
+	ContentType     *string
+	ResponseTopic   *string
+	CorrelationData []byte
+	CorrelationSet  bool
 }
 
 // Handler is called for every published message that matches a
