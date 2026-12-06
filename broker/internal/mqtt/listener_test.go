@@ -2425,3 +2425,91 @@ func TestListener_ReqReplyProps_EchoedOnDelivery(t *testing.T) {
 		t.Errorf("CorrelationData: got %x, want %x", foundCorr, correlation)
 	}
 }
+
+// buildPublishQoS0_UserProps crafts a QoS-0 PUBLISH with the
+// supplied list of User Properties (property 0x26, repeating UTF-8
+// pair).
+func buildPublishQoS0_UserProps(t *testing.T, topic string, payload []byte, pairs ...[2]string) []byte {
+	t.Helper()
+	body := appendUTF8(nil, topic)
+	var props []byte
+	for _, kv := range pairs {
+		props = append(props, 0x26)
+		props = appendUTF8(props, kv[0])
+		props = appendUTF8(props, kv[1])
+	}
+	body = appendVarint(body, uint32(len(props)))
+	body = append(body, props...)
+	body = append(body, payload...)
+	out := []byte{byte(mqtt.PacketPublish) << 4}
+	out = appendVarint(out, uint32(len(body)))
+	return append(out, body...)
+}
+
+// TestListener_UserProperties_EchoedInOrder is the slice-31
+// acceptance: a PUBLISH carrying multiple User Properties (same
+// and distinct keys) delivers to the subscriber with the full
+// list preserved in order (Section 3.3.2.3.7).
+func TestListener_UserProperties_EchoedInOrder(t *testing.T) {
+	// Arrange
+	addr, _, _, cleanup := newTestListenerWithRouter(t)
+	defer cleanup()
+	sub, _ := net.Dial("tcp", addr)
+	defer sub.Close()
+	pub, _ := net.Dial("tcp", addr)
+	defer pub.Close()
+	mqttConnect(t, sub, "up-sub")
+	mqttConnect(t, pub, "up-pub")
+	if _, err := sub.Write(buildSubscribe(t, 1, "evt/#")); err != nil {
+		t.Fatalf("SUBSCRIBE: %v", err)
+	}
+	_ = readPacket(t, sub)
+
+	// Act — publish with three User Properties, including a
+	// duplicate key (spec allows duplicates).
+	pairs := [][2]string{
+		{"trace", "abc123"},
+		{"origin", "svc-a"},
+		{"tag", "red"},
+	}
+	if _, err := pub.Write(buildPublishQoS0_UserProps(t, "evt/one", []byte("hi"), pairs...)); err != nil {
+		t.Fatalf("PUBLISH: %v", err)
+	}
+
+	// Assert — delivered PUBLISH carries all three pairs in order.
+	frame := readPacket(t, sub)
+	if frame.Type != mqtt.PacketPublish {
+		t.Fatalf("delivery: got %v, want PUBLISH", frame.Type)
+	}
+	topicLen := int(frame.Body[0])<<8 | int(frame.Body[1])
+	rest := frame.Body[2+topicLen:]
+	propLen := int(rest[0] & 0x7F)
+	props := rest[1 : 1+propLen]
+	var got [][2]string
+	for i := 0; i < len(props); {
+		id := props[i]
+		i++
+		switch id {
+		case 0x26:
+			n := int(props[i])<<8 | int(props[i+1])
+			i += 2
+			k := string(props[i : i+n])
+			i += n
+			m := int(props[i])<<8 | int(props[i+1])
+			i += 2
+			v := string(props[i : i+m])
+			i += m
+			got = append(got, [2]string{k, v})
+		default:
+			t.Fatalf("unexpected property 0x%02x", id)
+		}
+	}
+	if len(got) != len(pairs) {
+		t.Fatalf("user property count: got %d, want %d", len(got), len(pairs))
+	}
+	for i, want := range pairs {
+		if got[i] != want {
+			t.Errorf("user property %d: got %v, want %v", i, got[i], want)
+		}
+	}
+}
