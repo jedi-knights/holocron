@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/jedi-knights/holocron/proto"
 )
@@ -16,24 +17,59 @@ import (
 // producer dedup). Enforced at CreateQueue.
 var reservedPrefixes = []string{"_holocron.", "$holocron/"}
 
-// Manager is the slice-1 in-memory queue manager. It owns the set of
-// queues and the per-queue pending-and-inflight state. One Manager per
-// broker process (the broker's embed.Broker wraps one).
+// Manager owns the in-memory queue overlay: per-queue pending and
+// inflight state plus the visibility-timeout sweep that redelivers
+// messages whose consumer failed to Ack in time.
 //
 // Concurrency: Manager is safe for concurrent use. A single top-level
 // mutex guards both the queue map and every queueState's internal
 // slice/map, trading granularity for simplicity. A later slice can
 // shard per-queue if contention measurements demand it.
 //
-// Non-goals for slice 1:
+// Non-goals still outstanding after slice 2:
 //   - persistence (slice 4 adds CBOR + .queue directory)
-//   - visibility timeout + redelivery-on-timeout (slice 2)
 //   - dead-letter queue (slice 3)
 //   - wire protocol integration (slice 5)
 type Manager struct {
 	mu     sync.Mutex
 	queues map[string]*queueState
 	nextID uint64
+	// now returns the current instant. Injected for tests via
+	// WithClock so visibility-timeout behavior is deterministic
+	// without sleeping. Defaults to time.Now in NewManager.
+	now func() time.Time
+}
+
+// ManagerOption configures a Manager at construction. Options are
+// applied in order; later options override earlier ones.
+type ManagerOption func(*Manager)
+
+// WithClock supplies the function the Manager uses to read the current
+// instant. Production code should not supply this (the default time.Now
+// is correct). Tests supply a fake clock so visibility expiry can be
+// observed deterministically.
+func WithClock(now func() time.Time) ManagerOption {
+	return func(m *Manager) { m.now = now }
+}
+
+// QueueOption configures a queue at CreateQueue time. Options are
+// applied in order; later options override earlier ones.
+type QueueOption func(*queueConfig)
+
+// queueConfig is the mutable form of a queue's creation-time settings.
+// Promoted into queueState after validation.
+type queueConfig struct {
+	visibilityTimeout time.Duration
+}
+
+// WithVisibilityTimeout sets the per-delivery timeout for the queue.
+// A positive d means any delivery not Acked or Nacked within d after
+// it was handed to a consumer becomes available for redelivery (with
+// DeliveryCount+1) on the next Sweep. Zero (the default) disables
+// visibility-timeout redelivery — a delivery stays in flight until
+// explicit Ack or Nack.
+func WithVisibilityTimeout(d time.Duration) QueueOption {
+	return func(c *queueConfig) { c.visibilityTimeout = d }
 }
 
 // queueState holds one queue's pending + inflight messages. Pending is
@@ -45,9 +81,10 @@ type Manager struct {
 // bubble back to the front" ergonomics; strict ordering across nacks
 // is already documented as not guaranteed (see spec-review §2).
 type queueState struct {
-	name     string
-	pending  []pendingRec
-	inflight map[DeliveryID]*Delivery
+	name              string
+	pending           []pendingRec
+	inflight          map[DeliveryID]*Delivery
+	visibilityTimeout time.Duration
 }
 
 // pendingRec couples a record with its cumulative delivery-count so a
@@ -58,15 +95,28 @@ type pendingRec struct {
 	deliveries int32
 }
 
-// NewManager constructs an empty in-memory Manager.
-func NewManager() *Manager {
-	return &Manager{queues: make(map[string]*queueState)}
+// NewManager constructs an empty in-memory Manager. Zero or more
+// ManagerOptions configure clock injection and future broker-level
+// knobs; the no-argument call is the production-default path.
+func NewManager(opts ...ManagerOption) *Manager {
+	m := &Manager{
+		queues: make(map[string]*queueState),
+		now:    time.Now,
+	}
+	for _, opt := range opts {
+		opt(m)
+	}
+	return m
 }
 
 // CreateQueue registers a new queue by name. Returns ErrQueueExists if
 // the name is already taken and ErrInvalidQueueName if the name is
 // empty or carries a reserved prefix (ADR-0006).
-func (m *Manager) CreateQueue(name string) error {
+//
+// Optional QueueOptions (e.g. WithVisibilityTimeout) configure
+// per-queue behavior; they are evaluated before the queue is inserted
+// so a rejected option does not leave the Manager in a partial state.
+func (m *Manager) CreateQueue(name string, opts ...QueueOption) error {
 	if name == "" {
 		return fmt.Errorf("%w: empty name", ErrInvalidQueueName)
 	}
@@ -75,14 +125,19 @@ func (m *Manager) CreateQueue(name string) error {
 			return fmt.Errorf("%w: reserved prefix %q", ErrInvalidQueueName, prefix)
 		}
 	}
+	var cfg queueConfig
+	for _, opt := range opts {
+		opt(&cfg)
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if _, exists := m.queues[name]; exists {
 		return fmt.Errorf("%w: %q", ErrQueueExists, name)
 	}
 	m.queues[name] = &queueState{
-		name:     name,
-		inflight: make(map[DeliveryID]*Delivery),
+		name:              name,
+		inflight:          make(map[DeliveryID]*Delivery),
+		visibilityTimeout: cfg.visibilityTimeout,
 	}
 	return nil
 }
@@ -108,10 +163,11 @@ func (m *Manager) Publish(ctx context.Context, name string, r proto.Record) erro
 // hands it to consumer as a Delivery. Returns (nil, nil) when the queue
 // exists but is empty — distinct from ErrQueueNotFound.
 //
-// The returned *Delivery remains in flight until Ack or Nack. In slice 1
-// there is no visibility timeout, so a Delivery can stay in flight
-// indefinitely — a consumer that fails to ack holds the message hostage
-// until the broker is restarted. Slice 2 adds the timeout.
+// If the queue was created with WithVisibilityTimeout(d > 0), the
+// returned Delivery's DeadlineAt is set to `now + d`; Sweep moves
+// expired deliveries back to pending with an incremented
+// DeliveryCount. Without a visibility timeout the delivery stays in
+// flight until explicit Ack or Nack.
 func (m *Manager) Consume(ctx context.Context, name, consumer string) (*Delivery, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -135,6 +191,9 @@ func (m *Manager) Consume(ctx context.Context, name, consumer string) (*Delivery
 		Consumer:      consumer,
 		Record:        head.record,
 		DeliveryCount: head.deliveries + 1,
+	}
+	if q.visibilityTimeout > 0 {
+		d.DeadlineAt = m.now().Add(q.visibilityTimeout)
 	}
 	q.inflight[id] = d
 	return d, nil
@@ -181,4 +240,52 @@ func (m *Manager) Nack(ctx context.Context, id DeliveryID) error {
 		return nil
 	}
 	return fmt.Errorf("%w: id=%d", ErrDeliveryNotFound, id)
+}
+
+// Sweep reclaims every inflight delivery whose DeadlineAt has passed
+// the current clock, re-queuing it at the HEAD of pending with the
+// delivery count preserved so a subsequent Consume reports
+// DeliveryCount+1. Returns the number of deliveries reclaimed.
+//
+// Intended to be driven by Serve's internal ticker in production, but
+// also callable directly by tests that want deterministic timeout
+// behavior with an injected fake clock.
+func (m *Manager) Sweep() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	now := m.now()
+	reclaimed := 0
+	for _, q := range m.queues {
+		for id, d := range q.inflight {
+			if d.DeadlineAt.IsZero() || !d.DeadlineAt.Before(now) {
+				continue
+			}
+			delete(q.inflight, id)
+			q.pending = append([]pendingRec{{record: d.Record, deliveries: d.DeliveryCount}}, q.pending...)
+			reclaimed++
+		}
+	}
+	return reclaimed
+}
+
+// Serve runs the visibility-timeout sweep on a background goroutine at
+// the supplied interval until ctx is cancelled. Callers that do not
+// need background sweeping (tests, or deployments that drive Sweep
+// manually) may skip Serve entirely.
+//
+// The interval is a trade-off: smaller means reclaimed deliveries are
+// returned to pending faster, at the cost of more wake-ups. A typical
+// production choice is `visibilityTimeout / 10` so a message whose
+// deadline passes is reclaimed within 10% of the timeout window.
+func (m *Manager) Serve(ctx context.Context, interval time.Duration) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			m.Sweep()
+		}
+	}
 }

@@ -5,11 +5,30 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/jedi-knights/holocron/broker/internal/queue"
 	"github.com/jedi-knights/holocron/proto"
 )
+
+// fakeClock is a monotonic clock injected via queue.WithClock so
+// visibility-timeout tests can observe expiry deterministically
+// without sleeping. Thread-safe — Advance races with Now() reads
+// from the Manager's sweep goroutines (if any).
+type fakeClock struct {
+	nanos atomic.Int64
+}
+
+func newFakeClock(start time.Time) *fakeClock {
+	c := &fakeClock{}
+	c.nanos.Store(start.UnixNano())
+	return c
+}
+
+func (c *fakeClock) Now() time.Time          { return time.Unix(0, c.nanos.Load()) }
+func (c *fakeClock) Advance(d time.Duration) { c.nanos.Add(int64(d)) }
 
 // TestManager_PublishConsumeAck_RemovesMessage is the slice-1 acceptance
 // test: a message that is published, consumed, and acked does not
@@ -296,5 +315,292 @@ func TestManager_Ack_UnknownDelivery_ReturnsErrDeliveryNotFound(t *testing.T) {
 	// Assert
 	if !errors.Is(err, queue.ErrDeliveryNotFound) {
 		t.Errorf("got %v, want wrapping ErrDeliveryNotFound", err)
+	}
+}
+
+// TestManager_Consume_SetsDeadlineWhenVisibilityConfigured verifies a
+// queue created with WithVisibilityTimeout stamps DeadlineAt on each
+// delivery, computed from the Manager's injected clock + the configured
+// timeout. Covers the "consume stamps a deadline" half of slice 2.
+func TestManager_Consume_SetsDeadlineWhenVisibilityConfigured(t *testing.T) {
+	// Arrange
+	ctx := context.Background()
+	start := time.Unix(1_700_000_000, 0)
+	clock := newFakeClock(start)
+	m := queue.NewManager(queue.WithClock(clock.Now))
+	if err := m.CreateQueue("vt", queue.WithVisibilityTimeout(30*time.Second)); err != nil {
+		t.Fatalf("CreateQueue: %v", err)
+	}
+	if err := m.Publish(ctx, "vt", proto.Record{Value: []byte("x")}); err != nil {
+		t.Fatalf("Publish: %v", err)
+	}
+
+	// Act
+	d, err := m.Consume(ctx, "vt", "c")
+
+	// Assert
+	if err != nil || d == nil {
+		t.Fatalf("Consume: d=%v err=%v", d, err)
+	}
+	want := start.Add(30 * time.Second)
+	if !d.DeadlineAt.Equal(want) {
+		t.Errorf("DeadlineAt: got %v, want %v", d.DeadlineAt, want)
+	}
+}
+
+// TestManager_Consume_NoDeadlineWithoutVisibilityTimeout confirms the
+// zero-value DeadlineAt semantic — queues without a visibility timeout
+// don't participate in Sweep-driven redelivery.
+func TestManager_Consume_NoDeadlineWithoutVisibilityTimeout(t *testing.T) {
+	// Arrange
+	ctx := context.Background()
+	m := queue.NewManager(queue.WithClock(newFakeClock(time.Unix(1_700_000_000, 0)).Now))
+	if err := m.CreateQueue("plain"); err != nil {
+		t.Fatalf("CreateQueue: %v", err)
+	}
+	if err := m.Publish(ctx, "plain", proto.Record{Value: []byte("x")}); err != nil {
+		t.Fatalf("Publish: %v", err)
+	}
+
+	// Act
+	d, err := m.Consume(ctx, "plain", "c")
+
+	// Assert
+	if err != nil || d == nil {
+		t.Fatalf("Consume: d=%v err=%v", d, err)
+	}
+	if !d.DeadlineAt.IsZero() {
+		t.Errorf("DeadlineAt: got %v, want zero value", d.DeadlineAt)
+	}
+}
+
+// TestManager_Sweep_RedeliversExpiredInflight proves the core slice-2
+// invariant: a delivery whose DeadlineAt has passed becomes available
+// for redelivery on the next Consume, with DeliveryCount+1. Property 7
+// (visibility) + Property 8 (redelivery bound) partial coverage from
+// docs/multimodel/testing-strategy.md.
+func TestManager_Sweep_RedeliversExpiredInflight(t *testing.T) {
+	// Arrange
+	ctx := context.Background()
+	clock := newFakeClock(time.Unix(1_700_000_000, 0))
+	m := queue.NewManager(queue.WithClock(clock.Now))
+	if err := m.CreateQueue("vt", queue.WithVisibilityTimeout(30*time.Second)); err != nil {
+		t.Fatalf("CreateQueue: %v", err)
+	}
+	if err := m.Publish(ctx, "vt", proto.Record{Value: []byte("retry-me")}); err != nil {
+		t.Fatalf("Publish: %v", err)
+	}
+	d1, err := m.Consume(ctx, "vt", "c")
+	if err != nil || d1 == nil {
+		t.Fatalf("Consume 1: d=%v err=%v", d1, err)
+	}
+	if got, want := d1.DeliveryCount, int32(1); got != want {
+		t.Fatalf("Consume 1 DeliveryCount: got %d, want %d", got, want)
+	}
+
+	// Act — advance past the deadline, Sweep, re-Consume.
+	clock.Advance(31 * time.Second)
+	reclaimed := m.Sweep()
+	d2, err := m.Consume(ctx, "vt", "c")
+
+	// Assert
+	if reclaimed != 1 {
+		t.Errorf("Sweep: reclaimed=%d, want 1", reclaimed)
+	}
+	if err != nil || d2 == nil {
+		t.Fatalf("Consume 2: d=%v err=%v", d2, err)
+	}
+	if got, want := string(d2.Record.Value), "retry-me"; got != want {
+		t.Errorf("Record.Value: got %q, want %q", got, want)
+	}
+	if got, want := d2.DeliveryCount, int32(2); got != want {
+		t.Errorf("DeliveryCount: got %d, want %d", got, want)
+	}
+	// And the first delivery's ID is now gone from inflight — a late
+	// Ack must surface ErrDeliveryNotFound rather than silently
+	// completing the wrong delivery.
+	if err := m.Ack(ctx, d1.ID); !errors.Is(err, queue.ErrDeliveryNotFound) {
+		t.Errorf("late Ack of reclaimed delivery: got %v, want wrapping ErrDeliveryNotFound", err)
+	}
+}
+
+// TestManager_Sweep_IgnoresNotYetExpired is the symmetric check: if the
+// clock has not passed DeadlineAt, Sweep must be a no-op and the
+// delivery stays in flight.
+func TestManager_Sweep_IgnoresNotYetExpired(t *testing.T) {
+	// Arrange
+	ctx := context.Background()
+	clock := newFakeClock(time.Unix(1_700_000_000, 0))
+	m := queue.NewManager(queue.WithClock(clock.Now))
+	if err := m.CreateQueue("vt", queue.WithVisibilityTimeout(30*time.Second)); err != nil {
+		t.Fatalf("CreateQueue: %v", err)
+	}
+	if err := m.Publish(ctx, "vt", proto.Record{Value: []byte("x")}); err != nil {
+		t.Fatalf("Publish: %v", err)
+	}
+	d, err := m.Consume(ctx, "vt", "c")
+	if err != nil || d == nil {
+		t.Fatalf("Consume: d=%v err=%v", d, err)
+	}
+
+	// Act — advance a short time, within the timeout window.
+	clock.Advance(5 * time.Second)
+	reclaimed := m.Sweep()
+
+	// Assert — nothing reclaimed; the original delivery is still in
+	// flight and Ack succeeds.
+	if reclaimed != 0 {
+		t.Errorf("Sweep: reclaimed=%d, want 0", reclaimed)
+	}
+	if err := m.Ack(ctx, d.ID); err != nil {
+		t.Errorf("Ack within timeout window: %v", err)
+	}
+}
+
+// TestManager_Sweep_AckBeforeTimeout_NoRedelivery proves Property 7's
+// safety side: between Consume and Ack, no other consumer sees the
+// in-flight message. After Ack, subsequent Sweeps are no-ops because
+// the delivery is no longer in the inflight table.
+func TestManager_Sweep_AckBeforeTimeout_NoRedelivery(t *testing.T) {
+	// Arrange
+	ctx := context.Background()
+	clock := newFakeClock(time.Unix(1_700_000_000, 0))
+	m := queue.NewManager(queue.WithClock(clock.Now))
+	if err := m.CreateQueue("vt", queue.WithVisibilityTimeout(30*time.Second)); err != nil {
+		t.Fatalf("CreateQueue: %v", err)
+	}
+	if err := m.Publish(ctx, "vt", proto.Record{Value: []byte("done")}); err != nil {
+		t.Fatalf("Publish: %v", err)
+	}
+	d, err := m.Consume(ctx, "vt", "c")
+	if err != nil || d == nil {
+		t.Fatalf("Consume: d=%v err=%v", d, err)
+	}
+
+	// Act — Ack within the timeout, then advance past the original deadline.
+	if err := m.Ack(ctx, d.ID); err != nil {
+		t.Fatalf("Ack: %v", err)
+	}
+	clock.Advance(60 * time.Second)
+	reclaimed := m.Sweep()
+	d2, err := m.Consume(ctx, "vt", "c")
+
+	// Assert — nothing was reclaimed, and Consume finds nothing.
+	if reclaimed != 0 {
+		t.Errorf("Sweep after Ack: reclaimed=%d, want 0", reclaimed)
+	}
+	if err != nil {
+		t.Fatalf("second Consume: %v", err)
+	}
+	if d2 != nil {
+		t.Errorf("Consume after Ack: got %+v, want nil", d2)
+	}
+}
+
+// TestManager_Sweep_MultipleExpired_ReclaimsAll verifies Sweep is
+// not O(1) in effect — several expired deliveries all come back on a
+// single Sweep call.
+func TestManager_Sweep_MultipleExpired_ReclaimsAll(t *testing.T) {
+	// Arrange
+	ctx := context.Background()
+	clock := newFakeClock(time.Unix(1_700_000_000, 0))
+	m := queue.NewManager(queue.WithClock(clock.Now))
+	if err := m.CreateQueue("vt", queue.WithVisibilityTimeout(30*time.Second)); err != nil {
+		t.Fatalf("CreateQueue: %v", err)
+	}
+	const n = 5
+	for i := 0; i < n; i++ {
+		if err := m.Publish(ctx, "vt", proto.Record{Value: []byte{byte(i)}}); err != nil {
+			t.Fatalf("Publish %d: %v", i, err)
+		}
+	}
+	// Consume them all so they are inflight.
+	ids := make([]queue.DeliveryID, 0, n)
+	for i := 0; i < n; i++ {
+		d, err := m.Consume(ctx, "vt", "c")
+		if err != nil || d == nil {
+			t.Fatalf("Consume %d: d=%v err=%v", i, d, err)
+		}
+		ids = append(ids, d.ID)
+	}
+
+	// Act
+	clock.Advance(31 * time.Second)
+	reclaimed := m.Sweep()
+
+	// Assert — all five are back in pending.
+	if reclaimed != n {
+		t.Errorf("Sweep: reclaimed=%d, want %d", reclaimed, n)
+	}
+	for i := 0; i < n; i++ {
+		d, err := m.Consume(ctx, "vt", "c")
+		if err != nil || d == nil {
+			t.Fatalf("re-Consume %d: d=%v err=%v", i, d, err)
+		}
+		if got, want := d.DeliveryCount, int32(2); got != want {
+			t.Errorf("re-Consume %d DeliveryCount: got %d, want %d", i, got, want)
+		}
+	}
+	// And every original ID is unknown now.
+	for _, id := range ids {
+		if err := m.Ack(ctx, id); !errors.Is(err, queue.ErrDeliveryNotFound) {
+			t.Errorf("stale Ack of id=%d: got %v, want wrapping ErrDeliveryNotFound", id, err)
+		}
+	}
+}
+
+// TestManager_Serve_SweepsPeriodically starts Serve on a background
+// goroutine and verifies it reclaims an expired delivery without the
+// test having to call Sweep itself. Uses a small real-time interval
+// since Serve ticks against the wall clock; the fake clock still
+// drives DeadlineAt vs. Sweep's `now` comparison.
+func TestManager_Serve_SweepsPeriodically(t *testing.T) {
+	// Arrange
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	clock := newFakeClock(time.Unix(1_700_000_000, 0))
+	m := queue.NewManager(queue.WithClock(clock.Now))
+	if err := m.CreateQueue("vt", queue.WithVisibilityTimeout(30*time.Second)); err != nil {
+		t.Fatalf("CreateQueue: %v", err)
+	}
+	if err := m.Publish(ctx, "vt", proto.Record{Value: []byte("async")}); err != nil {
+		t.Fatalf("Publish: %v", err)
+	}
+	d, err := m.Consume(ctx, "vt", "c")
+	if err != nil || d == nil {
+		t.Fatalf("Consume: d=%v err=%v", d, err)
+	}
+
+	// Act — launch Serve with a short real interval, advance the fake
+	// clock past the deadline, and poll for Serve to reclaim it.
+	done := make(chan struct{})
+	go func() {
+		m.Serve(ctx, 5*time.Millisecond)
+		close(done)
+	}()
+	clock.Advance(31 * time.Second)
+
+	// Assert — a re-Consume within a bounded wait finds the redelivered
+	// message. The deadline is generous (1 s) so a slow CI runner does
+	// not false-fail.
+	deadline := time.Now().Add(1 * time.Second)
+	var d2 *queue.Delivery
+	for time.Now().Before(deadline) {
+		d2, err = m.Consume(ctx, "vt", "c")
+		if err != nil {
+			t.Fatalf("re-Consume: %v", err)
+		}
+		if d2 != nil {
+			break
+		}
+		time.Sleep(1 * time.Millisecond)
+	}
+	cancel()
+	<-done
+	if d2 == nil {
+		t.Fatal("Serve did not reclaim expired delivery within 1s")
+	}
+	if got, want := d2.DeliveryCount, int32(2); got != want {
+		t.Errorf("DeliveryCount: got %d, want %d", got, want)
 	}
 }
