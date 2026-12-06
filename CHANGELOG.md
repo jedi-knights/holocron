@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.66.0 (2026-12-06)
+
+### Features
+
+- **broker/mqtt,embed,holocrond:** TLS for the MQTT listener — slice 9 of M4 (#134) (ffbe547)
+
 ## 0.65.0 (2026-12-06)
 
 ### Features
