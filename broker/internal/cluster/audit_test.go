@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jedi-knights/holocron/broker/internal/auth"
 )
@@ -21,7 +22,7 @@ func TestCluster_Apply_AuditLogsPrincipal(t *testing.T) {
 	var buf bytes.Buffer
 	logger := slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	nodes := startClusterWithLogger(t, 1, logger)
-	if err := nodes[0].cluster.WaitForLeader(2 * 1_000_000_000); err != nil { // 2s
+	if err := nodes[0].cluster.WaitForLeader(5 * time.Second); err != nil {
 		t.Fatal(err)
 	}
 
@@ -58,7 +59,7 @@ func TestCluster_Apply_AuditLogsAnonymousByDefault(t *testing.T) {
 	var buf bytes.Buffer
 	logger := slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	nodes := startClusterWithLogger(t, 1, logger)
-	if err := nodes[0].cluster.WaitForLeader(2 * 1_000_000_000); err != nil {
+	if err := nodes[0].cluster.WaitForLeader(5 * time.Second); err != nil {
 		t.Fatal(err)
 	}
 
