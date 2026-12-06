@@ -981,3 +981,141 @@ func TestListener_Will_DroppedOnCleanDisconnect(t *testing.T) {
 		t.Errorf("clean DISCONNECT still fired Will; got byte 0x%02x", buf[0])
 	}
 }
+
+// encodeConnectEmptyClientID builds a CONNECT with a zero-length
+// ClientID. CleanStart is forced true because Section 3.1.3.1
+// requires it when the ClientID is empty.
+func encodeConnectEmptyClientID(t *testing.T) []byte {
+	t.Helper()
+	body := appendUTF8(nil, "MQTT")
+	body = append(body, 5)
+	body = append(body, 0x02)     // CleanStart=1
+	body = appendUint16(body, 30) // keep-alive
+	body = appendVarint(body, 0)  // no properties
+	body = appendUTF8(body, "")   // empty ClientID
+	packet := []byte{byte(mqtt.PacketConnect) << 4}
+	packet = appendVarint(packet, uint32(len(body)))
+	return append(packet, body...)
+}
+
+// TestListener_ServerAssignedClientID is the slice-11 acceptance:
+// a CONNECT with empty ClientID + CleanStart=1 succeeds, and the
+// CONNACK carries an Assigned Client Identifier property.
+func TestListener_ServerAssignedClientID(t *testing.T) {
+	// Arrange
+	addr, _, _, cleanup := newTestListenerWithRouter(t)
+	defer cleanup()
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer conn.Close()
+
+	// Act
+	if _, err := conn.Write(encodeConnectEmptyClientID(t)); err != nil {
+		t.Fatalf("CONNECT: %v", err)
+	}
+	connack := readPacket(t, conn)
+
+	// Assert — CONNACK Success + AssignedClientIdentifier property.
+	if connack.Type != mqtt.PacketConnack {
+		t.Fatalf("response: got %v, want CONNACK", connack.Type)
+	}
+	if connack.Body[1] != 0x00 {
+		t.Fatalf("reason: got 0x%02x, want Success", connack.Body[1])
+	}
+	// Variable header: flags + reason + property length (varint) +
+	// properties. Walk the property block looking for
+	// propAssignedClientIdentifier (0x12).
+	propLen, hdrLen, err := decodeVarintTest(connack.Body[2:])
+	if err != nil {
+		t.Fatalf("property length: %v", err)
+	}
+	props := connack.Body[2+hdrLen : 2+hdrLen+int(propLen)]
+	foundID := ""
+	for i := 0; i < len(props); {
+		id := props[i]
+		i++
+		switch id {
+		case 0x12: // Assigned Client Identifier (UTF-8 string)
+			if i+2 > len(props) {
+				t.Fatalf("truncated assigned-cid length")
+			}
+			n := int(props[i])<<8 | int(props[i+1])
+			i += 2
+			if i+n > len(props) {
+				t.Fatalf("truncated assigned-cid body")
+			}
+			foundID = string(props[i : i+n])
+			i += n
+		case 0x24, 0x25: // MaximumQoS, RetainAvailable (byte each)
+			i++
+		default:
+			t.Fatalf("unexpected property 0x%02x at offset %d", id, i-1)
+		}
+	}
+	if foundID == "" {
+		t.Error("CONNACK did not carry Assigned Client Identifier property")
+	}
+	if len(foundID) < 10 {
+		t.Errorf("assigned id too short: %q", foundID)
+	}
+}
+
+// TestListener_EmptyClientID_NoCleanStart_Rejected guards the
+// Section 3.1.3.1 rule: empty ClientID is legal only when
+// CleanStart=1. CleanStart=0 with no ClientID must be rejected
+// (there is no session to resume).
+func TestListener_EmptyClientID_NoCleanStart_Rejected(t *testing.T) {
+	// Arrange
+	addr, _, _, cleanup := newTestListenerWithRouter(t)
+	defer cleanup()
+	conn, _ := net.Dial("tcp", addr)
+	defer conn.Close()
+
+	body := appendUTF8(nil, "MQTT")
+	body = append(body, 5)
+	body = append(body, 0x00) // CleanStart=0
+	body = appendUint16(body, 30)
+	body = appendVarint(body, 0)
+	body = appendUTF8(body, "") // empty ClientID
+	packet := []byte{byte(mqtt.PacketConnect) << 4}
+	packet = appendVarint(packet, uint32(len(body)))
+	packet = append(packet, body...)
+	if _, err := conn.Write(packet); err != nil {
+		t.Fatalf("CONNECT: %v", err)
+	}
+
+	// Act
+	connack := readPacket(t, conn)
+
+	// Assert
+	if mqtt.ReasonCode(connack.Body[1]) != mqtt.ReasonClientIdentifierNotValid {
+		t.Errorf("reason: got 0x%02x, want 0x85", connack.Body[1])
+	}
+}
+
+// decodeVarintTest reads the 1-4 byte variable byte integer from
+// b and returns (value, consumed). Test-local mirror of the
+// production helper so tests do not depend on internal APIs.
+func decodeVarintTest(b []byte) (uint32, int, error) {
+	var value uint32
+	var multiplier uint32 = 1
+	for i := 0; i < 4 && i < len(b); i++ {
+		d := b[i]
+		value += uint32(d&0x7F) * multiplier
+		if d&0x80 == 0 {
+			return value, i + 1, nil
+		}
+		multiplier <<= 7
+	}
+	return 0, 0, errorsNew("truncated varint")
+}
+
+// errorsNew is a shim so decodeVarintTest can return an error
+// without needing to import "errors" at the top of the file.
+func errorsNew(s string) error { return &stringError{s: s} }
+
+type stringError struct{ s string }
+
+func (e *stringError) Error() string { return e.s }
