@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.41.0 (2026-12-06)
+
+### Features
+
+- **broker/queue:** visibility timeout + Sweep redelivery — slice 2 of M1 (#107) (60a7a8f)
+
 ## 0.40.0 (2026-12-06)
 
 ### Features
