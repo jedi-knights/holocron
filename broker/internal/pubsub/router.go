@@ -22,6 +22,15 @@ type Subscription struct {
 	ID      uint64
 	Filter  string
 	handler Handler
+
+	// shared is true when Filter begins with "$share/{group}/" —
+	// MQTT 5.0 Section 4.8.2's shared-subscription format. The
+	// subscription is stored in a separate per-group set outside
+	// the main trie; each matching publish delivers to exactly
+	// one group member (round-robin).
+	shared       bool
+	sharedGroup  string
+	sharedFilter string // actual filter minus the "$share/{group}/" prefix
 }
 
 // Sentinel errors a caller can test via errors.Is.
@@ -63,6 +72,29 @@ type Router struct {
 	// lock to avoid a lost-retain race where a Publish between
 	// Subscribe's register + replay would double-deliver.
 	retained map[string][]byte
+
+	// sharedGroups holds MQTT 5.0 Section 4.8.2 shared
+	// subscriptions keyed by "{group}\x00{filter}". Each publish
+	// that matches a group's filter picks exactly one of the
+	// group's subscribers (round-robin) — load-balancing
+	// semantics identical to a queue with multiple consumers.
+	sharedGroups map[string]*sharedGroup
+}
+
+// sharedGroup owns one MQTT shared-subscription group: the list of
+// subscribers in the group plus a monotonic cursor that drives the
+// round-robin picker. Section 4.8.2 does not mandate round-robin
+// explicitly but requires each message to land on "one and only one"
+// subscriber in the group; round-robin is the simplest fair policy.
+//
+// cursor is atomic because non-retain publishes hold only the
+// Router's RLock — the group's subs slice is read-only under the
+// RLock, but the cursor must be mutable without promotion.
+type sharedGroup struct {
+	group  string
+	filter string
+	subs   []*Subscription
+	cursor atomic.Uint64
 }
 
 // node is one level of the subject tree. children[name] descends to
@@ -83,9 +115,39 @@ type node struct {
 // NewRouter constructs an empty Router.
 func NewRouter() *Router {
 	return &Router{
-		root:     &node{children: map[string]*node{}},
-		retained: make(map[string][]byte),
+		root:         &node{children: map[string]*node{}},
+		retained:     make(map[string][]byte),
+		sharedGroups: make(map[string]*sharedGroup),
 	}
+}
+
+// sharedPrefix is the fixed "$share/" prefix MQTT 5.0 Section 4.8.2
+// uses to tag shared-subscription filters.
+const sharedPrefix = "$share/"
+
+// parseSharedFilter splits "$share/{group}/{filter}" into its two
+// components. Returns ok=false for any filter that does not start
+// with $share/, an empty group, a group containing wildcards, or
+// an empty actual filter.
+func parseSharedFilter(filter string) (group, actual string, ok bool) {
+	if !strings.HasPrefix(filter, sharedPrefix) {
+		return "", "", false
+	}
+	rest := filter[len(sharedPrefix):]
+	slash := strings.IndexByte(rest, '/')
+	if slash <= 0 || slash == len(rest)-1 {
+		return "", "", false
+	}
+	g := rest[:slash]
+	a := rest[slash+1:]
+	if strings.ContainsAny(g, "+#") {
+		return "", "", false
+	}
+	return g, a, true
+}
+
+func sharedGroupKey(group, filter string) string {
+	return group + "\x00" + filter
 }
 
 // Subscribe registers handler against filter. Returns the
@@ -99,6 +161,46 @@ func NewRouter() *Router {
 // Subscribe returns. The replay runs under the router's write lock
 // so a concurrent Publish cannot interleave a duplicate delivery.
 func (r *Router) Subscribe(filter string, handler Handler) (*Subscription, error) {
+	// Shared subscriptions carry an extra "$share/{group}/" prefix
+	// in front of an otherwise-normal filter (MQTT Section 4.8.2).
+	// Parse the prefix off, validate the inner filter via the same
+	// path normal subscriptions use, and register the subscription
+	// in the shared-groups map instead of the main trie. Any filter
+	// that starts with "$share/" but does not parse cleanly is a
+	// malformed shared subscription — not a legal plain filter that
+	// happens to begin with $share.
+	if strings.HasPrefix(filter, sharedPrefix) {
+		group, actual, ok := parseSharedFilter(filter)
+		if !ok {
+			return nil, fmt.Errorf("%w: malformed shared filter %q", ErrInvalidFilter, filter)
+		}
+		if err := validateFilter(actual); err != nil {
+			return nil, err
+		}
+		s := &Subscription{
+			ID:           r.nextID.Add(1),
+			Filter:       filter,
+			handler:      handler,
+			shared:       true,
+			sharedGroup:  group,
+			sharedFilter: actual,
+		}
+		key := sharedGroupKey(group, actual)
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		g, ok := r.sharedGroups[key]
+		if !ok {
+			g = &sharedGroup{group: group, filter: actual}
+			r.sharedGroups[key] = g
+		}
+		g.subs = append(g.subs, s)
+		// Note: retained-message replay is deliberately skipped for
+		// shared subscriptions. Section 4.8.2 is silent on retained
+		// semantics within a group; replay-once-per-group would race
+		// with the round-robin picker across existing group members
+		// and the simplest correct behavior is to skip it entirely.
+		return s, nil
+	}
 	if err := validateFilter(filter); err != nil {
 		return nil, err
 	}
@@ -164,6 +266,22 @@ func (r *Router) replayRetainedLocked(filter string, handler Handler) {
 func (r *Router) Unsubscribe(s *Subscription) error {
 	if s == nil {
 		return ErrUnknownSubscription
+	}
+	if s.shared {
+		key := sharedGroupKey(s.sharedGroup, s.sharedFilter)
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		g, ok := r.sharedGroups[key]
+		if !ok {
+			return ErrUnknownSubscription
+		}
+		if !removeSub(&g.subs, s.ID) {
+			return ErrUnknownSubscription
+		}
+		if len(g.subs) == 0 {
+			delete(r.sharedGroups, key)
+		}
+		return nil
 	}
 	levels := strings.Split(s.Filter, "/")
 	r.mu.Lock()
@@ -261,6 +379,25 @@ func (r *Router) publish(topic string, payload []byte, retain bool) (int, error)
 	}
 	var count int
 	r.walkLocked(r.root, levels, 0, topic, payload, &count, startsWithDollar(topic))
+	// Shared subscriptions sit outside the main trie: iterate each
+	// active group, test the group's filter against this topic, and
+	// round-robin a single delivery when it matches. The group
+	// cursor is incremented even when the pick is identical (empty
+	// group was impossible — Unsubscribe deletes empty groups). The
+	// cursor is guarded by r.mu like every other field; we already
+	// hold either the read or write lock here.
+	for _, g := range r.sharedGroups {
+		if len(g.subs) == 0 {
+			continue
+		}
+		if !topicMatchesFilter(topic, g.filter) {
+			continue
+		}
+		n := g.cursor.Add(1) - 1
+		pick := g.subs[int(n%uint64(len(g.subs)))]
+		pick.handler(topic, payload)
+		count++
+	}
 	return count, nil
 }
 

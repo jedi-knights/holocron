@@ -578,3 +578,134 @@ func TestRouter_PublishRetained_DollarTopicsExcludedFromWildcard(t *testing.T) {
 		t.Errorf("retained to # subscriber: got %v, want [public/ping]", got)
 	}
 }
+
+// TestRouter_SharedSubscription_RoundRobin is the slice-7 acceptance
+// for MQTT 5.0 Section 4.8.2's shared-subscription semantics: two
+// subscribers in the same group load-balance incoming messages, with
+// each message landing on exactly one of them (round-robin).
+func TestRouter_SharedSubscription_RoundRobin(t *testing.T) {
+	// Arrange
+	r := pubsub.NewRouter()
+	var aCount, bCount int32
+	_, err := r.Subscribe("$share/g1/orders/#", func(topic string, payload []byte) {
+		atomic.AddInt32(&aCount, 1)
+	})
+	if err != nil {
+		t.Fatalf("Subscribe A: %v", err)
+	}
+	_, err = r.Subscribe("$share/g1/orders/#", func(topic string, payload []byte) {
+		atomic.AddInt32(&bCount, 1)
+	})
+	if err != nil {
+		t.Fatalf("Subscribe B: %v", err)
+	}
+
+	// Act — publish 4 messages.
+	for i := 0; i < 4; i++ {
+		if _, err := r.Publish("orders/new", []byte{byte(i)}); err != nil {
+			t.Fatalf("Publish %d: %v", i, err)
+		}
+	}
+
+	// Assert — each subscriber received exactly 2 (round-robin).
+	a := atomic.LoadInt32(&aCount)
+	b := atomic.LoadInt32(&bCount)
+	if a+b != 4 {
+		t.Errorf("total deliveries: got %d, want 4 (shared delivery to one per message)", a+b)
+	}
+	if a != 2 || b != 2 {
+		t.Errorf("round-robin split: got (A=%d, B=%d), want (2, 2)", a, b)
+	}
+}
+
+// TestRouter_SharedSubscription_SeparateGroupsEachReceive confirms
+// cross-group fan-out: two distinct shared groups each receive every
+// matching publish (one message per group).
+func TestRouter_SharedSubscription_SeparateGroupsEachReceive(t *testing.T) {
+	// Arrange
+	r := pubsub.NewRouter()
+	var g1, g2 int32
+	_, _ = r.Subscribe("$share/g1/t", func(string, []byte) { atomic.AddInt32(&g1, 1) })
+	_, _ = r.Subscribe("$share/g2/t", func(string, []byte) { atomic.AddInt32(&g2, 1) })
+
+	// Act
+	_, _ = r.Publish("t", []byte("x"))
+	_, _ = r.Publish("t", []byte("y"))
+
+	// Assert — each group received both messages.
+	if got := atomic.LoadInt32(&g1); got != 2 {
+		t.Errorf("g1: got %d, want 2", got)
+	}
+	if got := atomic.LoadInt32(&g2); got != 2 {
+		t.Errorf("g2: got %d, want 2", got)
+	}
+}
+
+// TestRouter_SharedAndRegular_CoexistOnSameTopic proves shared and
+// regular subscriptions are additive — a regular subscriber on
+// "orders/#" plus a shared subscriber on "$share/g/orders/#" both
+// receive every matching publish exactly once.
+func TestRouter_SharedAndRegular_CoexistOnSameTopic(t *testing.T) {
+	// Arrange
+	r := pubsub.NewRouter()
+	var reg, sh int32
+	_, _ = r.Subscribe("orders/#", func(string, []byte) { atomic.AddInt32(&reg, 1) })
+	_, _ = r.Subscribe("$share/g/orders/#", func(string, []byte) { atomic.AddInt32(&sh, 1) })
+
+	// Act
+	_, _ = r.Publish("orders/42", []byte("x"))
+	_, _ = r.Publish("orders/43", []byte("y"))
+
+	// Assert
+	if got := atomic.LoadInt32(&reg); got != 2 {
+		t.Errorf("regular subscriber: got %d, want 2", got)
+	}
+	if got := atomic.LoadInt32(&sh); got != 2 {
+		t.Errorf("shared subscriber: got %d, want 2 (sole group member)", got)
+	}
+}
+
+// TestRouter_SharedSubscription_Unsubscribe_StopsDelivery verifies
+// Unsubscribe from a shared group removes just that subscriber —
+// remaining group members continue to receive the full round-robin.
+func TestRouter_SharedSubscription_Unsubscribe_StopsDelivery(t *testing.T) {
+	// Arrange
+	r := pubsub.NewRouter()
+	var aCount, bCount int32
+	subA, _ := r.Subscribe("$share/g/x", func(string, []byte) { atomic.AddInt32(&aCount, 1) })
+	_, _ = r.Subscribe("$share/g/x", func(string, []byte) { atomic.AddInt32(&bCount, 1) })
+
+	// Act — unsubscribe A, then publish twice.
+	if err := r.Unsubscribe(subA); err != nil {
+		t.Fatalf("Unsubscribe: %v", err)
+	}
+	_, _ = r.Publish("x", []byte("1"))
+	_, _ = r.Publish("x", []byte("2"))
+
+	// Assert — B took both; A got none.
+	if got := atomic.LoadInt32(&aCount); got != 0 {
+		t.Errorf("A after Unsubscribe: got %d, want 0", got)
+	}
+	if got := atomic.LoadInt32(&bCount); got != 2 {
+		t.Errorf("B after A Unsubscribe: got %d, want 2", got)
+	}
+}
+
+// TestRouter_SharedSubscription_MalformedFilter_Rejected confirms
+// the parser's edge cases: "$share/" with no group, missing filter,
+// or a wildcard in the group name all surface ErrInvalidFilter.
+func TestRouter_SharedSubscription_MalformedFilter_Rejected(t *testing.T) {
+	r := pubsub.NewRouter()
+	cases := []string{
+		"$share//filter",      // empty group
+		"$share/group",        // no filter suffix
+		"$share/group/",       // empty filter suffix
+		"$share/+/filter",     // wildcard in group
+		"$share/#/filter",     // wildcard in group
+	}
+	for _, f := range cases {
+		if _, err := r.Subscribe(f, func(string, []byte) {}); err == nil {
+			t.Errorf("Subscribe(%q): got nil, want error", f)
+		}
+	}
+}
