@@ -173,6 +173,87 @@ func buildExamples() []example {
 				"PartitionCount": 8,
 			},
 		},
+		{
+			name:  "FetchResponse",
+			about: "Two records on topic \"events\", codec=None. Each record is framed with a 4-byte length prefix and a trailing CRC32C.",
+			bytes: proto.FetchResponse{
+				Codec: proto.CodecNone,
+				Records: []proto.Record{
+					{Offset: 100, Timestamp: 1700000000000, Key: []byte("k1"), Value: []byte("v1")},
+					{Offset: 101, Timestamp: 1700000001000, Key: []byte("k2"), Value: []byte("v2")},
+				},
+			}.Encode(),
+			fields: map[string]any{
+				"Codec": int(proto.CodecNone),
+				"Records": []any{
+					map[string]any{
+						"Offset":     100,
+						"Timestamp":  1700000000000,
+						"Key_b64":    base64.StdEncoding.EncodeToString([]byte("k1")),
+						"Value_b64":  base64.StdEncoding.EncodeToString([]byte("v1")),
+						"HeaderKeys": []any{},
+					},
+					map[string]any{
+						"Offset":     101,
+						"Timestamp":  1700000001000,
+						"Key_b64":    base64.StdEncoding.EncodeToString([]byte("k2")),
+						"Value_b64":  base64.StdEncoding.EncodeToString([]byte("v2")),
+						"HeaderKeys": []any{},
+					},
+				},
+			},
+		},
+		{
+			name:  "ProduceBatchRequest",
+			about: "Append three inline records to topic \"events\", partition 0, codec=None. Records are inline (no framing / no CRC) — the CRC framing only applies on the Fetch response side.",
+			bytes: proto.ProduceBatchRequest{
+				Topic:     "events",
+				Partition: 0,
+				Codec:     proto.CodecNone,
+				Records: []proto.Record{
+					{Key: []byte("a"), Value: []byte("1")},
+					{Key: []byte("b"), Value: []byte("2")},
+					{Key: []byte("c"), Value: []byte("3")},
+				},
+			}.Encode(),
+			fields: map[string]any{
+				"Topic":     "events",
+				"Partition": 0,
+				"Codec":     int(proto.CodecNone),
+				"Records": []any{
+					map[string]any{
+						"Offset":     0,
+						"Timestamp":  0,
+						"Key_b64":    base64.StdEncoding.EncodeToString([]byte("a")),
+						"Value_b64":  base64.StdEncoding.EncodeToString([]byte("1")),
+						"HeaderKeys": []any{},
+					},
+					map[string]any{
+						"Offset":     0,
+						"Timestamp":  0,
+						"Key_b64":    base64.StdEncoding.EncodeToString([]byte("b")),
+						"Value_b64":  base64.StdEncoding.EncodeToString([]byte("2")),
+						"HeaderKeys": []any{},
+					},
+					map[string]any{
+						"Offset":     0,
+						"Timestamp":  0,
+						"Key_b64":    base64.StdEncoding.EncodeToString([]byte("c")),
+						"Value_b64":  base64.StdEncoding.EncodeToString([]byte("3")),
+						"HeaderKeys": []any{},
+					},
+				},
+			},
+		},
+		{
+			name:  "ProduceBatchResponse",
+			about: "Broker acknowledges a 3-record batch starting at offset 100.",
+			bytes: proto.ProduceBatchResponse{BaseOffset: 100, Count: 3}.Encode(),
+			fields: map[string]any{
+				"BaseOffset": 100,
+				"Count":      3,
+			},
+		},
 	}
 }
 
