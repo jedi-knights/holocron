@@ -4,6 +4,13 @@
 
 ### Features
 
+- **proto:** wire v12 adds queue opcodes; handshake accepts v11..v12 (#111) (e536d74)
+- **broker/queue:** durable WAL + recovery — slice 4 of M1 (#110) (a77fbfe)
+
+## 0.43.0 (2026-12-06)
+
+### Features
+
 - **broker/queue:** durable WAL + recovery — slice 4 of M1 (#110) (a77fbfe)
 
 ## 0.42.0 (2026-12-06)
