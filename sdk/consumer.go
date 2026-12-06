@@ -394,6 +394,24 @@ func appendUnique(seen []string, v string) []string {
 	return append(seen, v)
 }
 
+// pollBufPool recycles the intermediate []PolledRecord slice that Poll
+// uses to call pollMetaInto. Keeping it out of the GC path eliminates
+// a per-call make([]PolledRecord, 0, maxRecords) allocation on the
+// hot consumer loop. PollMeta itself cannot pool because its return
+// slice escapes to the caller.
+var pollBufPool = sync.Pool{
+	New: func() any {
+		s := make([]PolledRecord, 0, 256)
+		return &s
+	},
+}
+
+// pollBufMaxCap caps the capacity of pooled buffers to avoid retaining
+// memory from a one-off large Poll(maxRecords=...) call for the lifetime
+// of the process. 4096 matches the realistic upper bound of a batched
+// poll in practice.
+const pollBufMaxCap = 4096
+
 // Poll returns up to maxRecords currently-available records across all
 // assigned partitions. It blocks for the first record up to ctx's deadline,
 // then drains additional ready records non-blockingly.
@@ -408,13 +426,24 @@ func appendUnique(seen []string, v string) []string {
 // the returned error after any already-buffered records are drained
 // from this call.
 func (c *Consumer) Poll(ctx context.Context, maxRecords int) ([]proto.Record, error) {
-	polled, err := c.PollMeta(ctx, maxRecords)
+	if maxRecords <= 0 {
+		return nil, nil
+	}
+	bufPtr := pollBufPool.Get().(*[]PolledRecord)
+	buf := (*bufPtr)[:0]
+	polled, err := c.pollMetaInto(ctx, buf, maxRecords)
 	if polled == nil {
+		*bufPtr = buf
+		pollBufPool.Put(bufPtr)
 		return nil, err
 	}
 	out := make([]proto.Record, len(polled))
 	for i, p := range polled {
 		out[i] = p.Record
+	}
+	if cap(polled) <= pollBufMaxCap {
+		*bufPtr = polled[:0]
+		pollBufPool.Put(bufPtr)
 	}
 	return out, err
 }
@@ -436,7 +465,16 @@ func (c *Consumer) PollMeta(ctx context.Context, maxRecords int) ([]PolledRecord
 	if maxRecords <= 0 {
 		return nil, nil
 	}
-	out := make([]PolledRecord, 0, maxRecords)
+	return c.pollMetaInto(ctx, make([]PolledRecord, 0, maxRecords), maxRecords)
+}
+
+// pollMetaInto is the shared drain loop used by Poll and PollMeta. It
+// appends surviving records to initial up to maxRecords, blocking for
+// the first record and non-blockingly draining the rest. Allows Poll
+// to pool the intermediate buffer; PollMeta allocates fresh because
+// its return value escapes to the caller.
+func (c *Consumer) pollMetaInto(ctx context.Context, initial []PolledRecord, maxRecords int) ([]PolledRecord, error) {
+	out := initial
 	for len(out) == 0 {
 		select {
 		case in, ok := <-c.fanIn:
