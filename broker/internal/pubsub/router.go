@@ -150,17 +150,24 @@ func sharedGroupKey(group, filter string) string {
 	return group + "\x00" + filter
 }
 
-// Subscribe registers handler against filter. Returns the
+// Subscribe is Subscribe with retained-message replay on. See
+// SubscribeOpt for the configurable form.
+func (r *Router) Subscribe(filter string, handler Handler) (*Subscription, error) {
+	return r.SubscribeOpt(filter, handler, true)
+}
+
+// SubscribeOpt registers handler against filter. Returns the
 // Subscription handle so the caller can Unsubscribe. Filter follows
 // MQTT 5.0 Section 4.7 syntax: '/'-separated levels, '+' matches one
 // level, '#' matches zero or more trailing levels. Empty filter and
 // filters with '#' in a non-terminal position are rejected.
 //
-// Retained-message replay: on successful registration, any retained
-// message whose topic matches filter is delivered to handler before
-// Subscribe returns. The replay runs under the router's write lock
-// so a concurrent Publish cannot interleave a duplicate delivery.
-func (r *Router) Subscribe(filter string, handler Handler) (*Subscription, error) {
+// replayRetained=true (the default via Subscribe) invokes handler
+// for every retained message whose topic matches filter, under the
+// router's write lock so a concurrent Publish cannot interleave a
+// duplicate delivery. MQTT 5.0 Section 3.8.3.1's RetainHandling=2
+// uses replayRetained=false to suppress the replay.
+func (r *Router) SubscribeOpt(filter string, handler Handler, replayRetained bool) (*Subscription, error) {
 	// Shared subscriptions carry an extra "$share/{group}/" prefix
 	// in front of an otherwise-normal filter (MQTT Section 4.8.2).
 	// Parse the prefix off, validate the inner filter via the same
@@ -226,7 +233,9 @@ func (r *Router) Subscribe(filter string, handler Handler) (*Subscription, error
 				cur.hash = &node{children: map[string]*node{}}
 			}
 			cur.hash.subs = append(cur.hash.subs, s)
-			r.replayRetainedLocked(filter, handler)
+			if replayRetained {
+				r.replayRetainedLocked(filter, handler)
+			}
 			return s, nil
 		default:
 			next, ok := cur.children[level]
@@ -242,7 +251,9 @@ func (r *Router) Subscribe(filter string, handler Handler) (*Subscription, error
 			cur.subs = append(cur.subs, s)
 		}
 	}
-	r.replayRetainedLocked(filter, handler)
+	if replayRetained {
+		r.replayRetainedLocked(filter, handler)
+	}
 	return s, nil
 }
 

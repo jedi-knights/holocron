@@ -762,7 +762,13 @@ func (l *Listener) handleSubscribe(state *connState, flags byte, body []byte) er
 			}
 			_ = state.send(EncodePublish(p))
 		}
-		rsub, err := l.router.Subscribe(filter, handler)
+		// Section 3.8.3.1 RetainHandling: value 2 suppresses the
+		// retained-message replay at subscribe time (values 0 and
+		// 1 both replay; "send if new" vs "always send" is a
+		// per-client bookkeeping concern that slice 21 does not
+		// implement — both fall through to "replay").
+		replayRetained := f.RetainHandling != 2
+		rsub, err := l.router.SubscribeOpt(filter, handler, replayRetained)
 		if err != nil {
 			reasons = append(reasons, ReasonTopicFilterInvalid)
 			continue

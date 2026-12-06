@@ -1774,3 +1774,75 @@ func TestListener_ReceiveMaximum_CloseOnExceed(t *testing.T) {
 		t.Error("expected server to close conn on Receive Maximum exceeded")
 	}
 }
+
+// buildSubscribeRetainHandling crafts a SUBSCRIBE with
+// RetainHandling encoded into the Subscription Options byte
+// (bits 4-5, Section 3.8.3.1). Used by slice-21 tests.
+func buildSubscribeRetainHandling(t *testing.T, packetID uint16, filter string, retainHandling uint8) []byte {
+	t.Helper()
+	body := appendUint16(nil, packetID)
+	body = appendVarint(body, 0) // no properties
+	body = appendUTF8(body, filter)
+	body = append(body, (retainHandling&0x03)<<4) // QoS 0 + RetainHandling
+	out := []byte{byte(mqtt.PacketSubscribe)<<4 | 0x02}
+	out = appendVarint(out, uint32(len(body)))
+	return append(out, body...)
+}
+
+// TestListener_Subscribe_RetainHandling2_SuppressesReplay is the
+// slice-21 acceptance: a retained message is on a topic. A
+// subscriber that SUBSCRIBEs with RetainHandling=2 does NOT
+// receive the retained replay at subscribe time; a parallel
+// subscriber with RetainHandling=0 (default) does.
+func TestListener_Subscribe_RetainHandling2_SuppressesReplay(t *testing.T) {
+	// Arrange — publish a retained message first so both subscribers
+	// have something that WOULD replay without the flag.
+	addr, _, _, cleanup := newTestListenerWithRouter(t)
+	defer cleanup()
+	pub, _ := net.Dial("tcp", addr)
+	defer pub.Close()
+	mqttConnect(t, pub, "rh-pub")
+	// Retained PUBLISH = QoS 0 + retain flag (0x01 on fixed-header flags).
+	retained := buildPublishQoS0(t, "status/x", []byte("retained"))
+	retained[0] |= 0x01 // set Retain bit
+	if _, err := pub.Write(retained); err != nil {
+		t.Fatalf("retained PUBLISH: %v", err)
+	}
+
+	// Act — one subscriber with default RetainHandling, one with 2.
+	subDefault, _ := net.Dial("tcp", addr)
+	defer subDefault.Close()
+	mqttConnect(t, subDefault, "rh-default")
+	if _, err := subDefault.Write(buildSubscribeRetainHandling(t, 1, "status/#", 0)); err != nil {
+		t.Fatalf("SUBSCRIBE default: %v", err)
+	}
+	// Retained replay runs synchronously before SUBACK, so the
+	// PUBLISH arrives first.
+	frame := readPacket(t, subDefault)
+	if frame.Type != mqtt.PacketPublish {
+		t.Fatalf("default: got %v, want PUBLISH (retained replay)", frame.Type)
+	}
+	if ack := readPacket(t, subDefault); ack.Type != mqtt.PacketSuback {
+		t.Fatalf("default SUBACK: got %v", ack.Type)
+	}
+
+	subSuppress, _ := net.Dial("tcp", addr)
+	defer subSuppress.Close()
+	mqttConnect(t, subSuppress, "rh-suppress")
+	if _, err := subSuppress.Write(buildSubscribeRetainHandling(t, 1, "status/#", 2)); err != nil {
+		t.Fatalf("SUBSCRIBE RH=2: %v", err)
+	}
+	// RetainHandling=2: SUBACK arrives immediately with no prior
+	// retained frame.
+	if ack := readPacket(t, subSuppress); ack.Type != mqtt.PacketSuback {
+		t.Fatalf("RH=2 SUBACK: got %v", ack.Type)
+	}
+
+	// Assert — no PUBLISH follows the SUBACK within the deadline.
+	_ = subSuppress.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
+	buf := make([]byte, 1)
+	n, err := subSuppress.Read(buf)
+	if err == nil && n > 0 {
+		t.Errorf("RH=2 subscriber received an unexpected frame 0x%02x", buf[0])
+	}
+}
