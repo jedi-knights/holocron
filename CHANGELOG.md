@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.58.0 (2026-12-06)
+
+### Features
+
+- **broker/mqtt:** wire codec foundation — slice 1 of M4 (#126) (e1e0aae)
+
 ## 0.57.0 (2026-12-06)
 
 ### Features
