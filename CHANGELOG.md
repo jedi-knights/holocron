@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.102.0 (2026-12-06)
+
+### Features
+
+- **embed,holocrond,ci:** MQTT-over-WebSocket daemon wiring — slice 47 of M4 (#173) (74c35ed)
+
 ## 0.101.0 (2026-12-06)
 
 ### Features
