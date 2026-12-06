@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.85.0 (2026-12-06)
+
+### Features
+
+- **broker/pubsub,mqtt:** Payload Format Indicator pass-through — slice 29 of M4 (#154) (e53e5a6)
+
 ## 0.84.0 (2026-12-06)
 
 ### Features
