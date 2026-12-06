@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.68.0 (2026-12-06)
+
+### Features
+
+- **broker/mqtt:** server-assigned ClientID — slice 11 of M4 (#136) (2111db1)
+
 ## 0.67.0 (2026-12-06)
 
 ### Features
