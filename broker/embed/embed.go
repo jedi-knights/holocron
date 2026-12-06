@@ -23,6 +23,7 @@ import (
 	"github.com/jedi-knights/holocron/broker/internal/cluster"
 	"github.com/jedi-knights/holocron/broker/internal/groups"
 	"github.com/jedi-knights/holocron/broker/internal/metrics"
+	"github.com/jedi-knights/holocron/broker/internal/mqtt"
 	"github.com/jedi-knights/holocron/broker/internal/pubsub"
 	brokerqueue "github.com/jedi-knights/holocron/broker/internal/queue"
 	"github.com/jedi-knights/holocron/broker/internal/server"
@@ -32,6 +33,36 @@ import (
 	"github.com/jedi-knights/holocron/proto"
 	"github.com/jedi-knights/holocron/sdk"
 )
+
+// ListenMQTT starts an MQTT 5.0 TCP listener on addr. Clients that
+// speak MQTT 5.0 can connect, authenticate with a Client ID, and
+// publish / subscribe through the same pubsub.Router the native
+// wire uses (ADR-0004: one namespace across wire adapters). The
+// listener runs until Close; returns the bound address so a caller
+// that passed "127.0.0.1:0" can discover the chosen port.
+func (b *Broker) ListenMQTT(addr string) (string, error) {
+	b.mu.Lock()
+	if b.closed {
+		b.mu.Unlock()
+		return "", errors.New("embed: broker is closed")
+	}
+	if b.mqttListener != nil {
+		b.mu.Unlock()
+		return "", errors.New("embed: mqtt listener already started")
+	}
+	l := mqtt.NewListener(b.sessions)
+	l.SetRouter(b.pubsub)
+	b.mqttListener = l
+	b.mu.Unlock()
+	a, err := l.Listen(addr)
+	if err != nil {
+		b.mu.Lock()
+		b.mqttListener = nil
+		b.mu.Unlock()
+		return "", fmt.Errorf("embed: mqtt listen %s: %w", addr, err)
+	}
+	return a.String(), nil
+}
 
 // TopicSpec re-exports the registry's topic creation spec so callers don't
 // need to import broker/internal/topic.
@@ -64,15 +95,16 @@ const defaultSessionSweepInterval = 30 * time.Second
 // topic registry, and the pub/sub coordinator, and exposes the SDK
 // Transport that producers and consumers connect through.
 type Broker struct {
-	store     storage.Store
-	registry  *topic.Registry
-	core      *broker.Broker
-	transport *inproc.Transport
-	cluster   *cluster.Cluster
-	metrics   *metrics.Registry
-	queues    *brokerqueue.Manager
-	pubsub    *pubsub.Router
-	sessions  *session.Store
+	store        storage.Store
+	registry     *topic.Registry
+	core         *broker.Broker
+	transport    *inproc.Transport
+	cluster      *cluster.Cluster
+	metrics      *metrics.Registry
+	queues       *brokerqueue.Manager
+	pubsub       *pubsub.Router
+	sessions     *session.Store
+	mqttListener *mqtt.Listener
 	// pubsubDropped is the broker-global pub/sub drop metric.
 	// Incremented every time a slow subscriber's buffer overflows
 	// (ADR-0011). Exposed via SweepPubSubDropped for tests.
@@ -864,6 +896,11 @@ func (b *Broker) Close() error {
 	}
 	if b.srv != nil {
 		if err := b.srv.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	if b.mqttListener != nil {
+		if err := b.mqttListener.Close(); err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}

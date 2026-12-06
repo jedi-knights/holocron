@@ -59,6 +59,7 @@ func run(args []string) error {
 	clusterTLSServerName := fs.String("cluster-tls-server-name", envOrDefault("HOLOCRON_CLUSTER_TLS_SERVER_NAME", ""), "expected SAN on peer certs when dialing (override only when peer certs do not carry their bind addresses)")
 	authIssuerKey := fs.String("auth-issuer-key", envOrDefault("HOLOCRON_AUTH_ISSUER_KEY", ""), "PEM-encoded Ed25519 public key (PKIX) — presence enables JWT-required auth on the wire listener")
 	authDenylist := fs.String("auth-denylist", envOrDefault("HOLOCRON_AUTH_DENYLIST", ""), "path to a denylist file (one subject per line); reloaded on SIGHUP")
+	mqttListen := fs.String("mqtt-listen", envOrDefault("HOLOCRON_MQTT_LISTEN", ""), "TCP address for the MQTT 5.0 listener (empty disables MQTT; conventional value is :1883)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -156,6 +157,15 @@ func run(args []string) error {
 		fmt.Printf("listening on %s (wire v%d, %s, auth=%s)\n", addr, 1, wireSchemeDescription(tlsCfg), authSchemeDescription(authVerifier))
 	} else {
 		fmt.Println("broker ready (network listener disabled)")
+	}
+
+	if *mqttListen != "" {
+		mqttAddr, err := b.ListenMQTT(*mqttListen)
+		if err != nil {
+			_ = b.Close()
+			return fmt.Errorf("mqtt listen: %w", err)
+		}
+		fmt.Printf("mqtt listening on %s\n", mqttAddr)
 	}
 
 	// SIGHUP reloads the denylist file and rotates the wire TLS cert
