@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.39.5 (2026-12-06)
+
+### Bug Fixes
+
+- **cluster:** bump WaitForLeader timeout in audit tests to 5s (f61745b)
+
 ## 0.39.4 (2026-12-05)
 
 ### Bug Fixes
