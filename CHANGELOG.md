@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.62.0 (2026-12-06)
+
+### Features
+
+- **broker/mqtt:** QoS 1 inflight survives disconnect — slice 5 of M4 (#130) (25b2b58)
+
 ## 0.61.0 (2026-12-06)
 
 ### Features
