@@ -1061,7 +1061,7 @@ func TestListener_ServerAssignedClientID(t *testing.T) {
 			}
 			foundID = string(props[i : i+n])
 			i += n
-		case 0x24, 0x25: // MaximumQoS, RetainAvailable (byte each)
+		case 0x24, 0x25, 0x28, 0x29, 0x2A: // single-byte capability bytes
 			i++
 		case 0x22: // Topic Alias Maximum (uint16)
 			if i+2 > len(props) {
@@ -1630,5 +1630,63 @@ func TestListener_SubscriptionIdentifier_EchoedOnPublish(t *testing.T) {
 	}
 	if foundSubID != 42 {
 		t.Errorf("subscription id: got %d, want 42", foundSubID)
+	}
+}
+
+// TestListener_ConnackAdvertisesCapabilities is the slice-18
+// acceptance: the CONNACK property block declares Wildcard,
+// Subscription Identifier, and Shared Subscription availability
+// (all 1) so compliant clients do not need to probe (Section
+// 3.2.2.3).
+func TestListener_ConnackAdvertisesCapabilities(t *testing.T) {
+	// Arrange
+	addr, _, _, cleanup := newTestListenerWithRouter(t)
+	defer cleanup()
+	conn, _ := net.Dial("tcp", addr)
+	defer conn.Close()
+	if _, err := conn.Write(encodeConnectWire(t, "caps", true)); err != nil {
+		t.Fatalf("CONNECT: %v", err)
+	}
+
+	// Act
+	connack := readPacket(t, conn)
+	if connack.Type != mqtt.PacketConnack {
+		t.Fatalf("response: got %v, want CONNACK", connack.Type)
+	}
+	// Variable header: flags + reason + property block (varint length + props).
+	propLen, hdrLen, err := decodeVarintTest(connack.Body[2:])
+	if err != nil {
+		t.Fatalf("property length: %v", err)
+	}
+	props := connack.Body[2+hdrLen : 2+hdrLen+int(propLen)]
+
+	// Assert — wildcard (0x28), subscription-id (0x29), shared (0x2A)
+	// each appear with value 0x01.
+	want := map[byte]bool{0x28: false, 0x29: false, 0x2A: false}
+	for i := 0; i < len(props); {
+		id := props[i]
+		i++
+		switch id {
+		case 0x28, 0x29, 0x2A:
+			if props[i] != 0x01 {
+				t.Errorf("property 0x%02x: got 0x%02x, want 0x01", id, props[i])
+			}
+			want[id] = true
+			i++
+		case 0x24, 0x25: // single-byte MaximumQoS / RetainAvailable
+			i++
+		case 0x22: // uint16 Topic Alias Maximum
+			i += 2
+		case 0x12: // Assigned Client Identifier (string) — not expected here
+			n := int(props[i])<<8 | int(props[i+1])
+			i += 2 + n
+		default:
+			t.Fatalf("unexpected property 0x%02x", id)
+		}
+	}
+	for id, found := range want {
+		if !found {
+			t.Errorf("CONNACK missing capability property 0x%02x", id)
+		}
 	}
 }
