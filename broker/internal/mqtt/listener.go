@@ -239,13 +239,23 @@ type connState struct {
 	qos2ReceivedMu sync.Mutex
 	qos2Received   map[uint16]struct{}
 
-	// Topic Alias state (slice 14). Clients may register a short
-	// uint16 alias for a topic name on their first PUBLISH; later
-	// PUBLISHes with the same alias + empty topic name resolve to
-	// the stored string. Section 3.3.2.3.4. Zero-value alias is
-	// reserved and must be rejected.
+	// Topic Alias state (slice 14, inbound). Clients may register
+	// a short uint16 alias for a topic name on their first
+	// PUBLISH; later PUBLISHes with the same alias + empty topic
+	// name resolve to the stored string. Section 3.3.2.3.4.
+	// Zero-value alias is reserved and must be rejected.
 	topicAliasMu sync.Mutex
 	topicAliases map[uint16]string
+
+	// Outbound-alias state (slice 15). clientTopicAliasMax is
+	// the peer's declared Topic Alias Maximum from CONNECT; zero
+	// disables outbound aliasing. outboundAliases maps topic →
+	// assigned alias (stable for the conn's lifetime); nextAlias
+	// is the monotonic counter capped at clientTopicAliasMax.
+	outAliasMu          sync.Mutex
+	clientTopicAliasMax uint16
+	outboundAliases     map[string]uint16
+	nextOutAlias        uint16
 }
 
 // serverTopicAliasMax caps the number of inbound aliases the
@@ -259,6 +269,35 @@ func (c *connState) send(b []byte) error {
 	defer c.writeMu.Unlock()
 	_, err := c.conn.Write(b)
 	return err
+}
+
+// pickOutboundAlias returns (alias, firstUse) for topic. firstUse is
+// true when this is the first time the alias has been handed out on
+// this conn — the caller must keep the topic name on the outbound
+// PUBLISH so the client can register the mapping. On subsequent
+// calls for the same topic, firstUse=false and the caller should
+// send an empty topic name to save bandwidth (Section 3.3.2.3.4).
+//
+// Returns (0, false) when outbound aliasing is disabled (client
+// declared TopicAliasMaximum=0) or the window is full.
+func (c *connState) pickOutboundAlias(topic string) (uint16, bool) {
+	if c.clientTopicAliasMax == 0 {
+		return 0, false
+	}
+	c.outAliasMu.Lock()
+	defer c.outAliasMu.Unlock()
+	if a, ok := c.outboundAliases[topic]; ok {
+		return a, false
+	}
+	if c.nextOutAlias >= c.clientTopicAliasMax {
+		// Window full. A later slice could implement LRU eviction;
+		// for now, publish the full topic without an alias.
+		return 0, false
+	}
+	c.nextOutAlias++
+	alias := c.nextOutAlias
+	c.outboundAliases[topic] = alias
+	return alias, true
 }
 
 // recordInflight registers a QoS-1 delivery awaiting PUBACK. The
@@ -333,17 +372,19 @@ func (l *Listener) handleConn(conn net.Conn) {
 		return
 	}
 	state := &connState{
-		conn:             conn,
-		subs:             make(map[string]*pubsub.Subscription),
-		subQoS:           make(map[string]uint8),
-		outboundInflight: make(map[uint16]pendingDelivery),
-		qos2Received:     make(map[uint16]struct{}),
-		topicAliases:     make(map[uint16]string),
-		clientID:         hs.clientID,
-		cleanStart:       hs.cleanStart,
-		willTopic:        hs.willTopic,
-		willPayload:      hs.willPayload,
-		willRetain:       hs.willRetain,
+		conn:                conn,
+		subs:                make(map[string]*pubsub.Subscription),
+		subQoS:              make(map[string]uint8),
+		outboundInflight:    make(map[uint16]pendingDelivery),
+		qos2Received:        make(map[uint16]struct{}),
+		topicAliases:        make(map[uint16]string),
+		outboundAliases:     make(map[string]uint16),
+		clientTopicAliasMax: hs.clientTopicAliasMax,
+		clientID:            hs.clientID,
+		cleanStart:          hs.cleanStart,
+		willTopic:           hs.willTopic,
+		willPayload:         hs.willPayload,
+		willRetain:          hs.willRetain,
 	}
 	// Register ourselves as the current owner of the ClientID so a
 	// later CONNECT with the same id can kick us (Section
@@ -671,6 +712,16 @@ func (l *Listener) handleSubscribe(state *connState, flags byte, body []byte) er
 					PacketID: id,
 				})
 			}
+			// Outbound Topic Alias (slice 15). First use sends
+			// the full topic + alias; subsequent uses send
+			// empty topic + alias so the client resolves from
+			// its stored mapping (Section 3.3.2.3.4).
+			if alias, firstUse := state.pickOutboundAlias(topic); alias != 0 {
+				p.TopicAlias = &alias
+				if !firstUse {
+					p.TopicName = ""
+				}
+			}
 			_ = state.send(EncodePublish(p))
 		}
 		rsub, err := l.router.Subscribe(filter, handler)
@@ -748,6 +799,11 @@ type handshakeResult struct {
 	// before each ReadFrame (Section 3.1.2.10: server MUST
 	// disconnect if no frame arrives within 1.5× the keep-alive).
 	keepAlive uint16
+	// clientTopicAliasMax is the peer's declared Topic Alias
+	// Maximum (Section 3.1.2.11.5). Zero disables outbound
+	// alias use; non-zero lets the server issue up to that many
+	// aliases on server-to-client PUBLISH frames.
+	clientTopicAliasMax uint16
 }
 
 // doHandshake reads the first frame on a new conn, expects it to be
@@ -847,7 +903,7 @@ func (l *Listener) doHandshake(conn net.Conn, r *bufio.Reader) (handshakeResult,
 		_ = l.sessions.Release(connect.ClientID)
 		return handshakeResult{}, false
 	}
-	return handshakeResult{
+	hsResult := handshakeResult{
 		clientID:        connect.ClientID,
 		cleanStart:      connect.CleanStart,
 		priorAttachment: attachment,
@@ -855,7 +911,11 @@ func (l *Listener) doHandshake(conn net.Conn, r *bufio.Reader) (handshakeResult,
 		willPayload:     connect.WillPayload,
 		willRetain:      connect.WillRetain,
 		keepAlive:       connect.KeepAlive,
-	}, true
+	}
+	if connect.TopicAliasMaximum != nil {
+		hsResult.clientTopicAliasMax = *connect.TopicAliasMaximum
+	}
+	return hsResult, true
 }
 
 // kickExistingOwner closes any conn currently owning clientID and

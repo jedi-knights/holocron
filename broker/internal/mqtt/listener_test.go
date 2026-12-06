@@ -1359,3 +1359,145 @@ func TestListener_TopicAlias_OverMaxClosesConn(t *testing.T) {
 		t.Error("expected server to close conn on out-of-range alias; got no error")
 	}
 }
+
+// encodeConnectWithTopicAliasMax builds a CONNECT whose
+// TopicAliasMaximum property tells the server "I can accept up to
+// N aliases on your outbound PUBLISH frames." Used by slice-15
+// tests.
+func encodeConnectWithTopicAliasMax(t *testing.T, clientID string, max uint16) []byte {
+	t.Helper()
+	body := appendUTF8(nil, "MQTT")
+	body = append(body, 5)
+	body = append(body, 0x02) // CleanStart
+	body = appendUint16(body, 30)
+	// Property: Topic Alias Maximum (0x22) uint16
+	props := []byte{0x22, byte(max >> 8), byte(max)}
+	body = appendVarint(body, uint32(len(props)))
+	body = append(body, props...)
+	body = appendUTF8(body, clientID)
+	packet := []byte{byte(mqtt.PacketConnect) << 4}
+	packet = appendVarint(packet, uint32(len(body)))
+	return append(packet, body...)
+}
+
+// parsePublishTopicAndAlias walks a PUBLISH frame body (variable
+// header + payload) and pulls the topic name + Topic Alias property
+// (if any). Keeps the slice-15 test independent of the production
+// Publish decoder.
+func parsePublishTopicAndAlias(t *testing.T, body []byte) (topic string, alias uint16, hasAlias bool, payload []byte) {
+	t.Helper()
+	tn := int(body[0])<<8 | int(body[1])
+	topic = string(body[2 : 2+tn])
+	rest := body[2+tn:]
+	// Property length is a varint. Slice 15 won't emit > 127 property
+	// bytes, so a 1-byte varint is the common case.
+	propLen := uint32(rest[0] & 0x7F)
+	propLenBytes := 1
+	if rest[0]&0x80 != 0 {
+		propLen |= uint32(rest[1]) << 7
+		propLenBytes = 2
+	}
+	props := rest[propLenBytes : propLenBytes+int(propLen)]
+	for i := 0; i < len(props); {
+		id := props[i]
+		i++
+		if id == 0x23 && i+2 <= len(props) {
+			alias = uint16(props[i])<<8 | uint16(props[i+1])
+			hasAlias = true
+			i += 2
+			continue
+		}
+		t.Fatalf("unexpected property 0x%02x in publish", id)
+	}
+	payload = rest[propLenBytes+int(propLen):]
+	return
+}
+
+// TestListener_OutboundTopicAlias_RegisterThenReuse is the slice-15
+// acceptance: a subscriber that declares TopicAliasMaximum=5 gets
+// the full topic + alias on the first PUBLISH for a topic and an
+// empty topic + the same alias on subsequent PUBLISHes for the
+// same topic.
+func TestListener_OutboundTopicAlias_RegisterThenReuse(t *testing.T) {
+	// Arrange
+	addr, _, _, cleanup := newTestListenerWithRouter(t)
+	defer cleanup()
+	sub, _ := net.Dial("tcp", addr)
+	defer sub.Close()
+	pub, _ := net.Dial("tcp", addr)
+	defer pub.Close()
+
+	if _, err := sub.Write(encodeConnectWithTopicAliasMax(t, "ta-sub", 5)); err != nil {
+		t.Fatalf("CONNECT sub: %v", err)
+	}
+	_ = readPacket(t, sub)
+	mqttConnect(t, pub, "ta-pub")
+	if _, err := sub.Write(buildSubscribe(t, 1, "evt/#")); err != nil {
+		t.Fatalf("SUBSCRIBE: %v", err)
+	}
+	_ = readPacket(t, sub)
+
+	// Act — publish twice to the same topic.
+	_, _ = pub.Write(buildPublishQoS0(t, "evt/one", []byte("a")))
+	first := readPacket(t, sub)
+	_, _ = pub.Write(buildPublishQoS0(t, "evt/one", []byte("b")))
+	second := readPacket(t, sub)
+
+	// Assert — first delivery carries topic + alias; second
+	// carries empty topic + same alias.
+	topic1, alias1, has1, payload1 := parsePublishTopicAndAlias(t, first.Body)
+	if !has1 {
+		t.Fatal("first delivery: missing Topic Alias property")
+	}
+	if topic1 != "evt/one" {
+		t.Errorf("first topic: got %q, want evt/one", topic1)
+	}
+	if string(payload1) != "a" {
+		t.Errorf("first payload: got %q, want a", payload1)
+	}
+
+	topic2, alias2, has2, payload2 := parsePublishTopicAndAlias(t, second.Body)
+	if !has2 {
+		t.Fatal("second delivery: missing Topic Alias property")
+	}
+	if topic2 != "" {
+		t.Errorf("second topic: got %q, want empty (alias reuse)", topic2)
+	}
+	if alias2 != alias1 {
+		t.Errorf("second alias: got %d, want %d (sticky)", alias2, alias1)
+	}
+	if string(payload2) != "b" {
+		t.Errorf("second payload: got %q, want b", payload2)
+	}
+}
+
+// TestListener_OutboundTopicAlias_ZeroMaxDisables confirms that a
+// subscriber that omits TopicAliasMaximum (or sends 0) never sees
+// an alias on its PUBLISH frames.
+func TestListener_OutboundTopicAlias_ZeroMaxDisables(t *testing.T) {
+	// Arrange
+	addr, _, _, cleanup := newTestListenerWithRouter(t)
+	defer cleanup()
+	sub, _ := net.Dial("tcp", addr)
+	defer sub.Close()
+	pub, _ := net.Dial("tcp", addr)
+	defer pub.Close()
+	// Standard CONNECT — no TopicAliasMaximum property, implicit 0.
+	mqttConnect(t, sub, "no-alias")
+	mqttConnect(t, pub, "no-alias-pub")
+	_, _ = sub.Write(buildSubscribe(t, 1, "evt/#"))
+	_ = readPacket(t, sub)
+
+	// Act
+	_, _ = pub.Write(buildPublishQoS0(t, "evt/x", []byte("hi")))
+	frame := readPacket(t, sub)
+
+	// Assert — delivery carries no Topic Alias property.
+	topic, _, has, _ := parsePublishTopicAndAlias(t, frame.Body)
+	if has {
+		t.Error("alias present on delivery; TopicAliasMaximum=0 should disable")
+	}
+	if topic != "evt/x" {
+		t.Errorf("topic: got %q, want evt/x", topic)
+	}
+}
