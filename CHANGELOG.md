@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.53.0 (2026-12-06)
+
+### Features
+
+- **broker/pubsub:** retained messages — slice 2 of M3 (#121) (a1b618e)
+
 ## 0.52.0 (2026-12-06)
 
 ### Features
