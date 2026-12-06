@@ -107,6 +107,13 @@ type Listener struct {
 	// see ingress rate independent of validity.
 	messagesReceived atomic.Int64
 
+	// messagesSent is a monotonic counter of PUBLISH frames the
+	// broker writes toward clients (fan-out + QoS-1 redelivery),
+	// backing the $SYS/broker/messages/sent observability topic
+	// (slice 41). The delta across a tick window is the egress
+	// rate the operator sees on their dashboard.
+	messagesSent atomic.Int64
+
 	// startedAt is the wall-clock timestamp Listen bound a socket,
 	// used by the $SYS/broker/uptime observability topic (slice 37)
 	// to publish elapsed seconds on each sysStatsLoop tick. Zero
@@ -317,6 +324,18 @@ func (l *Listener) publishMessagesReceived() {
 	_, _ = l.router.PublishRetained(sysMessagesReceivedTopic, []byte(strconv.FormatInt(n, 10)))
 }
 
+// publishMessagesSent re-publishes $SYS/broker/messages/sent with
+// the cumulative egress PUBLISH count (fan-out + redelivery) as a
+// retained ASCII-decimal payload. Tick-only, same reasoning as
+// publishMessagesReceived.
+func (l *Listener) publishMessagesSent() {
+	if l.router == nil {
+		return
+	}
+	n := l.messagesSent.Load()
+	_, _ = l.router.PublishRetained(sysMessagesSentTopic, []byte(strconv.FormatInt(n, 10)))
+}
+
 // publishUptime re-publishes $SYS/broker/uptime with elapsed
 // whole seconds since Listen as a retained ASCII decimal payload.
 // Safe to call from any goroutine; routes through the router when
@@ -344,6 +363,7 @@ func (l *Listener) sysStatsLoop() {
 	l.publishTotalConnects()
 	l.publishMaxConnected()
 	l.publishMessagesReceived()
+	l.publishMessagesSent()
 	l.publishUptime()
 	t := time.NewTicker(sysStatsTickInterval)
 	defer t.Stop()
@@ -356,6 +376,7 @@ func (l *Listener) sysStatsLoop() {
 			l.publishTotalConnects()
 			l.publishMaxConnected()
 			l.publishMessagesReceived()
+			l.publishMessagesSent()
 			l.publishUptime()
 		}
 	}
@@ -548,6 +569,12 @@ const sysClientsMaximumTopic = "$SYS/broker/clients/maximum"
 // across a tick window is the ingress rate.
 const sysMessagesReceivedTopic = "$SYS/broker/messages/received"
 
+// sysMessagesSentTopic carries the cumulative count of PUBLISH
+// frames written toward clients (fan-out + QoS-1 redelivery)
+// since the broker started (slice 41). Delta across a tick
+// window is the egress rate.
+const sysMessagesSentTopic = "$SYS/broker/messages/sent"
+
 // sysStatsTickInterval is how often the listener republishes the
 // $SYS stats topics (clients/connected, uptime). mosquitto's
 // default is 10 s and matches operator expectations; a smaller
@@ -573,6 +600,10 @@ func SysClientsMaximumTopic() string { return sysClientsMaximumTopic }
 // SysMessagesReceivedTopic returns the topic the broker publishes
 // its cumulative PUBLISH-received counter on.
 func SysMessagesReceivedTopic() string { return sysMessagesReceivedTopic }
+
+// SysMessagesSentTopic returns the topic the broker publishes its
+// cumulative PUBLISH-sent counter on.
+func SysMessagesSentTopic() string { return sysMessagesSentTopic }
 
 // BrokerVersionString is the value emitted at $SYS/broker/version.
 // Exported so deployment-level code can override at link time if
@@ -755,6 +786,9 @@ func (l *Listener) handleConn(conn net.Conn) {
 			if err := state.send(frame); err != nil {
 				return
 			}
+			// Observability (slice 41): count redelivered PUBLISHes
+			// toward messages/sent so operators see DUP traffic.
+			l.messagesSent.Add(1)
 		}
 	}
 	// Ensure every router subscription owned by this conn is
@@ -1267,6 +1301,10 @@ func (l *Listener) handleSubscribe(state *connState, flags byte, body []byte) er
 				}
 			}
 			_ = state.send(EncodePublish(p))
+			// Observability (slice 41): one PUBLISH frame
+			// written toward this subscriber. Retained
+			// replays and normal fan-out both land here.
+			l.messagesSent.Add(1)
 		}
 		// Section 3.8.3.1 RetainHandling:
 		//   0 — always replay retained messages at subscribe time

@@ -3030,3 +3030,47 @@ func TestListener_SysMessagesReceived_PublishesCount(t *testing.T) {
 		t.Errorf("messages received: got %d, want >= 0", n)
 	}
 }
+
+// TestListener_SysMessagesSent_PublishesCount is the slice-41
+// acceptance: subscribing to $SYS/broker/messages/sent returns a
+// retained ASCII-decimal payload of cumulative PUBLISH frames the
+// broker has written toward clients. The metric is tick-only
+// (10 s) on the publish side, so the test verifies retained-format
+// shape rather than waiting out a ticker cycle.
+func TestListener_SysMessagesSent_PublishesCount(t *testing.T) {
+	// Arrange — monitor subscribes to messages/sent.
+	addr, _, _, cleanup := newTestListenerWithRouter(t)
+	defer cleanup()
+
+	mon, _ := net.Dial("tcp", addr)
+	defer mon.Close()
+	mqttConnect(t, mon, "msgtx-mon")
+	if _, err := mon.Write(buildSubscribe(t, 1, mqtt.SysMessagesSentTopic())); err != nil {
+		t.Fatalf("SUBSCRIBE: %v", err)
+	}
+
+	// Act — first frame is the retained PUBLISH from sysStatsLoop
+	// startup.
+	first := readPacket(t, mon)
+	if first.Type != mqtt.PacketPublish {
+		t.Fatalf("first frame: got %v, want PUBLISH", first.Type)
+	}
+	topicLen := int(first.Body[0])<<8 | int(first.Body[1])
+	topic := string(first.Body[2 : 2+topicLen])
+	payload := first.Body[2+topicLen+1:]
+
+	// Assert — topic matches, payload parses as a non-negative
+	// decimal. Startup value is usually 0; any retained $SYS/*
+	// delivery during subscribe could push the value higher,
+	// which is still a valid observation.
+	if topic != mqtt.SysMessagesSentTopic() {
+		t.Errorf("topic: got %q, want %q", topic, mqtt.SysMessagesSentTopic())
+	}
+	n, err := strconv.Atoi(string(payload))
+	if err != nil {
+		t.Fatalf("payload not ASCII decimal: %q", payload)
+	}
+	if n < 0 {
+		t.Errorf("messages sent: got %d, want >= 0", n)
+	}
+}
