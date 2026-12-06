@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.72.0 (2026-12-06)
+
+### Features
+
+- **broker/mqtt:** topic alias (outbound) — slice 15 of M4 (#140) (50b42a5)
+
 ## 0.71.0 (2026-12-06)
 
 ### Features
