@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.83.0 (2026-12-06)
+
+### Features
+
+- **broker/mqtt:** Session Expiry on DISCONNECT — slice 27 of M4 (#152) (41a7e32)
+
 ## 0.82.0 (2026-12-06)
 
 ### Features
