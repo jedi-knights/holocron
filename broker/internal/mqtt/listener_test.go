@@ -3334,3 +3334,98 @@ func TestListener_RetainedReplay_SetsRetainFlag(t *testing.T) {
 		t.Errorf("retained-replay PUBLISH flags 0x%02x: Retain bit not set", frame.Flags)
 	}
 }
+
+// TestListener_Connect_EnhancedAuth_Rejected is the slice-49
+// acceptance: a CONNECT advertising an Authentication Method
+// property that the broker does not support (any value, since
+// the broker supports none) MUST receive a CONNACK with
+// Reason=BadAuthenticationMethod (0x8C) per Section 4.12.1.
+// Previously the broker silently admitted the client and the
+// UserName/Password path handled auth; this guard rejects
+// enhanced-auth attempts cleanly instead.
+func TestListener_Connect_EnhancedAuth_Rejected(t *testing.T) {
+	// Arrange
+	addr, _, cleanup := newTestListener(t)
+	defer cleanup()
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer conn.Close()
+
+	// Build a CONNECT whose Properties advertise Authentication
+	// Method = "SCRAM-SHA-256" (an arbitrary unsupported method).
+	method := "SCRAM-SHA-256"
+	props := []byte{byte(0x15)} // Authentication Method identifier
+	props = appendUTF8(props, method)
+	body := appendUTF8(nil, "MQTT")
+	body = append(body, 5)    // MQTT 5.0
+	body = append(body, 0x02) // Connect Flags: CleanStart
+	body = appendUint16(body, 30)
+	body = appendVarint(body, uint32(len(props)))
+	body = append(body, props...)
+	body = appendUTF8(body, "enhanced-auth-client")
+	packet := []byte{byte(mqtt.PacketConnect) << 4}
+	packet = appendVarint(packet, uint32(len(body)))
+	packet = append(packet, body...)
+
+	// Act
+	if _, err := conn.Write(packet); err != nil {
+		t.Fatalf("write CONNECT: %v", err)
+	}
+	resp := readPacket(t, conn)
+
+	// Assert — CONNACK with Reason=BadAuthenticationMethod.
+	if resp.Type != mqtt.PacketConnack {
+		t.Fatalf("response type: got %v, want CONNACK", resp.Type)
+	}
+	if mqtt.ReasonCode(resp.Body[1]) != mqtt.ReasonBadAuthenticationMethod {
+		t.Errorf("reason: got 0x%02x, want BadAuthenticationMethod (0x8C)", resp.Body[1])
+	}
+}
+
+// TestListener_Connect_AuthDataWithoutMethod_Rejected is the
+// slice-49 companion: Authentication Data in a CONNECT without
+// Authentication Method is a protocol error per Section
+// 3.1.2.11.9 — CONNACK Reason=ProtocolError (0x82).
+func TestListener_Connect_AuthDataWithoutMethod_Rejected(t *testing.T) {
+	// Arrange
+	addr, _, cleanup := newTestListener(t)
+	defer cleanup()
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer conn.Close()
+
+	// Build a CONNECT whose Properties include only Authentication
+	// Data (0x16), no Authentication Method (0x15).
+	authData := []byte{0xDE, 0xAD, 0xBE, 0xEF}
+	props := []byte{byte(0x16)} // Authentication Data identifier
+	props = appendUint16(props, uint16(len(authData)))
+	props = append(props, authData...)
+	body := appendUTF8(nil, "MQTT")
+	body = append(body, 5)
+	body = append(body, 0x02)
+	body = appendUint16(body, 30)
+	body = appendVarint(body, uint32(len(props)))
+	body = append(body, props...)
+	body = appendUTF8(body, "auth-data-only")
+	packet := []byte{byte(mqtt.PacketConnect) << 4}
+	packet = appendVarint(packet, uint32(len(body)))
+	packet = append(packet, body...)
+
+	// Act
+	if _, err := conn.Write(packet); err != nil {
+		t.Fatalf("write CONNECT: %v", err)
+	}
+	resp := readPacket(t, conn)
+
+	// Assert — CONNACK with Reason=ProtocolError.
+	if resp.Type != mqtt.PacketConnack {
+		t.Fatalf("response type: got %v, want CONNACK", resp.Type)
+	}
+	if mqtt.ReasonCode(resp.Body[1]) != mqtt.ReasonProtocolError {
+		t.Errorf("reason: got 0x%02x, want ProtocolError (0x82)", resp.Body[1])
+	}
+}
