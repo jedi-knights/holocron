@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.79.0 (2026-12-06)
+
+### Features
+
+- **broker/mqtt:** SUBSCRIBE RetainHandling=1 — slice 22 of M4 (#147) (1dfbabe)
+
 ## 0.78.0 (2026-12-06)
 
 ### Features
