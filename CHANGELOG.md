@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.55.0 (2026-12-06)
+
+### Features
+
+- **broker/queue,proto,sdk:** credit flow for queue consume — slice 4 of M3 (#123) (aaea44d)
+
 ## 0.54.0 (2026-12-06)
 
 ### Features
