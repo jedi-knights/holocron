@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.96.0 (2026-12-06)
+
+### Features
+
+- **broker/mqtt:** $SYS/broker/messages/received observability — slice 40 of M4 (#165) (1038df1)
+
 ## 0.95.0 (2026-12-06)
 
 ### Features
