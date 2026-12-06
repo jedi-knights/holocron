@@ -198,6 +198,14 @@ func (l *Listener) Listen(addr string, opts ...ListenOption) (net.Addr, error) {
 	l.listener = nl
 	l.mu.Unlock()
 
+	// Publish $SYS/broker/version retained so operator clients
+	// subscribing to $SYS/# at any later time see the broker's
+	// advertised version (Section 4.7.2; slice 35). No-op when
+	// no router is wired (SetRouter not called).
+	if l.router != nil {
+		_, _ = l.router.PublishRetained(sysVersionTopic, []byte(BrokerVersionString))
+	}
+
 	l.wg.Add(1)
 	go l.acceptLoop(nl)
 	return nl.Addr(), nil
@@ -348,6 +356,24 @@ const serverMaxPacketSize uint32 = 1 << 20 // 1 MiB
 // Slice 20 keeps the conn-level cap only; a later slice may thread
 // Receive Maximum per-session.
 const serverReceiveMax uint16 = 128
+
+// sysVersionTopic is the $SYS tree entry the listener publishes
+// once on Listen so operator clients subscribed to $SYS/# can
+// discover the broker's advertised version string (Section 4.7.2
+// reserves $-prefixed topics for broker-internal use). Published
+// retained so late subscribers see the value.
+const sysVersionTopic = "$SYS/broker/version"
+
+// SysVersionTopic returns the topic the broker publishes its
+// version on. Exposed for tests + for dashboards that want to
+// render the literal topic without magic-stringing it.
+func SysVersionTopic() string { return sysVersionTopic }
+
+// BrokerVersionString is the value emitted at $SYS/broker/version.
+// Exported so deployment-level code can override at link time if
+// needed; defaults to "holocron" so a basic smoke test does not
+// need to track release numbers.
+var BrokerVersionString = "holocron"
 
 func (c *connState) send(b []byte) error {
 	c.writeMu.Lock()
