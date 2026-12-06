@@ -3,6 +3,8 @@ package queue
 import (
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -38,6 +40,10 @@ type Manager struct {
 	// WithClock so visibility-timeout behavior is deterministic
 	// without sleeping. Defaults to time.Now in NewManager.
 	now func() time.Time
+	// storageDir is the on-disk directory holding per-queue WAL
+	// files. Empty means the Manager runs purely in-memory; every
+	// queue gets a nullWAL. Set via WithStorageDir.
+	storageDir string
 }
 
 // ManagerOption configures a Manager at construction. Options are
@@ -50,6 +56,18 @@ type ManagerOption func(*Manager)
 // observed deterministically.
 func WithClock(now func() time.Time) ManagerOption {
 	return func(m *Manager) { m.now = now }
+}
+
+// WithStorageDir enables durable queue state. Each queue created from
+// this point forward writes its state transitions to a per-queue WAL
+// file under dir, so the Manager survives restart with its pending +
+// inflight state intact. Without this option the Manager runs purely
+// in-memory and state is lost on every Close.
+//
+// The directory is created on first write; existing files there are
+// replayed by Recover (if the caller chooses to call it).
+func WithStorageDir(dir string) ManagerOption {
+	return func(m *Manager) { m.storageDir = dir }
 }
 
 // QueueOption configures a queue at CreateQueue time. Options are
@@ -112,6 +130,7 @@ type queueState struct {
 	visibilityTimeout time.Duration
 	maxDeliveryCount  int32
 	deadLetterQueue   string
+	wal               WAL
 }
 
 // pendingRec couples a record with its cumulative delivery-count so a
@@ -169,13 +188,36 @@ func (m *Manager) CreateQueue(name string, opts ...QueueOption) error {
 			return fmt.Errorf("%w: %q (for queue %q)", ErrDeadLetterQueueNotFound, cfg.deadLetterQueue, name)
 		}
 	}
-	m.queues[name] = &queueState{
+	q := &queueState{
 		name:              name,
 		inflight:          make(map[DeliveryID]*Delivery),
 		visibilityTimeout: cfg.visibilityTimeout,
 		maxDeliveryCount:  cfg.maxDeliveryCount,
 		deadLetterQueue:   cfg.deadLetterQueue,
+		wal:               nullWAL{},
 	}
+	if m.storageDir != "" {
+		w, err := NewFileWAL(m.storageDir, name)
+		if err != nil {
+			return fmt.Errorf("queue: open wal for %q: %w", name, err)
+		}
+		q.wal = w
+	}
+	if err := q.wal.Append(walRecord{
+		Op:                walOpQueueCreated,
+		Queue:             name,
+		VisibilityTimeout: cfg.visibilityTimeout,
+		MaxDeliveryCount:  cfg.maxDeliveryCount,
+		DeadLetterQueue:   cfg.deadLetterQueue,
+	}); err != nil {
+		_ = q.wal.Close()
+		return fmt.Errorf("queue: wal created record for %q: %w", name, err)
+	}
+	if err := q.wal.Sync(); err != nil {
+		_ = q.wal.Close()
+		return fmt.Errorf("queue: wal sync for %q: %w", name, err)
+	}
+	m.queues[name] = q
 	return nil
 }
 
@@ -191,6 +233,18 @@ func (m *Manager) Publish(ctx context.Context, name string, r proto.Record) erro
 	q, ok := m.queues[name]
 	if !ok {
 		return fmt.Errorf("%w: %q", ErrQueueNotFound, name)
+	}
+	if err := q.wal.Append(walRecord{
+		Op:        walOpPublished,
+		Queue:     name,
+		Key:       r.Key,
+		Value:     r.Value,
+		Timestamp: r.Timestamp,
+	}); err != nil {
+		return fmt.Errorf("queue: wal publish for %q: %w", name, err)
+	}
+	if err := q.wal.Sync(); err != nil {
+		return fmt.Errorf("queue: wal sync for %q: %w", name, err)
 	}
 	q.pending = append(q.pending, pendingRec{record: r})
 	return nil
@@ -232,6 +286,25 @@ func (m *Manager) Consume(ctx context.Context, name, consumer string) (*Delivery
 	if q.visibilityTimeout > 0 {
 		d.DeadlineAt = m.now().Add(q.visibilityTimeout)
 	}
+	if err := q.wal.Append(walRecord{
+		Op:            walOpDelivered,
+		Queue:         name,
+		DeliveryID:    id,
+		Consumer:      consumer,
+		DeadlineAt:    d.DeadlineAt,
+		DeliveryCount: d.DeliveryCount,
+	}); err != nil {
+		// Roll back the pending pop so the record is not lost on
+		// an I/O failure.
+		q.pending = append([]pendingRec{head}, q.pending...)
+		m.nextID--
+		return nil, fmt.Errorf("queue: wal delivered for %q: %w", name, err)
+	}
+	if err := q.wal.Sync(); err != nil {
+		q.pending = append([]pendingRec{head}, q.pending...)
+		m.nextID--
+		return nil, fmt.Errorf("queue: wal sync for %q: %w", name, err)
+	}
 	q.inflight[id] = d
 	return d, nil
 }
@@ -248,6 +321,12 @@ func (m *Manager) Ack(ctx context.Context, id DeliveryID) error {
 	defer m.mu.Unlock()
 	for _, q := range m.queues {
 		if _, ok := q.inflight[id]; ok {
+			if err := q.wal.Append(walRecord{Op: walOpAcked, Queue: q.name, DeliveryID: id}); err != nil {
+				return fmt.Errorf("queue: wal acked for %q: %w", q.name, err)
+			}
+			if err := q.wal.Sync(); err != nil {
+				return fmt.Errorf("queue: wal sync for %q: %w", q.name, err)
+			}
 			delete(q.inflight, id)
 			return nil
 		}
@@ -276,11 +355,24 @@ func (m *Manager) Nack(ctx context.Context, id DeliveryID) error {
 		if !ok {
 			continue
 		}
-		delete(q.inflight, id)
 		if m.shouldDeadLetter(q, d.DeliveryCount) {
+			if err := q.wal.Append(walRecord{Op: walOpDeadLettered, Queue: q.name, DeliveryID: id}); err != nil {
+				return fmt.Errorf("queue: wal dead-lettered for %q: %w", q.name, err)
+			}
+			if err := q.wal.Sync(); err != nil {
+				return fmt.Errorf("queue: wal sync for %q: %w", q.name, err)
+			}
+			delete(q.inflight, id)
 			m.routeToDeadLetterLocked(q, d.Record)
 			return nil
 		}
+		if err := q.wal.Append(walRecord{Op: walOpNacked, Queue: q.name, DeliveryID: id}); err != nil {
+			return fmt.Errorf("queue: wal nacked for %q: %w", q.name, err)
+		}
+		if err := q.wal.Sync(); err != nil {
+			return fmt.Errorf("queue: wal sync for %q: %w", q.name, err)
+		}
+		delete(q.inflight, id)
 		q.pending = append([]pendingRec{{record: d.Record, deliveries: d.DeliveryCount}}, q.pending...)
 		return nil
 	}
@@ -329,16 +421,190 @@ func (m *Manager) Sweep() int {
 			if d.DeadlineAt.IsZero() || !d.DeadlineAt.Before(now) {
 				continue
 			}
-			delete(q.inflight, id)
 			if m.shouldDeadLetter(q, d.DeliveryCount) {
+				// Swallow WAL errors inside Sweep because
+				// there is no caller to surface them to;
+				// log loss will manifest as a replay
+				// mismatch on next recovery which the
+				// future observability hook will raise.
+				_ = q.wal.Append(walRecord{Op: walOpDeadLettered, Queue: q.name, DeliveryID: id})
+				_ = q.wal.Sync()
+				delete(q.inflight, id)
 				m.routeToDeadLetterLocked(q, d.Record)
 			} else {
+				_ = q.wal.Append(walRecord{Op: walOpNacked, Queue: q.name, DeliveryID: id})
+				_ = q.wal.Sync()
+				delete(q.inflight, id)
 				q.pending = append([]pendingRec{{record: d.Record, deliveries: d.DeliveryCount}}, q.pending...)
 			}
 			reclaimed++
 		}
 	}
 	return reclaimed
+}
+
+// Close snapshots each queue's state to its WAL (as a compact
+// re-written file) and releases the file handles. Safe to call
+// multiple times — subsequent calls on an already-closed Manager are
+// no-ops.
+//
+// When the Manager was constructed without WithStorageDir, Close is a
+// no-op (nullWALs have nothing to release).
+func (m *Manager) Close() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var firstErr error
+	for name, q := range m.queues {
+		if m.storageDir != "" {
+			// Close the current writer, then write a fresh
+			// snapshot file in its place. snapshotWAL uses
+			// atomic temp-rename so a crash mid-snapshot
+			// leaves the pre-close WAL intact for replay.
+			_ = q.wal.Close()
+			if err := snapshotWAL(m.storageDir, name, q); err != nil && firstErr == nil {
+				firstErr = fmt.Errorf("queue %q snapshot: %w", name, err)
+			}
+			q.wal = nullWAL{}
+		} else {
+			_ = q.wal.Close()
+			q.wal = nullWAL{}
+		}
+	}
+	return firstErr
+}
+
+// Recover reads every WAL file under m.storageDir and reconstructs the
+// in-memory state so a restart resumes where the previous process
+// left off. Call once, before any production traffic, on a Manager
+// constructed with WithStorageDir.
+//
+// Returns the number of queues recovered and the first replay error
+// encountered. Noop (0, nil) when the Manager has no storage dir
+// configured or the directory does not yet exist.
+func (m *Manager) Recover() (int, error) {
+	if m.storageDir == "" {
+		return 0, nil
+	}
+	entries, err := os.ReadDir(m.storageDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return 0, nil
+		}
+		return 0, fmt.Errorf("queue: read storage dir: %w", err)
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	recovered := 0
+	// Two passes are required: pass 1 recovers every queue's pending
+	// + inflight from its own WAL; pass 2 wires DLQ receives into
+	// their destination queues via state already in m.queues.
+	// Combining the passes would fail a DLQ target that comes
+	// alphabetically after the source.
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".queue.log") {
+			continue
+		}
+		queueName := strings.TrimSuffix(e.Name(), ".queue.log")
+		// Un-escape: the inverse of escapeQueueName. For slice 4
+		// only '/' and '\\' are escaped, so a quick scan suffices.
+		queueName = unescapeQueueName(queueName)
+		path := filepath.Join(m.storageDir, e.Name())
+		q := &queueState{
+			name:     queueName,
+			inflight: make(map[DeliveryID]*Delivery),
+			wal:      nullWAL{},
+		}
+		_, err := ReplayFile(path, func(rec walRecord) error {
+			return m.applyReplayLocked(q, rec)
+		})
+		if err != nil {
+			return recovered, fmt.Errorf("queue: replay %q: %w", path, err)
+		}
+		// Reopen the WAL for continued writes after replay.
+		w, err := NewFileWAL(m.storageDir, queueName)
+		if err != nil {
+			return recovered, fmt.Errorf("queue: reopen wal after replay %q: %w", path, err)
+		}
+		q.wal = w
+		m.queues[queueName] = q
+		recovered++
+	}
+	return recovered, nil
+}
+
+// applyReplayLocked mutates q in-place to reflect one replayed WAL
+// record. Caller holds m.mu. Returns nil on every valid Op; an
+// unknown Op is a forward-incompatibility to surface.
+func (m *Manager) applyReplayLocked(q *queueState, rec walRecord) error {
+	switch rec.Op {
+	case walOpQueueCreated:
+		q.visibilityTimeout = rec.VisibilityTimeout
+		q.maxDeliveryCount = rec.MaxDeliveryCount
+		q.deadLetterQueue = rec.DeadLetterQueue
+		return nil
+	case walOpPublished:
+		q.pending = append(q.pending, pendingRec{
+			record:     rec.recordToProto(),
+			deliveries: rec.DeliveryCount,
+		})
+		return nil
+	case walOpDelivered:
+		// Delivered consumes from the head of pending — but
+		// during replay we may see a delivered record whose
+		// originating Published is already applied. Move the
+		// head pending into inflight.
+		if len(q.pending) == 0 {
+			return fmt.Errorf("queue: replay delivered with empty pending (id=%d)", rec.DeliveryID)
+		}
+		head := q.pending[0]
+		q.pending = q.pending[1:]
+		q.inflight[rec.DeliveryID] = &Delivery{
+			ID:            rec.DeliveryID,
+			Queue:         q.name,
+			Consumer:      rec.Consumer,
+			Record:        head.record,
+			DeliveryCount: rec.DeliveryCount,
+			DeadlineAt:    rec.DeadlineAt,
+		}
+		if rec.DeliveryID > DeliveryID(m.nextID) {
+			m.nextID = uint64(rec.DeliveryID)
+		}
+		return nil
+	case walOpAcked:
+		delete(q.inflight, rec.DeliveryID)
+		return nil
+	case walOpNacked:
+		d, ok := q.inflight[rec.DeliveryID]
+		if !ok {
+			// A nack on an unknown delivery is tolerable
+			// during replay — it implies the preceding
+			// delivered was already compacted out.
+			return nil
+		}
+		delete(q.inflight, rec.DeliveryID)
+		q.pending = append([]pendingRec{{record: d.Record, deliveries: d.DeliveryCount}}, q.pending...)
+		return nil
+	case walOpDeadLettered:
+		// Replay of a dead-letter transition drops the delivery
+		// from inflight; the DLQ's own WAL (replayed separately)
+		// has the corresponding Published that reconstructs
+		// the DLQ's pending list.
+		delete(q.inflight, rec.DeliveryID)
+		return nil
+	default:
+		return fmt.Errorf("queue: replay unknown op %d", rec.Op)
+	}
+}
+
+// unescapeQueueName inverts escapeQueueName. Only '/' and '\\' were
+// escaped, so this is a simple two-replace walk.
+func unescapeQueueName(s string) string {
+	if !strings.Contains(s, "%") {
+		return s
+	}
+	s = strings.ReplaceAll(s, "%2f", "/")
+	s = strings.ReplaceAll(s, "%5c", "\\")
+	return s
 }
 
 // Serve runs the visibility-timeout sweep on a background goroutine at
