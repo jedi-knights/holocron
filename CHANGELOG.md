@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.51.0 (2026-12-06)
+
+### Features
+
+- **cli,pubsub:** holocronctl pubsub tree — slice 6 of M2 (#119) (5a029bb)
+
 ## 0.50.0 (2026-12-06)
 
 ### Features
