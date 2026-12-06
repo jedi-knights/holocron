@@ -39,6 +39,7 @@ type MQTTOption func(*mqttOpts)
 
 type mqttOpts struct {
 	tlsConfig *tls.Config
+	authFn    mqtt.AuthFunc
 }
 
 // WithMQTTTLS wraps the MQTT listener in TLS using the supplied
@@ -47,6 +48,18 @@ type mqttOpts struct {
 // separate cert chain for the MQTT port.
 func WithMQTTTLS(cfg *tls.Config) MQTTOption {
 	return func(o *mqttOpts) { o.tlsConfig = cfg }
+}
+
+// MQTTAuthFunc is the embed-level alias for mqtt.AuthFunc so
+// callers do not need to import broker/internal/mqtt directly.
+type MQTTAuthFunc = mqtt.AuthFunc
+
+// WithMQTTAuth installs a UserName/Password validator on the MQTT
+// listener. Return ok=false + a reason code to reject the CONNECT;
+// a nil callback (the default) admits every client regardless of
+// credentials.
+func WithMQTTAuth(fn MQTTAuthFunc) MQTTOption {
+	return func(o *mqttOpts) { o.authFn = fn }
 }
 
 // ListenMQTT starts an MQTT 5.0 TCP listener on addr. Clients that
@@ -73,6 +86,9 @@ func (b *Broker) ListenMQTT(addr string, opts ...MQTTOption) (string, error) {
 	}
 	l := mqtt.NewListener(b.sessions)
 	l.SetRouter(b.pubsub)
+	if cfg.authFn != nil {
+		l.SetAuth(cfg.authFn)
+	}
 	b.mqttListener = l
 	b.mu.Unlock()
 	var listenOpts []mqtt.ListenOption
