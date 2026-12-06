@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.46.0 (2026-12-06)
+
+### Features
+
+- **broker/pubsub:** subject-tree router with MQTT-style wildcards — slice 1 of M2 (#114) (c2b6b85)
+
 ## 0.45.0 (2026-12-06)
 
 ### Features
