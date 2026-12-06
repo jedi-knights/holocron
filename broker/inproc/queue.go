@@ -103,5 +103,14 @@ func (t *Transport) QueueNack(ctx context.Context, deliveryID uint64) error {
 	return t.queues.Nack(ctx, brokerqueue.DeliveryID(deliveryID))
 }
 
+// QueueFlow arms AMQP-style link credit for one (queue, consumer).
+// See sdk.QueueTransport.QueueFlow.
+func (t *Transport) QueueFlow(_ context.Context, queue, consumer string, credit uint32) error {
+	if t.queues == nil {
+		return errQueueManagerUnset
+	}
+	return t.queues.SetCredit(queue, consumer, credit)
+}
+
 // Compile-time check that *Transport satisfies sdk.QueueTransport.
 var _ sdk.QueueTransport = (*Transport)(nil)

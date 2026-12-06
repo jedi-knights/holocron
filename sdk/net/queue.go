@@ -70,6 +70,13 @@ func (t *Transport) QueueNack(ctx context.Context, deliveryID uint64) error {
 	return err
 }
 
+// QueueFlow arms AMQP-style link credit for one (queue, consumer).
+// See sdk.QueueTransport.QueueFlow.
+func (t *Transport) QueueFlow(ctx context.Context, queue, consumer string, credit uint32) error {
+	_, err := t.do(ctx, proto.OpQueueFlow, proto.QueueFlowRequest{Queue: queue, Consumer: consumer, Credit: credit}.Encode())
+	return err
+}
+
 // Compile-time check that *Transport satisfies sdk.QueueTransport.
 var _ sdk.QueueTransport = (*Transport)(nil)
 

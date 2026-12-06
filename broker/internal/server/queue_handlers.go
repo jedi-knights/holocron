@@ -124,6 +124,25 @@ func classifyQueueError(err error) proto.Status {
 	}
 }
 
+// handleQueueFlow routes OpQueueFlow (v12, M3 slice 4). Arms an
+// AMQP-style credit cap for one (queue, consumer) pair. Pre-slice-4
+// consumers never send this opcode and continue to see unbounded
+// inflight.
+func (s *Server) handleQueueFlow(reqID uint32, body []byte, w io.Writer) error {
+	if s.queues == nil {
+		return proto.WriteErrorResponse(w, proto.OpQueueFlow, reqID, proto.StatusInvalidRequest,
+			"queue manager not configured on this broker")
+	}
+	req, err := proto.DecodeQueueFlowRequest(body)
+	if err != nil {
+		return proto.WriteErrorResponse(w, proto.OpQueueFlow, reqID, proto.StatusInvalidRequest, err.Error())
+	}
+	if err := s.queues.SetCredit(req.Queue, req.Consumer, req.Credit); err != nil {
+		return proto.WriteErrorResponse(w, proto.OpQueueFlow, reqID, classifyQueueError(err), err.Error())
+	}
+	return proto.WriteResponse(w, proto.OpQueueFlow, reqID, proto.StatusOK, proto.QueueFlowResponse{}.Encode())
+}
+
 // handleQueuePublish routes OpQueuePublish (v12).
 func (s *Server) handleQueuePublish(reqID uint32, body []byte, w io.Writer) error {
 	if s.queues == nil {

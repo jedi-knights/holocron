@@ -61,6 +61,15 @@ type QueueTransport interface {
 	// if the source queue has a max-delivery-count and this
 	// delivery is at the cap).
 	QueueNack(ctx context.Context, deliveryID uint64) error
+
+	// QueueFlow arms AMQP-style link credit for one (queue,
+	// consumer) pair (M3 slice 4). While a credit entry exists,
+	// the broker delivers at most credit messages to this consumer
+	// before an Ack / Nack / visibility-timeout reclaim frees a
+	// slot. Credit=0 blocks QueueConsume entirely. A (queue,
+	// consumer) that never calls QueueFlow sees no cap — pre-
+	// slice-4 clients keep their original unbounded behavior.
+	QueueFlow(ctx context.Context, queue, consumer string, credit uint32) error
 }
 
 // ErrQueueUnsupported is returned by NewQueueClient when the supplied
@@ -122,4 +131,10 @@ func (c *QueueClient) Ack(ctx context.Context, deliveryID uint64) error {
 // Nack returns a delivery for redelivery.
 func (c *QueueClient) Nack(ctx context.Context, deliveryID uint64) error {
 	return c.t.QueueNack(ctx, deliveryID)
+}
+
+// Flow arms AMQP-style link credit for this client's (queue,
+// consumer) pair. See QueueTransport.QueueFlow.
+func (c *QueueClient) Flow(ctx context.Context, credit uint32) error {
+	return c.t.QueueFlow(ctx, c.queue, c.consumer, credit)
 }

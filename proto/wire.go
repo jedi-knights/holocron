@@ -213,6 +213,16 @@ const (
 	// Operator-facing introspection — no delivery semantics.
 	// v12 opcode (M2 slice 6).
 	OpPubSubTree OpCode = 0x22
+	// OpQueueFlow arms AMQP-style link credit for one (queue,
+	// consumer) pair. While a credit entry exists, the broker's
+	// Consume response refuses to hand out a delivery once the
+	// consumer's inflight count has reached the credit value.
+	// Ack / Nack / visibility-timeout reclaim all free capacity
+	// back up. Credit=0 blocks Consume entirely until the next
+	// OpQueueFlow raises it. Consumers that never send OpQueueFlow
+	// see no cap — pre-slice-4 clients keep their original
+	// unbounded behavior. v12 opcode (M3 slice 4).
+	OpQueueFlow OpCode = 0x23
 )
 
 // Status is the first byte of every response body.
@@ -2105,6 +2115,49 @@ type QueuePublishResponse struct{}
 func (QueuePublishResponse) Encode() []byte { return nil }
 func DecodeQueuePublishResponse([]byte) (QueuePublishResponse, error) {
 	return QueuePublishResponse{}, nil
+}
+
+// QueueFlowRequest arms AMQP-style link credit for one (queue,
+// consumer) pair. Credit is an absolute cap: the broker will deliver
+// at most Credit messages to this consumer without waiting for Ack
+// (or Nack / visibility-timeout reclaim). Credit=0 blocks Consume
+// entirely until a later QueueFlowRequest raises it. v12 opcode
+// (M3 slice 4).
+type QueueFlowRequest struct {
+	Queue    string
+	Consumer string
+	Credit   uint32
+}
+
+func (r QueueFlowRequest) Encode() []byte {
+	b := encodeString(nil, r.Queue)
+	b = encodeString(b, r.Consumer)
+	return binary.BigEndian.AppendUint32(b, r.Credit)
+}
+
+func DecodeQueueFlowRequest(b []byte) (QueueFlowRequest, error) {
+	q, n, err := decodeString(b)
+	if err != nil {
+		return QueueFlowRequest{}, fmt.Errorf("proto: QueueFlowRequest queue: %w", err)
+	}
+	b = b[n:]
+	c, n, err := decodeString(b)
+	if err != nil {
+		return QueueFlowRequest{}, fmt.Errorf("proto: QueueFlowRequest consumer: %w", err)
+	}
+	b = b[n:]
+	if len(b) < 4 {
+		return QueueFlowRequest{}, errors.New("proto: short QueueFlowRequest credit")
+	}
+	return QueueFlowRequest{Queue: q, Consumer: c, Credit: binary.BigEndian.Uint32(b[:4])}, nil
+}
+
+// QueueFlowResponse is empty on success.
+type QueueFlowResponse struct{}
+
+func (QueueFlowResponse) Encode() []byte { return nil }
+func DecodeQueueFlowResponse([]byte) (QueueFlowResponse, error) {
+	return QueueFlowResponse{}, nil
 }
 
 // PubSubPublishRequest fans a payload out to every subscriber whose
