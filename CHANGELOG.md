@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.92.0 (2026-12-06)
+
+### Features
+
+- **broker/mqtt:** $SYS/broker/clients/connected observability — slice 36 of M4 (#161) (2c87030)
+
 ## 0.91.0 (2026-12-06)
 
 ### Features
