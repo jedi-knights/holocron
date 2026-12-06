@@ -195,6 +195,19 @@ const (
 	// OpProduce (log append) because queues do not have partitions
 	// — the wire shape carries only (queue name, record). v12 opcode.
 	OpQueuePublish OpCode = 0x1E
+	// OpPubSubPublish fans a message out to every subscriber whose
+	// filter matches the supplied topic. Fire-and-forget at QoS 0 —
+	// the response byte count is the number of subscribers reached,
+	// not a durability ack. v12 opcode (M2 slice 3).
+	OpPubSubPublish OpCode = 0x1F
+	// OpPubSubSubscribe registers interest in a topic filter.
+	// Client supplies a SubscriptionID (unique per connection) so
+	// subsequent unsub + delivery ops refer to the same stream
+	// without an extra round trip. v12 opcode.
+	OpPubSubSubscribe OpCode = 0x20
+	// OpPubSubUnsubscribe cancels interest for a SubscriptionID
+	// registered via OpPubSubSubscribe. v12 opcode.
+	OpPubSubUnsubscribe OpCode = 0x21
 )
 
 // Status is the first byte of every response body.
@@ -2087,6 +2100,109 @@ type QueuePublishResponse struct{}
 func (QueuePublishResponse) Encode() []byte { return nil }
 func DecodeQueuePublishResponse([]byte) (QueuePublishResponse, error) {
 	return QueuePublishResponse{}, nil
+}
+
+// PubSubPublishRequest fans a payload out to every subscriber whose
+// filter matches topic. v12.
+type PubSubPublishRequest struct {
+	Topic   string
+	Payload []byte
+}
+
+func (r PubSubPublishRequest) Encode() []byte {
+	b := encodeString(nil, r.Topic)
+	return encodeBytes(b, r.Payload)
+}
+
+func DecodePubSubPublishRequest(b []byte) (PubSubPublishRequest, error) {
+	topic, n, err := decodeString(b)
+	if err != nil {
+		return PubSubPublishRequest{}, err
+	}
+	b = b[n:]
+	payload, _, err := decodeBytes(b)
+	if err != nil {
+		return PubSubPublishRequest{}, fmt.Errorf("proto: PubSubPublishRequest payload: %w", err)
+	}
+	return PubSubPublishRequest{Topic: topic, Payload: payload}, nil
+}
+
+// PubSubPublishResponse carries the fan-out count — how many
+// subscribers received the message. Zero is valid (no matches) and
+// is not an error.
+type PubSubPublishResponse struct {
+	Delivered int32
+}
+
+func (r PubSubPublishResponse) Encode() []byte {
+	return binary.BigEndian.AppendUint32(nil, uint32(r.Delivered))
+}
+
+func DecodePubSubPublishResponse(b []byte) (PubSubPublishResponse, error) {
+	if len(b) < 4 {
+		return PubSubPublishResponse{}, errors.New("proto: short PubSubPublishResponse")
+	}
+	return PubSubPublishResponse{Delivered: int32(binary.BigEndian.Uint32(b[:4]))}, nil
+}
+
+// PubSubSubscribeRequest registers interest in a filter. SubscriptionID
+// is client-chosen and must be unique per connection so subsequent
+// Unsubscribe + delivery ops can refer to this stream in one round
+// trip. Zero is reserved (illegal) to catch accidentally-unset IDs.
+// v12.
+type PubSubSubscribeRequest struct {
+	SubscriptionID uint64
+	Filter         string
+}
+
+func (r PubSubSubscribeRequest) Encode() []byte {
+	b := binary.BigEndian.AppendUint64(nil, r.SubscriptionID)
+	return encodeString(b, r.Filter)
+}
+
+func DecodePubSubSubscribeRequest(b []byte) (PubSubSubscribeRequest, error) {
+	if len(b) < 8 {
+		return PubSubSubscribeRequest{}, errors.New("proto: short PubSubSubscribeRequest")
+	}
+	id := binary.BigEndian.Uint64(b[:8])
+	filter, _, err := decodeString(b[8:])
+	if err != nil {
+		return PubSubSubscribeRequest{}, fmt.Errorf("proto: PubSubSubscribeRequest filter: %w", err)
+	}
+	return PubSubSubscribeRequest{SubscriptionID: id, Filter: filter}, nil
+}
+
+// PubSubSubscribeResponse is empty on success; the server's record of
+// (connection, SubscriptionID → filter) is the durable state.
+type PubSubSubscribeResponse struct{}
+
+func (PubSubSubscribeResponse) Encode() []byte { return nil }
+func DecodePubSubSubscribeResponse([]byte) (PubSubSubscribeResponse, error) {
+	return PubSubSubscribeResponse{}, nil
+}
+
+// PubSubUnsubscribeRequest cancels a prior Subscribe. v12.
+type PubSubUnsubscribeRequest struct {
+	SubscriptionID uint64
+}
+
+func (r PubSubUnsubscribeRequest) Encode() []byte {
+	return binary.BigEndian.AppendUint64(nil, r.SubscriptionID)
+}
+
+func DecodePubSubUnsubscribeRequest(b []byte) (PubSubUnsubscribeRequest, error) {
+	if len(b) < 8 {
+		return PubSubUnsubscribeRequest{}, errors.New("proto: short PubSubUnsubscribeRequest")
+	}
+	return PubSubUnsubscribeRequest{SubscriptionID: binary.BigEndian.Uint64(b[:8])}, nil
+}
+
+// PubSubUnsubscribeResponse is empty on success.
+type PubSubUnsubscribeResponse struct{}
+
+func (PubSubUnsubscribeResponse) Encode() []byte { return nil }
+func DecodePubSubUnsubscribeResponse([]byte) (PubSubUnsubscribeResponse, error) {
+	return PubSubUnsubscribeResponse{}, nil
 }
 
 // ===== Internal helpers =====
