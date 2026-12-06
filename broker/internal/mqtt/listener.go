@@ -762,12 +762,23 @@ func (l *Listener) handleSubscribe(state *connState, flags byte, body []byte) er
 			}
 			_ = state.send(EncodePublish(p))
 		}
-		// Section 3.8.3.1 RetainHandling: value 2 suppresses the
-		// retained-message replay at subscribe time (values 0 and
-		// 1 both replay; "send if new" vs "always send" is a
-		// per-client bookkeeping concern that slice 21 does not
-		// implement — both fall through to "replay").
-		replayRetained := f.RetainHandling != 2
+		// Section 3.8.3.1 RetainHandling:
+		//   0 — always replay retained messages at subscribe time
+		//   1 — replay only if the subscription does not currently
+		//       exist for this conn (i.e. a fresh filter, not a
+		//       re-subscribe)
+		//   2 — never replay at subscribe time
+		// Capture "existed" under the subs mutex before registering.
+		state.subsMu.Lock()
+		_, existed := state.subs[filter]
+		state.subsMu.Unlock()
+		replayRetained := true
+		switch f.RetainHandling {
+		case 2:
+			replayRetained = false
+		case 1:
+			replayRetained = !existed
+		}
 		rsub, err := l.router.SubscribeOpt(filter, handler, replayRetained)
 		if err != nil {
 			reasons = append(reasons, ReasonTopicFilterInvalid)
