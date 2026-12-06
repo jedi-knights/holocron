@@ -130,5 +130,22 @@ func (t *Transport) PubSubUnsubscribe(_ context.Context, subscriptionID uint64) 
 	return nil
 }
 
+// PubSubTree returns the operator snapshot used by `holocronctl
+// pubsub tree`. The inproc path does not track drops (that is a
+// server concern); returns zero DroppedTotal.
+func (t *Transport) PubSubTree(_ context.Context) (sdk.PubSubTreeSnapshot, error) {
+	if t.pubsub == nil {
+		return sdk.PubSubTreeSnapshot{}, errPubSubUnset
+	}
+	infos := t.pubsub.Subscriptions()
+	out := sdk.PubSubTreeSnapshot{
+		Filters: make([]sdk.PubSubFilterInfo, len(infos)),
+	}
+	for i, info := range infos {
+		out.Filters[i] = sdk.PubSubFilterInfo{Filter: info.Filter, Count: int32(info.Count)}
+	}
+	return out, nil
+}
+
 // Compile-time check that *Transport satisfies sdk.PubSubTransport.
 var _ sdk.PubSubTransport = (*Transport)(nil)

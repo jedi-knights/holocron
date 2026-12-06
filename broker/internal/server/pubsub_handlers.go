@@ -200,6 +200,27 @@ func drainSubscriber(sub *pubsubSubscriber) []proto.PubSubMessage {
 	return out
 }
 
+// handlePubSubTree routes OpPubSubTree — operator-facing snapshot
+// of every active filter + the broker-global drop counter. Called
+// by `holocronctl pubsub tree`.
+func (s *Server) handlePubSubTree(reqID uint32, w io.Writer) error {
+	if s.pubsub == nil {
+		return proto.WriteErrorResponse(w, proto.OpPubSubTree, reqID, proto.StatusInvalidRequest,
+			"pub/sub not configured on this broker")
+	}
+	subs := s.pubsub.router.Subscriptions()
+	filters := make([]proto.PubSubFilterInfo, len(subs))
+	for i, info := range subs {
+		filters[i] = proto.PubSubFilterInfo{Filter: info.Filter, Count: int32(info.Count)}
+	}
+	var dropped int64
+	if s.pubsub.dropCounter != nil {
+		dropped = s.pubsub.dropCounter.Load()
+	}
+	resp := proto.PubSubTreeResponse{Filters: filters, DroppedTotal: dropped}
+	return proto.WriteResponse(w, proto.OpPubSubTree, reqID, proto.StatusOK, resp.Encode())
+}
+
 // handlePubSubUnsubscribe routes OpPubSubUnsubscribe.
 func (s *Server) handlePubSubUnsubscribe(reqID uint32, body []byte, w io.Writer, connID uint64) error {
 	if s.pubsub == nil {

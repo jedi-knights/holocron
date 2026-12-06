@@ -731,6 +731,8 @@ func (s *Server) dispatch(op proto.OpCode, reqID uint32, p auth.Principal, body 
 		return s.handlePubSubSubscribe(reqID, body, w, connID)
 	case proto.OpPubSubUnsubscribe:
 		return s.handlePubSubUnsubscribe(reqID, body, w, connID)
+	case proto.OpPubSubTree:
+		return s.handlePubSubTree(reqID, w)
 	default:
 		return proto.WriteErrorResponse(w, op, reqID, proto.StatusInvalidRequest,
 			fmt.Sprintf("unknown opcode 0x%02x", byte(op)))

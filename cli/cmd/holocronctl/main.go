@@ -40,6 +40,7 @@ Commands:
   queue create      Create a queue with optional visibility timeout / DLQ
   queue publish     Publish one record to a queue
   queue consume     Consume one message from a queue (ack by default)
+  pubsub tree       Print active pub/sub filters + subscriber counts
 
   --version         Print build version and Go runtime info
 
@@ -109,6 +110,7 @@ func run(args []string) error {
 		{"auth", runAuth},
 		{"mirror", runMirror},
 		{"queue", runQueue},
+		{"pubsub", runPubSub},
 	}
 	for _, c := range commands {
 		if c.name == args[0] {

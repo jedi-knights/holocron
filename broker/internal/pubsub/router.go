@@ -259,6 +259,67 @@ func countSubs(n *node, count *int) {
 	}
 }
 
+// FilterInfo aggregates one filter's subscriber count for operator-
+// facing introspection. Multiple subscribers on the same filter
+// collapse to a single FilterInfo with Count > 1.
+type FilterInfo struct {
+	Filter string
+	Count  int
+}
+
+// Subscriptions returns a sorted snapshot of every active filter and
+// its subscriber count. Taken under the router's RLock; publish and
+// subscribe traffic continues concurrently. Used by the slice-6
+// `holocronctl pubsub tree` command for introspection.
+func (r *Router) Subscriptions() []FilterInfo {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	counts := make(map[string]int)
+	collectFilters(r.root, counts)
+	out := make([]FilterInfo, 0, len(counts))
+	for f, c := range counts {
+		out = append(out, FilterInfo{Filter: f, Count: c})
+	}
+	sortFilterInfos(out)
+	return out
+}
+
+// collectFilters walks the trie and accumulates subscriber counts
+// keyed by filter string. Each Subscription knows its own filter so
+// the walk only needs to visit nodes that hold subs — a plain depth-
+// first traversal.
+func collectFilters(n *node, counts map[string]int) {
+	if n == nil {
+		return
+	}
+	for _, s := range n.subs {
+		counts[s.Filter]++
+	}
+	for _, child := range n.children {
+		collectFilters(child, counts)
+	}
+	collectFilters(n.plus, counts)
+	if n.hash != nil {
+		for _, s := range n.hash.subs {
+			counts[s.Filter]++
+		}
+	}
+}
+
+// sortFilterInfos sorts the slice by Filter ascending for deterministic
+// test output + stable CLI display.
+func sortFilterInfos(xs []FilterInfo) {
+	// Insertion sort — the subscriber count is bounded and the
+	// slice stays small in practice (one entry per unique filter).
+	for i := 1; i < len(xs); i++ {
+		j := i
+		for j > 0 && xs[j-1].Filter > xs[j].Filter {
+			xs[j-1], xs[j] = xs[j], xs[j-1]
+			j--
+		}
+	}
+}
+
 // validateFilter enforces the filter syntax before touching the trie.
 // Per MQTT 5.0 Section 4.7.1:
 //   - '#' MUST be the last character of the filter, preceded by '/'
