@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/jedi-knights/holocron/broker/inproc"
@@ -22,6 +23,7 @@ import (
 	"github.com/jedi-knights/holocron/broker/internal/cluster"
 	"github.com/jedi-knights/holocron/broker/internal/groups"
 	"github.com/jedi-knights/holocron/broker/internal/metrics"
+	"github.com/jedi-knights/holocron/broker/internal/pubsub"
 	brokerqueue "github.com/jedi-knights/holocron/broker/internal/queue"
 	"github.com/jedi-knights/holocron/broker/internal/server"
 	"github.com/jedi-knights/holocron/broker/internal/storage"
@@ -54,6 +56,11 @@ type Broker struct {
 	cluster   *cluster.Cluster
 	metrics   *metrics.Registry
 	queues    *brokerqueue.Manager
+	pubsub    *pubsub.Router
+	// pubsubDropped is the broker-global pub/sub drop metric.
+	// Incremented every time a slow subscriber's buffer overflows
+	// (ADR-0011). Exposed via SweepPubSubDropped for tests.
+	pubsubDropped atomic.Int64
 
 	mu          sync.Mutex
 	closed      bool
@@ -102,6 +109,7 @@ func NewMemory() *Broker {
 	queues := brokerqueue.NewManager(
 		brokerqueue.WithNameExistsChecker(topicNameExistsIn(registry)),
 	)
+	router := pubsub.NewRouter()
 	tr := inproc.New(core)
 	tr.SetQueueManager(queues)
 	return &Broker{
@@ -110,6 +118,7 @@ func NewMemory() *Broker {
 		core:      core,
 		transport: tr,
 		metrics:   m,
+		pubsub:    router,
 		queues:    queues,
 	}
 }
@@ -300,6 +309,7 @@ func NewDisk(dir string, opts ...DiskOption) (*Broker, error) {
 	if _, err := queues.Recover(); err != nil {
 		return nil, fmt.Errorf("queue recover: %w", err)
 	}
+	router := pubsub.NewRouter()
 	tr := inproc.New(core)
 	tr.SetQueueManager(queues)
 	b := &Broker{
@@ -309,6 +319,7 @@ func NewDisk(dir string, opts ...DiskOption) (*Broker, error) {
 		transport: tr,
 		cluster:   cl,
 		metrics:   m,
+		pubsub:    router,
 		queues:    queues,
 	}
 
@@ -665,6 +676,13 @@ func (b *Broker) Listen(addr string, opts ...ListenOption) (string, error) {
 	srv := server.New(b.core)
 	if b.queues != nil {
 		srv.SetQueueManager(b.queues)
+	}
+	if b.pubsub != nil {
+		// 256 buffered messages per subscription is the slice-4
+		// default — a slow consumer loses messages above that
+		// cap with a counted drop. ADR-0011 opt-in promotion
+		// to the durable tier lives in M3.
+		srv.SetPubSubRouter(b.pubsub, 256, &b.pubsubDropped)
 	}
 	switch {
 	case cfg.verifier != nil && len(cfg.apiKeys) > 0:

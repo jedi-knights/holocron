@@ -70,12 +70,13 @@ func TestPubSubPublishResponse_RoundTrip(t *testing.T) {
 	}
 }
 
-// TestPubSubSubscribeRequest_RoundTrip covers the subscription ID
-// + filter pair.
+// TestPubSubSubscribeRequest_RoundTrip covers the subscription ID,
+// max-wait, and filter triple added in M2 slice 4's long-poll shape.
 func TestPubSubSubscribeRequest_RoundTrip(t *testing.T) {
 	// Arrange
 	req := PubSubSubscribeRequest{
 		SubscriptionID: 1234567890,
+		MaxWaitMs:      5000,
 		Filter:         "sensors/+/temperature",
 	}
 
@@ -92,10 +93,10 @@ func TestPubSubSubscribeRequest_RoundTrip(t *testing.T) {
 }
 
 // TestPubSubSubscribeRequest_UniversalFilter covers the '#'-alone
-// case — the universal filter.
+// case — the universal filter — and zero max-wait (immediate return).
 func TestPubSubSubscribeRequest_UniversalFilter(t *testing.T) {
 	// Arrange
-	req := PubSubSubscribeRequest{SubscriptionID: 1, Filter: "#"}
+	req := PubSubSubscribeRequest{SubscriptionID: 1, MaxWaitMs: 0, Filter: "#"}
 
 	// Act
 	got, err := DecodePubSubSubscribeRequest(req.Encode())
@@ -106,6 +107,49 @@ func TestPubSubSubscribeRequest_UniversalFilter(t *testing.T) {
 	// Assert
 	if got != req {
 		t.Errorf("round-trip: got %+v, want %+v", got, req)
+	}
+}
+
+// TestPubSubSubscribeResponse_RoundTrip exercises the Messages
+// payload added in M2 slice 4. Covers empty, single, and multiple
+// message responses.
+func TestPubSubSubscribeResponse_RoundTrip(t *testing.T) {
+	cases := []struct {
+		name string
+		resp PubSubSubscribeResponse
+	}{
+		{"empty", PubSubSubscribeResponse{}},
+		{"single", PubSubSubscribeResponse{
+			Messages: []PubSubMessage{{Topic: "t", Payload: []byte("x")}},
+		}},
+		{"multiple", PubSubSubscribeResponse{
+			Messages: []PubSubMessage{
+				{Topic: "sensors/a", Payload: []byte("1")},
+				{Topic: "sensors/b", Payload: []byte("2")},
+				{Topic: "sensors/c", Payload: nil},
+			},
+		}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got, err := DecodePubSubSubscribeResponse(c.resp.Encode())
+			if err != nil {
+				t.Fatalf("Decode: %v", err)
+			}
+			if len(got.Messages) != len(c.resp.Messages) {
+				t.Fatalf("Messages len: got %d, want %d", len(got.Messages), len(c.resp.Messages))
+			}
+			for i := range c.resp.Messages {
+				if got.Messages[i].Topic != c.resp.Messages[i].Topic {
+					t.Errorf("Messages[%d].Topic: got %q, want %q",
+						i, got.Messages[i].Topic, c.resp.Messages[i].Topic)
+				}
+				if !bytes.Equal(got.Messages[i].Payload, c.resp.Messages[i].Payload) {
+					t.Errorf("Messages[%d].Payload: got %q, want %q",
+						i, got.Messages[i].Payload, c.resp.Messages[i].Payload)
+				}
+			}
+		})
 	}
 }
 

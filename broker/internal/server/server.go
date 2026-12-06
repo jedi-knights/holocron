@@ -19,6 +19,7 @@ import (
 	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/jedi-knights/holocron/broker/internal/auth"
@@ -79,6 +80,18 @@ type Server struct {
 	// at startup via SetQueueManager — never reassigned under
 	// concurrent dispatch.
 	queues *brokerqueue.Manager
+
+	// pubsub is the optional ephemeral pub/sub tier state (M2
+	// slice 4+). Nil when the broker was constructed without the
+	// pub/sub router; the four pub/sub opcodes surface
+	// StatusInvalidRequest in that case.
+	pubsub *pubsubState
+
+	// nextConnID allocates a monotonic identifier per accepted
+	// connection so pub/sub subscribers can be keyed by (conn,
+	// SubscriptionID) without relying on net.Conn pointer
+	// identity.
+	nextConnID atomic.Uint64
 }
 
 // SetQueueManager wires the queue overlay into this server. Call
@@ -482,7 +495,7 @@ func (s *Server) Close() error {
 // Everything else returns promptly and dispatches inline.
 func isLongPollOp(op proto.OpCode) bool {
 	switch op {
-	case proto.OpFetch, proto.OpHeartbeat:
+	case proto.OpFetch, proto.OpHeartbeat, proto.OpPubSubSubscribe:
 		return true
 	default:
 		return false
@@ -499,6 +512,8 @@ func isLongPollOp(op proto.OpCode) bool {
 // requests.
 func (s *Server) serveConn(conn net.Conn) {
 	defer s.wg.Done()
+	connID := s.nextConnID.Add(1)
+	defer s.releaseConnPubSub(connID)
 	defer func() {
 		s.mu.Lock()
 		delete(s.conns, conn)
@@ -568,7 +583,7 @@ readLoop:
 			go func(op proto.OpCode, reqID uint32, body []byte) {
 				defer handlersWG.Done()
 				var buf bytes.Buffer
-				_ = s.dispatch(op, reqID, principal, body, &buf)
+				_ = s.dispatch(op, reqID, principal, body, &buf, connID)
 				if buf.Len() == 0 {
 					return
 				}
@@ -586,7 +601,7 @@ readLoop:
 		// is fine; one connection's requests are naturally ordered
 		// anyway.
 		var buf bytes.Buffer
-		_ = s.dispatch(op, reqID, principal, body, &buf)
+		_ = s.dispatch(op, reqID, principal, body, &buf, connID)
 		if buf.Len() == 0 {
 			continue
 		}
@@ -650,7 +665,7 @@ func (s *Server) handshake(r io.Reader, w io.Writer) (auth.Principal, error) {
 	return principal, proto.WriteResponse(w, op, reqID, proto.StatusOK, []byte{hs.Version})
 }
 
-func (s *Server) dispatch(op proto.OpCode, reqID uint32, p auth.Principal, body []byte, w io.Writer) error {
+func (s *Server) dispatch(op proto.OpCode, reqID uint32, p auth.Principal, body []byte, w io.Writer, connID uint64) error {
 	switch op {
 	case proto.OpProduce:
 		return s.handleProduce(p, reqID, body, w)
@@ -710,6 +725,12 @@ func (s *Server) dispatch(op proto.OpCode, reqID uint32, p auth.Principal, body 
 		return s.handleQueueNack(reqID, body, w)
 	case proto.OpQueuePublish:
 		return s.handleQueuePublish(reqID, body, w)
+	case proto.OpPubSubPublish:
+		return s.handlePubSubPublish(reqID, body, w)
+	case proto.OpPubSubSubscribe:
+		return s.handlePubSubSubscribe(reqID, body, w, connID)
+	case proto.OpPubSubUnsubscribe:
+		return s.handlePubSubUnsubscribe(reqID, body, w, connID)
 	default:
 		return proto.WriteErrorResponse(w, op, reqID, proto.StatusInvalidRequest,
 			fmt.Sprintf("unknown opcode 0x%02x", byte(op)))
