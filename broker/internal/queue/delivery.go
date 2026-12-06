@@ -2,6 +2,7 @@ package queue
 
 import (
 	"errors"
+	"time"
 
 	"github.com/jedi-knights/holocron/proto"
 )
@@ -39,6 +40,15 @@ type Delivery struct {
 	// handed to a consumer. First delivery = 1. Slice 2 increments
 	// on redelivery after visibility timeout; slice 1 always returns 1.
 	DeliveryCount int32
+
+	// DeadlineAt is the instant after which the delivery becomes
+	// available for redelivery to another consumer (or the same
+	// consumer, after Sweep). Zero value means the queue has no
+	// visibility timeout configured — the delivery stays in flight
+	// until an explicit Ack or Nack. Set by Consume as
+	// `now + queue.visibilityTimeout` when the queue was created with
+	// WithVisibilityTimeout.
+	DeadlineAt time.Time
 }
 
 // Sentinel errors a caller can test against via errors.Is.
