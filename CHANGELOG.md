@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.70.0 (2026-12-06)
+
+### Features
+
+- **broker/mqtt:** session takeover — slice 13 of M4 (#138) (099b283)
+
 ## 0.69.0 (2026-12-06)
 
 ### Features
