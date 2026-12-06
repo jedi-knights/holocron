@@ -2,6 +2,7 @@ package session_test
 
 import (
 	"errors"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -267,4 +268,121 @@ func TestStore_Concurrent_AcquireReleaseIsSafe(t *testing.T) {
 	wg.Wait()
 	// Final Sweep should not crash.
 	s.Sweep()
+}
+
+// TestStore_SaveLoad_PreservesSessions is the slice-5 acceptance:
+// Save writes the session table to disk; a fresh Store that Loads
+// the same path finds the sessions registered with their original
+// ExpiryInterval + ExpiresAt. Attached flag is reset to detached
+// because no client holds the restored session.
+func TestStore_SaveLoad_PreservesSessions(t *testing.T) {
+	// Arrange
+	dir := t.TempDir()
+	path := filepath.Join(dir, "sessions.json")
+	clk := newFakeClock(time.Unix(1_700_000_000, 0))
+	s := session.NewStore(session.WithClock(clk.Now))
+	// Two sessions: one detached + unexpired, one still attached.
+	if _, err := s.Acquire("detached", 5*time.Minute); err != nil {
+		t.Fatalf("Acquire detached: %v", err)
+	}
+	if err := s.Release("detached"); err != nil {
+		t.Fatalf("Release detached: %v", err)
+	}
+	if _, err := s.Acquire("attached", 10*time.Minute); err != nil {
+		t.Fatalf("Acquire attached: %v", err)
+	}
+	expectedReleaseAt := clk.Now().Add(5 * time.Minute)
+
+	// Act — persist + load into a fresh Store.
+	if err := s.Save(path); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	s2 := session.NewStore(session.WithClock(clk.Now))
+	if err := s2.Load(path); err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+
+	// Assert — both restored, both now detached, ExpiresAt sane.
+	if got := s2.Size(); got != 2 {
+		t.Fatalf("Size after Load: got %d, want 2", got)
+	}
+	if s2.IsAttached("detached") || s2.IsAttached("attached") {
+		t.Errorf("Load: sessions should be detached after restore, got IsAttached=true for at least one")
+	}
+	got, err := s2.Get("detached")
+	if err != nil {
+		t.Fatalf("Get detached: %v", err)
+	}
+	if got.ExpiryInterval != 5*time.Minute {
+		t.Errorf("detached ExpiryInterval: got %v, want 5m", got.ExpiryInterval)
+	}
+	if !got.ExpiresAt.Equal(expectedReleaseAt) {
+		t.Errorf("detached ExpiresAt: got %v, want %v (preserved from Release)", got.ExpiresAt, expectedReleaseAt)
+	}
+	// The formerly-attached session gets an ExpiresAt equal to
+	// now + ExpiryInterval on Load so it does not linger forever
+	// if its owner never reconnects.
+	got, err = s2.Get("attached")
+	if err != nil {
+		t.Fatalf("Get attached: %v", err)
+	}
+	wantExpiresAt := clk.Now().Add(10 * time.Minute)
+	if !got.ExpiresAt.Equal(wantExpiresAt) {
+		t.Errorf("attached ExpiresAt after Load: got %v, want %v (now + interval)", got.ExpiresAt, wantExpiresAt)
+	}
+}
+
+// TestStore_Load_MissingFile_NoError verifies the first-start path:
+// a Load on a non-existent path returns nil error with an empty
+// store, so NewDisk(dir) can unconditionally call Load without
+// branching on existence.
+func TestStore_Load_MissingFile_NoError(t *testing.T) {
+	// Arrange
+	dir := t.TempDir()
+	path := filepath.Join(dir, "does-not-exist.json")
+	s := session.NewStore()
+
+	// Act
+	err := s.Load(path)
+
+	// Assert
+	if err != nil {
+		t.Fatalf("Load missing: %v", err)
+	}
+	if got := s.Size(); got != 0 {
+		t.Errorf("Size: got %d, want 0", got)
+	}
+}
+
+// TestStore_SaveLoad_SkipsExpiredSessions verifies Load drops any
+// detached session whose ExpiresAt is already in the past — same
+// effect as if Sweep had fired just before shutdown.
+func TestStore_SaveLoad_SkipsExpiredSessions(t *testing.T) {
+	// Arrange
+	dir := t.TempDir()
+	path := filepath.Join(dir, "sessions.json")
+	clk := newFakeClock(time.Unix(1_700_000_000, 0))
+	s := session.NewStore(session.WithClock(clk.Now))
+	if _, err := s.Acquire("stale", 1*time.Second); err != nil {
+		t.Fatalf("Acquire: %v", err)
+	}
+	if err := s.Release("stale"); err != nil {
+		t.Fatalf("Release: %v", err)
+	}
+	// Save with the clock still at t=0; the session's ExpiresAt is t=1s.
+	if err := s.Save(path); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+
+	// Act — Load into a store whose clock is already past expiry.
+	clk.Advance(10 * time.Second)
+	s2 := session.NewStore(session.WithClock(clk.Now))
+	if err := s2.Load(path); err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+
+	// Assert
+	if got := s2.Size(); got != 0 {
+		t.Errorf("Size after Load of expired: got %d, want 0", got)
+	}
 }
