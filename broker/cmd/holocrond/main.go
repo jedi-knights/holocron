@@ -66,6 +66,8 @@ func run(args []string) error {
 	mqttTLSRequireClient := fs.Bool("mqtt-tls-require-client-cert", boolEnvOrDefault("HOLOCRON_MQTT_TLS_REQUIRE_CLIENT_CERT", false), "reject MQTT clients that do not present a cert verified by --mqtt-tls-client-ca")
 	mqttTLSMinVer := fs.String("mqtt-tls-min-version", envOrDefault("HOLOCRON_MQTT_TLS_MIN_VERSION", "1.3"), "minimum TLS version for the MQTT listener: 1.2 or 1.3 (default 1.3)")
 	mqttCredsFile := fs.String("mqtt-credentials-file", envOrDefault("HOLOCRON_MQTT_CREDENTIALS_FILE", ""), "path to a username:password-per-line file; presence enables UserName/Password auth on the MQTT listener")
+	mqttWSListen := fs.String("mqtt-ws-listen", envOrDefault("HOLOCRON_MQTT_WS_LISTEN", ""), "TCP address for the MQTT-over-WebSocket listener (empty disables WS; conventional value is :8083)")
+	mqttWSPath := fs.String("mqtt-ws-path", envOrDefault("HOLOCRON_MQTT_WS_PATH", "/mqtt"), "URL path the MQTT-over-WebSocket listener handles (default /mqtt)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -195,6 +197,51 @@ func run(args []string) error {
 			scheme = "mqtts"
 		}
 		fmt.Printf("mqtt listening on %s (%s, auth=%s)\n", mqttAddr, scheme, authNote)
+
+		if *mqttWSListen != "" {
+			wsAddr, err := b.ListenMQTTWebSocket(*mqttWSListen, *mqttWSPath, mqttOpts...)
+			if err != nil {
+				_ = b.Close()
+				return fmt.Errorf("mqtt ws listen: %w", err)
+			}
+			wsScheme := "ws"
+			if mqttTLSCfg != nil {
+				wsScheme = "wss"
+			}
+			fmt.Printf("mqtt-ws listening on %s%s (%s, auth=%s)\n", wsAddr, *mqttWSPath, wsScheme, authNote)
+		}
+	} else if *mqttWSListen != "" {
+		// Allow WS-only deployments — bootstrap the listener without
+		// a TCP front door for environments that only expose HTTP.
+		mqttTLSCfg, _, err := loadWireTLS(*mqttTLSCert, *mqttTLSKey, *mqttTLSClientCA, *mqttTLSRequireClient, *mqttTLSMinVer)
+		if err != nil {
+			_ = b.Close()
+			return fmt.Errorf("mqtt tls: %w", err)
+		}
+		var mqttOpts []embed.MQTTOption
+		if mqttTLSCfg != nil {
+			mqttOpts = append(mqttOpts, embed.WithMQTTTLS(mqttTLSCfg))
+		}
+		authNote := "none"
+		if *mqttCredsFile != "" {
+			fn, count, err := loadMQTTCredentials(*mqttCredsFile)
+			if err != nil {
+				_ = b.Close()
+				return fmt.Errorf("mqtt credentials: %w", err)
+			}
+			mqttOpts = append(mqttOpts, embed.WithMQTTAuth(fn))
+			authNote = fmt.Sprintf("%d users", count)
+		}
+		wsAddr, err := b.ListenMQTTWebSocket(*mqttWSListen, *mqttWSPath, mqttOpts...)
+		if err != nil {
+			_ = b.Close()
+			return fmt.Errorf("mqtt ws listen: %w", err)
+		}
+		wsScheme := "ws"
+		if mqttTLSCfg != nil {
+			wsScheme = "wss"
+		}
+		fmt.Printf("mqtt-ws listening on %s%s (%s, auth=%s)\n", wsAddr, *mqttWSPath, wsScheme, authNote)
 	}
 
 	// SIGHUP reloads the denylist file and rotates the wire TLS cert

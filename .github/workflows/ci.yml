@@ -163,6 +163,92 @@ jobs:
           fi
           echo '--- holocrond log ---'; cat /tmp/holocrond.log || true
 
+  mqtt-ws-smoke:
+    name: MQTT WebSocket smoke
+    runs-on: ubuntu-latest
+    # Validates the MQTT-over-WebSocket adapter end-to-end from the
+    # daemon's CLI: holocrond binds --mqtt-ws-listen, curl drives
+    # the RFC 6455 Upgrade handshake, we assert on 101 Switching
+    # Protocols + the Sec-WebSocket-Accept header + the echoed
+    # "mqtt" subprotocol. A full MQTT round-trip over WS requires a
+    # WS-aware MQTT client in CI (future slice); this gate catches
+    # transport-level regressions right away.
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: broker/go.mod
+          cache: true
+
+      - name: Build holocrond
+        run: make build
+
+      - name: Start holocrond with MQTT WS listener
+        run: |
+          set -e
+          ./bin/holocrond --memory --listen 127.0.0.1:9092 \
+            --mqtt-listen 127.0.0.1:1883 \
+            --mqtt-ws-listen 127.0.0.1:8083 > /tmp/holocrond-ws.log 2>&1 &
+          echo "HOLOCROND_PID=$!" >> "$GITHUB_ENV"
+          for i in $(seq 1 50); do
+            if nc -z 127.0.0.1 8083 2>/dev/null; then
+              echo "MQTT WS listener up after ${i}00ms"
+              exit 0
+            fi
+            sleep 0.1
+          done
+          echo "::error::MQTT WS listener did not come up within 5 s"
+          cat /tmp/holocrond-ws.log || true
+          exit 1
+
+      - name: Drive WebSocket handshake via curl
+        run: |
+          set -e
+          key=$(head -c 16 /dev/urandom | base64)
+          # Capture headers + body; -i prints status line + headers; --max-time
+          # guards against the upgrade hanging. The server replies 101 and
+          # leaves the socket open, so we accept exit 28 (timeout) as success
+          # when the status line is present — curl expects the HTTP response
+          # to close, which a WS upgrade never does.
+          set +e
+          out=$(curl -s -i --no-buffer \
+            -H 'Connection: Upgrade' \
+            -H 'Upgrade: websocket' \
+            -H 'Sec-WebSocket-Version: 13' \
+            -H 'Sec-WebSocket-Protocol: mqtt' \
+            -H "Sec-WebSocket-Key: $key" \
+            --max-time 2 \
+            "http://127.0.0.1:8083/mqtt")
+          set -e
+          echo "$out"
+          if ! grep -q '^HTTP/1.1 101 Switching Protocols' <<<"$out"; then
+            echo '::error::WS upgrade status was not 101'
+            exit 1
+          fi
+          if ! grep -qi '^Upgrade: websocket' <<<"$out"; then
+            echo '::error::missing Upgrade: websocket header'
+            exit 1
+          fi
+          if ! grep -qi '^Sec-WebSocket-Accept: ' <<<"$out"; then
+            echo '::error::missing Sec-WebSocket-Accept header'
+            exit 1
+          fi
+          if ! grep -qi '^Sec-WebSocket-Protocol: mqtt' <<<"$out"; then
+            echo '::error::server did not echo the mqtt subprotocol'
+            exit 1
+          fi
+          echo "WS upgrade ok"
+
+      - name: Stop holocrond
+        if: always()
+        run: |
+          if [ -n "${HOLOCROND_PID:-}" ]; then
+            kill "$HOLOCROND_PID" 2>/dev/null || true
+            wait "$HOLOCROND_PID" 2>/dev/null || true
+          fi
+          echo '--- holocrond log ---'; cat /tmp/holocrond-ws.log || true
+
   wire-fixtures:
     name: Wire fixtures
     runs-on: ubuntu-latest

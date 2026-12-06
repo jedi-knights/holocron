@@ -207,9 +207,12 @@ queue broker. Still native-wire-only.
 
 *CI validation*
 - ✅ External `mosquitto_pub` / `mosquitto_sub` smoke test in CI. Catches wire-level drift the in-tree Go harness (which uses the same encoder on both sides) can structurally miss (slice 45).
+- ✅ MQTT WebSocket upgrade smoke test in CI. Drives the RFC 6455 handshake via curl against a live `holocrond --mqtt-ws-listen` and asserts on the 101 response + headers (slice 47).
+
+*Transports*
+- ✅ MQTT-over-WebSocket listener per Section 6 + RFC 6455. Hand-rolled transport (~250 LOC, no deps), handles masking + ping/pong + close, binary-only. `Listener.ListenWebSocket(addr, path, opts...)` returns the bound address; `WithTLS` wraps for `wss://` (slice 46). Daemon flags `--mqtt-ws-listen` / `--mqtt-ws-path` and `embed.Broker.ListenMQTTWebSocket` ship the WS transport end-to-end — MQTT TCP and WS share the same `mqtt.Listener`, so sessions, router, and `$SYS` state are unified across transports (slice 47).
 
 **Still deferred**:
-- ⏳ WebSocket listener (RFC 6455 wrap of the MQTT TCP tier). Browser clients need this; low priority for the native MQTT use case.
 - ⏳ Enhanced authentication via the `AUTH` frame (Section 3.15 / 3.1.2.11.9). The existing JWT/mTLS native-wire path is already reachable from MQTT clients using `UserName`/`Password` CONNECT fields; enhanced auth is a later addition for clients that specifically negotiate it.
 - ⏳ Paho conformance gate in CI. The in-tree test suite shadows the Paho "Required" set and passes `-race` across 40+ scenarios; the external Python gate adds coverage for edge cases the in-tree harness does not generate.
 

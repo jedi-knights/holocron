@@ -89,34 +89,72 @@ func (b *Broker) ListenMQTT(addr string, opts ...MQTTOption) (string, error) {
 	for _, o := range opts {
 		o(&cfg)
 	}
-	b.mu.Lock()
-	if b.closed {
-		b.mu.Unlock()
-		return "", errors.New("embed: broker is closed")
+	l, err := b.ensureMQTTListener(cfg.authFn)
+	if err != nil {
+		return "", err
 	}
-	if b.mqttListener != nil {
-		b.mu.Unlock()
-		return "", errors.New("embed: mqtt listener already started")
-	}
-	l := mqtt.NewListener(b.sessions)
-	l.SetRouter(b.pubsub)
-	if cfg.authFn != nil {
-		l.SetAuth(cfg.authFn)
-	}
-	b.mqttListener = l
-	b.mu.Unlock()
 	var listenOpts []mqtt.ListenOption
 	if cfg.tlsConfig != nil {
 		listenOpts = append(listenOpts, mqtt.WithTLS(cfg.tlsConfig))
 	}
 	a, err := l.Listen(addr, listenOpts...)
 	if err != nil {
-		b.mu.Lock()
-		b.mqttListener = nil
-		b.mu.Unlock()
 		return "", fmt.Errorf("embed: mqtt listen %s: %w", addr, err)
 	}
 	return a.String(), nil
+}
+
+// ListenMQTTWebSocket starts an MQTT-over-WebSocket listener on
+// addr + path per MQTT 5.0 Section 6 + RFC 6455. Browser clients
+// and MQTT infra that only speak WS (HiveMQ MQTT browser SDK, the
+// mosquitto WS build, etc.) connect here; the upgraded conn feeds
+// into the same pubsub.Router as the TCP listener. Requires
+// ListenMQTT or an earlier ListenMQTTWebSocket to have initialised
+// the shared mqtt.Listener; if neither has run, this call creates
+// it. path may be empty (defaults to "/mqtt").
+//
+// Options: WithMQTTTLS(cfg) wraps the listener in TLS — i.e. wss://.
+// WithMQTTAuth is honored on the Listener's first init call and
+// ignored on subsequent calls (the Listener holds one AuthFunc).
+func (b *Broker) ListenMQTTWebSocket(addr, path string, opts ...MQTTOption) (string, error) {
+	cfg := mqttOpts{}
+	for _, o := range opts {
+		o(&cfg)
+	}
+	l, err := b.ensureMQTTListener(cfg.authFn)
+	if err != nil {
+		return "", err
+	}
+	var listenOpts []mqtt.ListenOption
+	if cfg.tlsConfig != nil {
+		listenOpts = append(listenOpts, mqtt.WithTLS(cfg.tlsConfig))
+	}
+	a, err := l.ListenWebSocket(addr, path, listenOpts...)
+	if err != nil {
+		return "", fmt.Errorf("embed: mqtt ws listen %s%s: %w", addr, path, err)
+	}
+	return a.String(), nil
+}
+
+// ensureMQTTListener lazily constructs the shared mqtt.Listener so
+// ListenMQTT and ListenMQTTWebSocket can share sessions, router,
+// and $SYS state. authFn is installed on first-create only.
+func (b *Broker) ensureMQTTListener(authFn mqtt.AuthFunc) (*mqtt.Listener, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed {
+		return nil, errors.New("embed: broker is closed")
+	}
+	if b.mqttListener != nil {
+		return b.mqttListener, nil
+	}
+	l := mqtt.NewListener(b.sessions)
+	l.SetRouter(b.pubsub)
+	if authFn != nil {
+		l.SetAuth(authFn)
+	}
+	b.mqttListener = l
+	return l, nil
 }
 
 // TopicSpec re-exports the registry's topic creation spec so callers don't
