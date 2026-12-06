@@ -86,6 +86,13 @@ type Listener struct {
 	// decremented in teardownConn.
 	connectedCount atomic.Int64
 
+	// totalConnects is a monotonic counter of successful CONNECTs
+	// (post-handshake) backing the $SYS/broker/clients/total
+	// observability topic (slice 38). Never decrements — the
+	// mosquitto convention treats it as "cumulative sessions
+	// observed since broker start."
+	totalConnects atomic.Int64
+
 	// startedAt is the wall-clock timestamp Listen bound a socket,
 	// used by the $SYS/broker/uptime observability topic (slice 37)
 	// to publish elapsed seconds on each sysStatsLoop tick. Zero
@@ -244,6 +251,19 @@ func (l *Listener) publishConnectedCount() {
 	_, _ = l.router.PublishRetained(sysClientsConnectedTopic, []byte(strconv.FormatInt(n, 10)))
 }
 
+// publishTotalConnects re-publishes $SYS/broker/clients/total
+// with the cumulative CONNECT count as a retained ASCII-decimal
+// payload. Safe to call from any goroutine; no-op when no router
+// is wired. Called on every successful CONNECT so late $SYS/#
+// subscribers see the current total without waiting for a tick.
+func (l *Listener) publishTotalConnects() {
+	if l.router == nil {
+		return
+	}
+	n := l.totalConnects.Load()
+	_, _ = l.router.PublishRetained(sysClientsTotalTopic, []byte(strconv.FormatInt(n, 10)))
+}
+
 // publishUptime re-publishes $SYS/broker/uptime with elapsed
 // whole seconds since Listen as a retained ASCII decimal payload.
 // Safe to call from any goroutine; routes through the router when
@@ -268,6 +288,7 @@ func (l *Listener) publishUptime() {
 func (l *Listener) sysStatsLoop() {
 	defer l.wg.Done()
 	l.publishConnectedCount()
+	l.publishTotalConnects()
 	l.publishUptime()
 	t := time.NewTicker(sysStatsTickInterval)
 	defer t.Stop()
@@ -277,6 +298,7 @@ func (l *Listener) sysStatsLoop() {
 			return
 		case <-t.C:
 			l.publishConnectedCount()
+			l.publishTotalConnects()
 			l.publishUptime()
 		}
 	}
@@ -451,6 +473,12 @@ const sysClientsConnectedTopic = "$SYS/broker/clients/connected"
 // same reason as clients/connected: human- and strconv-parseable.
 const sysUptimeTopic = "$SYS/broker/uptime"
 
+// sysClientsTotalTopic carries the cumulative count of successful
+// CONNECTs since the broker started (slice 38). Monotonic counter
+// — pairs with clients/connected (current gauge) to let operators
+// derive churn from (total - connected) over a tick window.
+const sysClientsTotalTopic = "$SYS/broker/clients/total"
+
 // sysStatsTickInterval is how often the listener republishes the
 // $SYS stats topics (clients/connected, uptime). mosquitto's
 // default is 10 s and matches operator expectations; a smaller
@@ -464,6 +492,10 @@ func SysClientsConnectedTopic() string { return sysClientsConnectedTopic }
 // SysUptimeTopic returns the topic the broker publishes its
 // uptime (whole seconds since Listen) on.
 func SysUptimeTopic() string { return sysUptimeTopic }
+
+// SysClientsTotalTopic returns the topic the broker publishes
+// its cumulative-CONNECT counter on.
+func SysClientsTotalTopic() string { return sysClientsTotalTopic }
 
 // BrokerVersionString is the value emitted at $SYS/broker/version.
 // Exported so deployment-level code can override at link time if
@@ -600,11 +632,14 @@ func (l *Listener) handleConn(conn net.Conn) {
 	// kicker can continue.
 	owner := l.registerOwner(hs.clientID, conn)
 	defer l.releaseOwner(hs.clientID, owner)
-	// Observability (slice 36): bump the connected-count metric.
-	// Decremented in teardownConn so the value tracks fully-
-	// attached conns only (not partial handshakes).
+	// Observability (slice 36 + 38): bump the connected-count
+	// gauge and the monotonic total-connects counter. Connected
+	// count decrements in teardownConn; total-connects never
+	// does — it tracks cumulative sessions since broker start.
 	l.connectedCount.Add(1)
+	l.totalConnects.Add(1)
 	l.publishConnectedCount()
+	l.publishTotalConnects()
 	defer func() {
 		l.connectedCount.Add(-1)
 		l.publishConnectedCount()
