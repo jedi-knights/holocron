@@ -384,3 +384,197 @@ func TestRouter_Size_TracksSubscribers(t *testing.T) {
 		t.Errorf("Size post-2-unsub: got %d, want 1", got)
 	}
 }
+
+// TestRouter_PublishRetained_DeliveredToLateSubscriber is the slice-2
+// acceptance: a retained publish before any subscriber exists gets
+// delivered to the first subscriber that matches.
+func TestRouter_PublishRetained_DeliveredToLateSubscriber(t *testing.T) {
+	// Arrange
+	r := pubsub.NewRouter()
+	if _, err := r.PublishRetained("status/online", []byte("1")); err != nil {
+		t.Fatalf("PublishRetained: %v", err)
+	}
+	var received [][]byte
+	var mu sync.Mutex
+
+	// Act — subscribe after the retained publish.
+	_, err := r.Subscribe("status/+", func(topic string, payload []byte) {
+		mu.Lock()
+		received = append(received, append([]byte(nil), payload...))
+		mu.Unlock()
+	})
+	if err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+
+	// Assert — retained message was delivered synchronously.
+	mu.Lock()
+	defer mu.Unlock()
+	if len(received) != 1 || string(received[0]) != "1" {
+		t.Errorf("received: got %q, want [1]", received)
+	}
+}
+
+// TestRouter_PublishRetained_OverwritesPrior proves the "one retained
+// per topic" contract. Only the latest retained value is replayed.
+func TestRouter_PublishRetained_OverwritesPrior(t *testing.T) {
+	// Arrange
+	r := pubsub.NewRouter()
+	if _, err := r.PublishRetained("t", []byte("first")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.PublishRetained("t", []byte("second")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.PublishRetained("t", []byte("third")); err != nil {
+		t.Fatal(err)
+	}
+
+	// Act
+	var got [][]byte
+	var mu sync.Mutex
+	_, err := r.Subscribe("t", func(_ string, payload []byte) {
+		mu.Lock()
+		got = append(got, append([]byte(nil), payload...))
+		mu.Unlock()
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Assert — exactly the latest value.
+	mu.Lock()
+	defer mu.Unlock()
+	if len(got) != 1 {
+		t.Fatalf("retained count: got %d, want 1", len(got))
+	}
+	if string(got[0]) != "third" {
+		t.Errorf("retained value: got %q, want %q", got[0], "third")
+	}
+}
+
+// TestRouter_PublishRetained_EmptyPayloadClears exercises the MQTT
+// convention: a retain=true publish with empty payload deletes the
+// retained message.
+func TestRouter_PublishRetained_EmptyPayloadClears(t *testing.T) {
+	// Arrange
+	r := pubsub.NewRouter()
+	if _, err := r.PublishRetained("t", []byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	// Clear.
+	if _, err := r.PublishRetained("t", nil); err != nil {
+		t.Fatal(err)
+	}
+
+	// Act
+	var count atomic.Int32
+	_, err := r.Subscribe("t", func(string, []byte) { count.Add(1) })
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Assert — subscriber received nothing (cleared retained).
+	if got := count.Load(); got != 0 {
+		t.Errorf("hits after clear: got %d, want 0", got)
+	}
+}
+
+// TestRouter_PublishRetained_FanoutAlsoFires verifies that retained
+// publishes STILL deliver to existing subscribers — retain is an
+// additive property on top of the normal fan-out.
+func TestRouter_PublishRetained_FanoutAlsoFires(t *testing.T) {
+	// Arrange — subscribe first, then publish with retain.
+	r := pubsub.NewRouter()
+	var count atomic.Int32
+	_, err := r.Subscribe("t", func(string, []byte) { count.Add(1) })
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Act
+	delivered, err := r.PublishRetained("t", []byte("hello"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Assert — retained publish still fanned out to the live subscriber.
+	if delivered != 1 {
+		t.Errorf("delivered: got %d, want 1", delivered)
+	}
+	if got := count.Load(); got != 1 {
+		t.Errorf("hits: got %d, want 1", got)
+	}
+}
+
+// TestRouter_PublishRetained_WildcardMatch confirms the replay path
+// handles wildcard filters, not just exact-match.
+func TestRouter_PublishRetained_WildcardMatch(t *testing.T) {
+	// Arrange
+	r := pubsub.NewRouter()
+	for _, topic := range []string{"sensors/a/temp", "sensors/b/temp", "sensors/a/humidity"} {
+		if _, err := r.PublishRetained(topic, []byte(topic)); err != nil {
+			t.Fatalf("PublishRetained %q: %v", topic, err)
+		}
+	}
+	var got []string
+	var mu sync.Mutex
+
+	// Act
+	_, err := r.Subscribe("sensors/+/temp", func(topic string, _ []byte) {
+		mu.Lock()
+		got = append(got, topic)
+		mu.Unlock()
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Assert — the two temp topics, not the humidity one. Order is
+	// not guaranteed by retained replay; check as a set.
+	mu.Lock()
+	defer mu.Unlock()
+	if len(got) != 2 {
+		t.Fatalf("retained matches: got %d, want 2 (%v)", len(got), got)
+	}
+	seen := make(map[string]bool, 2)
+	for _, topic := range got {
+		seen[topic] = true
+	}
+	if !seen["sensors/a/temp"] || !seen["sensors/b/temp"] {
+		t.Errorf("retained topics: got %v, want [sensors/a/temp sensors/b/temp]", got)
+	}
+}
+
+// TestRouter_PublishRetained_DollarTopicsExcludedFromWildcard mirrors
+// the §4.7.2 rule for retained replay: a retained '$SYS/ping' does
+// NOT get replayed to a '#' subscriber.
+func TestRouter_PublishRetained_DollarTopicsExcludedFromWildcard(t *testing.T) {
+	// Arrange
+	r := pubsub.NewRouter()
+	if _, err := r.PublishRetained("$SYS/ping", []byte("1")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.PublishRetained("public/ping", []byte("2")); err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	var mu sync.Mutex
+
+	// Act — universal '#' subscriber.
+	_, err := r.Subscribe("#", func(topic string, _ []byte) {
+		mu.Lock()
+		got = append(got, topic)
+		mu.Unlock()
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Assert — only the public topic.
+	mu.Lock()
+	defer mu.Unlock()
+	if len(got) != 1 || got[0] != "public/ping" {
+		t.Errorf("retained to # subscriber: got %v, want [public/ping]", got)
+	}
+}
