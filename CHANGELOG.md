@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.95.0 (2026-12-06)
+
+### Features
+
+- **broker/mqtt:** $SYS/broker/clients/maximum observability — slice 39 of M4 (#164) (c3ee400)
+
 ## 0.94.0 (2026-12-06)
 
 ### Features
