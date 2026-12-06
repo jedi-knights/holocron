@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.39.6 (2026-12-06)
+
+### Performance Improvements
+
+- **proto:** pre-size FetchResponse encode buffers (cad9d38)
+
 ## 0.39.5 (2026-12-06)
 
 ### Bug Fixes
