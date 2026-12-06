@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.39.7 (2026-12-06)
+
+### Performance Improvements
+
+- **sdk:** pool Poll's intermediate PolledRecord buffer (#99) (719f14b)
+
 ## 0.39.6 (2026-12-06)
 
 ### Performance Improvements
