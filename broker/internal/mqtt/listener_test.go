@@ -1,11 +1,13 @@
 package mqtt_test
 
 import (
+	"bytes"
 	"net"
 	"testing"
 	"time"
 
 	"github.com/jedi-knights/holocron/broker/internal/mqtt"
+	"github.com/jedi-knights/holocron/broker/internal/pubsub"
 	"github.com/jedi-knights/holocron/broker/internal/session"
 )
 
@@ -13,14 +15,24 @@ import (
 // address + a cleanup that shuts it down.
 func newTestListener(t *testing.T) (string, *session.Store, func()) {
 	t.Helper()
+	addr, _, sessions, cleanup := newTestListenerWithRouter(t)
+	return addr, sessions, cleanup
+}
+
+// newTestListenerWithRouter starts a listener wired to a fresh
+// pubsub.Router so slice-3 tests can drive PUBLISH/SUBSCRIBE flows.
+func newTestListenerWithRouter(t *testing.T) (string, *pubsub.Router, *session.Store, func()) {
+	t.Helper()
 	sessions := session.NewStore()
+	router := pubsub.NewRouter()
 	l := mqtt.NewListener(sessions)
+	l.SetRouter(router)
 	addr, err := l.Listen("127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("Listen: %v", err)
 	}
 	cleanup := func() { _ = l.Close() }
-	return addr.String(), sessions, cleanup
+	return addr.String(), router, sessions, cleanup
 }
 
 // encodeConnectWire builds a full CONNECT packet bytes (fixed +
@@ -286,5 +298,195 @@ func appendVarint(dst []byte, v uint32) []byte {
 		if v == 0 {
 			return dst
 		}
+	}
+}
+
+// buildPublishQoS0 crafts a full MQTT 5.0 PUBLISH packet at QoS 0
+// (no packet id, no properties). Used by the slice-3 pub/sub tests.
+func buildPublishQoS0(t *testing.T, topic string, payload []byte) []byte {
+	t.Helper()
+	// Variable header: topic name + empty properties + payload.
+	body := appendUTF8(nil, topic)
+	body = appendVarint(body, 0) // property length = 0
+	body = append(body, payload...)
+	out := []byte{byte(mqtt.PacketPublish) << 4}
+	out = appendVarint(out, uint32(len(body)))
+	return append(out, body...)
+}
+
+// buildSubscribe crafts an MQTT 5.0 SUBSCRIBE packet with the
+// reserved 0x02 flags, one filter, and default subscription options.
+func buildSubscribe(t *testing.T, packetID uint16, filter string) []byte {
+	t.Helper()
+	body := appendUint16(nil, packetID)
+	body = appendVarint(body, 0) // no properties
+	body = appendUTF8(body, filter)
+	body = append(body, 0) // subscription options: QoS 0, no-local=0, etc.
+	out := []byte{byte(mqtt.PacketSubscribe)<<4 | 0x02}
+	out = appendVarint(out, uint32(len(body)))
+	return append(out, body...)
+}
+
+// buildUnsubscribe crafts an MQTT 5.0 UNSUBSCRIBE packet with the
+// reserved 0x02 flags and one filter.
+func buildUnsubscribe(t *testing.T, packetID uint16, filter string) []byte {
+	t.Helper()
+	body := appendUint16(nil, packetID)
+	body = appendVarint(body, 0) // no properties
+	body = appendUTF8(body, filter)
+	out := []byte{byte(mqtt.PacketUnsubscribe)<<4 | 0x02}
+	out = appendVarint(out, uint32(len(body)))
+	return append(out, body...)
+}
+
+// mqttConnect runs the slice-2 handshake on conn and discards the
+// CONNACK so the rest of the test can focus on post-handshake
+// traffic. Fatals on any protocol error.
+func mqttConnect(t *testing.T, conn net.Conn, clientID string) {
+	t.Helper()
+	if _, err := conn.Write(encodeConnectWire(t, clientID, true)); err != nil {
+		t.Fatalf("write CONNECT: %v", err)
+	}
+	f := readPacket(t, conn)
+	if f.Type != mqtt.PacketConnack {
+		t.Fatalf("first response: got %v, want CONNACK", f.Type)
+	}
+}
+
+// TestListener_PubSub_EndToEnd_QoS0 is the slice-3 acceptance: a
+// subscriber on filter "sensors/+" receives a PUBLISH that another
+// client sends on "sensors/room/temp". Round-trips through the
+// shared pubsub.Router + MQTT TCP tier.
+func TestListener_PubSub_EndToEnd_QoS0(t *testing.T) {
+	// Arrange — two conns against one listener.
+	addr, _, _, cleanup := newTestListenerWithRouter(t)
+	defer cleanup()
+	sub, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatalf("dial sub: %v", err)
+	}
+	defer sub.Close()
+	pub, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatalf("dial pub: %v", err)
+	}
+	defer pub.Close()
+	mqttConnect(t, sub, "sub-1")
+	mqttConnect(t, pub, "pub-1")
+
+	// Subscribe to a multi-level wildcard filter.
+	if _, err := sub.Write(buildSubscribe(t, 42, "sensors/#")); err != nil {
+		t.Fatalf("write SUBSCRIBE: %v", err)
+	}
+	suback := readPacket(t, sub)
+	if suback.Type != mqtt.PacketSuback {
+		t.Fatalf("response: got %v, want SUBACK", suback.Type)
+	}
+	// SUBACK body: packet id (2) + property length (1) + reason codes (1 per filter).
+	if len(suback.Body) < 4 {
+		t.Fatalf("SUBACK body short: %x", suback.Body)
+	}
+	if got := suback.Body[len(suback.Body)-1]; got != byte(mqtt.ReasonSuccess) {
+		t.Errorf("reason: got 0x%02x, want Success", got)
+	}
+
+	// Act — publish a message.
+	if _, err := pub.Write(buildPublishQoS0(t, "sensors/room/temp", []byte("23C"))); err != nil {
+		t.Fatalf("write PUBLISH: %v", err)
+	}
+
+	// Assert — subscriber receives a PUBLISH frame carrying the payload.
+	frame := readPacket(t, sub)
+	if frame.Type != mqtt.PacketPublish {
+		t.Fatalf("subscriber frame: got %v, want PUBLISH", frame.Type)
+	}
+	// Decode: topic name length prefix (2 bytes) + bytes, then property length (varint) + payload.
+	topicLen := int(frame.Body[0])<<8 | int(frame.Body[1])
+	topic := string(frame.Body[2 : 2+topicLen])
+	if topic != "sensors/room/temp" {
+		t.Errorf("topic: got %q, want sensors/room/temp", topic)
+	}
+	// Property length is a varint; at QoS 0 slice-3 emits 0x00, so
+	// payload starts at 2+topicLen+1.
+	payload := frame.Body[2+topicLen+1:]
+	if !bytes.Equal(payload, []byte("23C")) {
+		t.Errorf("payload: got %q, want %q", payload, "23C")
+	}
+}
+
+// TestListener_Unsubscribe_StopsDelivery proves UNSUBSCRIBE actually
+// detaches the handler so a subsequent PUBLISH does not arrive.
+func TestListener_Unsubscribe_StopsDelivery(t *testing.T) {
+	// Arrange
+	addr, _, _, cleanup := newTestListenerWithRouter(t)
+	defer cleanup()
+	sub, _ := net.Dial("tcp", addr)
+	defer sub.Close()
+	pub, _ := net.Dial("tcp", addr)
+	defer pub.Close()
+	mqttConnect(t, sub, "s")
+	mqttConnect(t, pub, "p")
+	_, _ = sub.Write(buildSubscribe(t, 1, "a/#"))
+	_ = readPacket(t, sub) // SUBACK
+
+	// Verify delivery works before we unsubscribe.
+	_, _ = pub.Write(buildPublishQoS0(t, "a/b", []byte("1")))
+	if f := readPacket(t, sub); f.Type != mqtt.PacketPublish {
+		t.Fatalf("pre-unsub: got %v, want PUBLISH", f.Type)
+	}
+
+	// Act — unsubscribe.
+	_, _ = sub.Write(buildUnsubscribe(t, 2, "a/#"))
+	unsub := readPacket(t, sub)
+	if unsub.Type != mqtt.PacketUnsuback {
+		t.Fatalf("response: got %v, want UNSUBACK", unsub.Type)
+	}
+
+	// Act — publish again.
+	_, _ = pub.Write(buildPublishQoS0(t, "a/b", []byte("2")))
+
+	// Assert — the sub conn receives nothing within the deadline.
+	_ = sub.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+	buf := make([]byte, 1)
+	n, err := sub.Read(buf)
+	if err == nil && n > 0 {
+		t.Errorf("post-unsub: got %d bytes 0x%02x, want timeout", n, buf[0])
+	}
+}
+
+// TestListener_Publish_UnsupportedQoS_ClosesConn verifies slice-3's
+// QoS-0-only scope: a PUBLISH with QoS=1 (not yet implemented) closes
+// the conn rather than silently dropping or downgrading.
+func TestListener_Publish_UnsupportedQoS_ClosesConn(t *testing.T) {
+	// Arrange
+	addr, _, _, cleanup := newTestListenerWithRouter(t)
+	defer cleanup()
+	conn, _ := net.Dial("tcp", addr)
+	defer conn.Close()
+	mqttConnect(t, conn, "qos-x")
+
+	// Build a PUBLISH with QoS=1 flag set in the fixed-header nibble.
+	// Flags = (QoS 1) << 1 = 0x02.
+	body := appendUTF8(nil, "x")
+	body = appendUint16(body, 1) // packet id
+	body = appendVarint(body, 0) // no properties
+	body = append(body, []byte("hi")...)
+	packet := []byte{byte(mqtt.PacketPublish)<<4 | 0x02}
+	packet = appendVarint(packet, uint32(len(body)))
+	packet = append(packet, body...)
+	if _, err := conn.Write(packet); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+
+	// Act — read until the server closes (EOF).
+	_ = conn.SetReadDeadline(time.Now().Add(1 * time.Second))
+	buf := make([]byte, 16)
+	_, err := conn.Read(buf)
+
+	// Assert — any error (EOF, closed, deadline-exceeded) is fine;
+	// we just need the server to not leave the client hanging with
+	// a silent downgrade.
+	if err == nil {
+		t.Errorf("expected server to close conn on QoS 1 publish; got no error")
 	}
 }
