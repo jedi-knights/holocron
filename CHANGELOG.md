@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.57.0 (2026-12-06)
+
+### Features
+
+- **pubsub,sdk,cli:** retained publish end-to-end — slice 6 of M3 (#125) (15000f8)
+
 ## 0.56.0 (2026-12-06)
 
 ### Features
