@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.93.0 (2026-12-06)
+
+### Features
+
+- **broker/mqtt:** $SYS/broker/uptime observability — slice 37 of M4 (#162) (8e8fd3f)
+
 ## 0.92.0 (2026-12-06)
 
 ### Features
