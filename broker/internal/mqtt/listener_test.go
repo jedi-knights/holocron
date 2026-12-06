@@ -3293,3 +3293,44 @@ func TestListener_SysBytes_PublishesCounters(t *testing.T) {
 		t.Errorf("bytes/sent: got %d, want >= 0", tx)
 	}
 }
+
+// TestListener_RetainedReplay_SetsRetainFlag is the slice-48
+// regression pin for MQTT 5.0 Section 3.3.1.3: a retained message
+// delivered to a new subscriber at SUBSCRIBE time MUST carry
+// Retain=1 in the delivered PUBLISH header, regardless of the
+// RetainAsPublished subscription option. Caught by the Paho
+// conformance script and pinned here so the Go harness alone
+// prevents regression.
+func TestListener_RetainedReplay_SetsRetainFlag(t *testing.T) {
+	// Arrange — publish a retained message on topic "replay/x".
+	addr, _, _, cleanup := newTestListenerWithRouter(t)
+	defer cleanup()
+	pub, _ := net.Dial("tcp", addr)
+	defer pub.Close()
+	mqttConnect(t, pub, "replay-pub")
+	retained := buildPublishQoS0(t, "replay/x", []byte("v"))
+	retained[0] |= 0x01 // Retain bit on the PUBLISH fixed header
+	if _, err := pub.Write(retained); err != nil {
+		t.Fatalf("retained PUBLISH: %v", err)
+	}
+
+	// Act — fresh subscriber subscribes WITHOUT RetainAsPublished
+	// (the default). Retained replay fires synchronously before
+	// SUBACK, so the first frame is the PUBLISH.
+	sub, _ := net.Dial("tcp", addr)
+	defer sub.Close()
+	mqttConnect(t, sub, "replay-sub")
+	if _, err := sub.Write(buildSubscribe(t, 1, "replay/x")); err != nil {
+		t.Fatalf("SUBSCRIBE: %v", err)
+	}
+	frame := readPacket(t, sub)
+	if frame.Type != mqtt.PacketPublish {
+		t.Fatalf("first frame: got %v, want PUBLISH (retained replay)", frame.Type)
+	}
+
+	// Assert — Retain bit (0x01) is set on the fixed-header flags
+	// even though the subscriber did not opt into RAP.
+	if frame.Flags&0x01 == 0 {
+		t.Errorf("retained-replay PUBLISH flags 0x%02x: Retain bit not set", frame.Flags)
+	}
+}

@@ -19,8 +19,18 @@ type PublishMeta struct {
 	// flag or when the handler is firing as part of the retained-
 	// replay during Subscribe. MQTT's RetainAsPublished option
 	// preserves this bit on outbound delivery; without the option
-	// the server rewrites it to 0.
+	// the server rewrites it to 0 (but see ReplayAtSubscribe).
 	Retained bool
+
+	// ReplayAtSubscribe distinguishes a retained-replay delivery
+	// (handler firing because the subscriber just matched an
+	// existing retained message) from a normal fan-out delivery
+	// of a currently-live PUBLISH. MQTT 5.0 Section 3.3.1.3
+	// requires the server to set Retain=1 on replays regardless
+	// of the RetainAsPublished subscription option, so the MQTT
+	// listener keys on this bit rather than inspecting Retained
+	// alone.
+	ReplayAtSubscribe bool
 
 	// Origin opaquely identifies the publisher. Nil for publishes
 	// that did not pass through PublishWithOrigin — the native-wire
@@ -323,7 +333,7 @@ func (r *Router) replayRetainedLocked(filter string, handler Handler) {
 	}
 	for topic, payload := range r.retained {
 		if topicMatchesFilter(topic, filter) {
-			handler(topic, payload, PublishMeta{Retained: true})
+			handler(topic, payload, PublishMeta{Retained: true, ReplayAtSubscribe: true})
 		}
 	}
 }

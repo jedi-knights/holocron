@@ -249,6 +249,63 @@ jobs:
           fi
           echo '--- holocrond log ---'; cat /tmp/holocrond-ws.log || true
 
+  paho-conformance:
+    name: MQTT Paho conformance
+    runs-on: ubuntu-latest
+    # External MQTT 5.0 conformance driven by the reference Python
+    # Paho client. The in-tree Go harness exercises the same encoder
+    # on both sides; Paho exercises the broker through a third-party
+    # implementation that re-decodes wire bytes with its own code —
+    # catches the class of regression the mosquitto smoke + the WS
+    # upgrade smoke miss (property-level pass-through, retained
+    # replay to a late subscriber). See scripts/paho-conformance.py.
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: broker/go.mod
+          cache: true
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+
+      - name: Build holocrond
+        run: make build
+
+      - name: Start holocrond
+        run: |
+          set -e
+          ./bin/holocrond --memory --listen 127.0.0.1:9092 \
+            --mqtt-listen 127.0.0.1:1883 > /tmp/holocrond-paho.log 2>&1 &
+          echo "HOLOCROND_PID=$!" >> "$GITHUB_ENV"
+          for i in $(seq 1 50); do
+            if nc -z 127.0.0.1 1883 2>/dev/null; then
+              echo "MQTT listener up after ${i}00ms"
+              exit 0
+            fi
+            sleep 0.1
+          done
+          echo "::error::MQTT listener did not come up within 5 s"
+          cat /tmp/holocrond-paho.log || true
+          exit 1
+
+      - name: Run Paho conformance
+        env:
+          HOLOCRON_MQTT_URL: "mqtt://127.0.0.1:1883"
+        run: scripts/paho-conformance.py
+
+      - name: Stop holocrond
+        if: always()
+        run: |
+          if [ -n "${HOLOCROND_PID:-}" ]; then
+            kill "$HOLOCROND_PID" 2>/dev/null || true
+            wait "$HOLOCROND_PID" 2>/dev/null || true
+          fi
+          echo '--- holocrond log ---'; cat /tmp/holocrond-paho.log || true
+
   wire-fixtures:
     name: Wire fixtures
     runs-on: ubuntu-latest
