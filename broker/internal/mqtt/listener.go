@@ -339,9 +339,19 @@ func (l *Listener) handleConn(conn net.Conn) {
 	// expiry timer arms against the real last-seen instant.
 	defer l.teardownConn(state)
 
+	// Arm the keep-alive read deadline per Section 3.1.2.10: the
+	// server MUST disconnect a client that has not sent any frame
+	// within 1.5× the declared KeepAlive. KeepAlive=0 disables.
+	keepAliveTimeout := time.Duration(0)
+	if hs.keepAlive > 0 {
+		keepAliveTimeout = (time.Duration(hs.keepAlive) * time.Second * 3) / 2
+	}
 	for {
 		if l.ctx.Err() != nil {
 			return
+		}
+		if keepAliveTimeout > 0 {
+			_ = conn.SetReadDeadline(time.Now().Add(keepAliveTimeout))
 		}
 		f, err := ReadFrame(r)
 		if err != nil {
@@ -668,6 +678,12 @@ type handshakeResult struct {
 	willTopic       string
 	willPayload     []byte
 	willRetain      bool
+	// keepAlive is the client-declared keep-alive in seconds
+	// (Section 3.1.2.10). Zero disables the server's read-deadline
+	// enforcement; non-zero arms a deadline of 1.5× this value
+	// before each ReadFrame (Section 3.1.2.10: server MUST
+	// disconnect if no frame arrives within 1.5× the keep-alive).
+	keepAlive uint16
 }
 
 // doHandshake reads the first frame on a new conn, expects it to be
@@ -768,6 +784,7 @@ func (l *Listener) doHandshake(conn net.Conn, r *bufio.Reader) (handshakeResult,
 		willTopic:       connect.WillTopic,
 		willPayload:     connect.WillPayload,
 		willRetain:      connect.WillRetain,
+		keepAlive:       connect.KeepAlive,
 	}, true
 }
 
