@@ -752,3 +752,64 @@ func TestListener_QoS1_CleanStartWipesInflight(t *testing.T) {
 		t.Errorf("expected no replay on CleanStart=1; got 0x%02x", buf[0])
 	}
 }
+
+// TestListener_SharedSubscription_RoundRobin is the slice-7
+// acceptance at the MQTT listener layer: two MQTT subscribers that
+// SUBSCRIBE to "$share/g/orders/#" load-balance incoming publishes
+// across themselves (one PUBLISH frame to each per two inbound
+// messages).
+func TestListener_SharedSubscription_RoundRobin(t *testing.T) {
+	// Arrange
+	addr, _, _, cleanup := newTestListenerWithRouter(t)
+	defer cleanup()
+	subA, _ := net.Dial("tcp", addr)
+	defer subA.Close()
+	subB, _ := net.Dial("tcp", addr)
+	defer subB.Close()
+	pub, _ := net.Dial("tcp", addr)
+	defer pub.Close()
+	mqttConnect(t, subA, "sh-a")
+	mqttConnect(t, subB, "sh-b")
+	mqttConnect(t, pub, "sh-p")
+	// Both subscribers in group "g" on filter "orders/#".
+	if _, err := subA.Write(buildSubscribe(t, 1, "$share/g/orders/#")); err != nil {
+		t.Fatalf("write SUBSCRIBE A: %v", err)
+	}
+	if ack := readPacket(t, subA); ack.Type != mqtt.PacketSuback {
+		t.Fatalf("SUBSCRIBE A: got %v, want SUBACK", ack.Type)
+	}
+	if _, err := subB.Write(buildSubscribe(t, 1, "$share/g/orders/#")); err != nil {
+		t.Fatalf("write SUBSCRIBE B: %v", err)
+	}
+	if ack := readPacket(t, subB); ack.Type != mqtt.PacketSuback {
+		t.Fatalf("SUBSCRIBE B: got %v, want SUBACK", ack.Type)
+	}
+
+	// Act — publish two messages.
+	if _, err := pub.Write(buildPublishQoS0(t, "orders/1", []byte("a"))); err != nil {
+		t.Fatalf("PUBLISH 1: %v", err)
+	}
+	if _, err := pub.Write(buildPublishQoS0(t, "orders/2", []byte("b"))); err != nil {
+		t.Fatalf("PUBLISH 2: %v", err)
+	}
+
+	// Assert — each subscriber receives exactly one PUBLISH.
+	frameA := readPacket(t, subA)
+	if frameA.Type != mqtt.PacketPublish {
+		t.Fatalf("A got %v, want PUBLISH", frameA.Type)
+	}
+	frameB := readPacket(t, subB)
+	if frameB.Type != mqtt.PacketPublish {
+		t.Fatalf("B got %v, want PUBLISH", frameB.Type)
+	}
+	// Neither should receive a second frame within a short deadline.
+	_ = subA.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+	_ = subB.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+	buf := make([]byte, 1)
+	if n, err := subA.Read(buf); err == nil && n > 0 {
+		t.Errorf("A received a second frame 0x%02x; shared sub should balance", buf[0])
+	}
+	if n, err := subB.Read(buf); err == nil && n > 0 {
+		t.Errorf("B received a second frame 0x%02x; shared sub should balance", buf[0])
+	}
+}
