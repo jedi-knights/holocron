@@ -26,6 +26,7 @@ import (
 	"github.com/jedi-knights/holocron/broker/internal/cluster"
 	"github.com/jedi-knights/holocron/broker/internal/groups"
 	"github.com/jedi-knights/holocron/broker/internal/log"
+	brokerqueue "github.com/jedi-knights/holocron/broker/internal/queue"
 	"github.com/jedi-knights/holocron/broker/internal/topic"
 	"github.com/jedi-knights/holocron/proto"
 )
@@ -71,6 +72,22 @@ type Server struct {
 	accountProduceQuotas map[string]*tokenBucket  // per-Principal-Account produce limiter
 	accountFetchQuotas   map[string]*tokenBucket  // per-Principal-Account fetch limiter
 	accountLimits        map[string]AccountLimits // per-Principal-Account CreateTopic caps
+
+	// queues is the optional queue-model manager. Nil when the
+	// broker was constructed without queue support; when set, the
+	// server routes OpQueueCreate/Consume/Ack/Nack to it. Set once
+	// at startup via SetQueueManager — never reassigned under
+	// concurrent dispatch.
+	queues *brokerqueue.Manager
+}
+
+// SetQueueManager wires the queue overlay into this server. Call
+// once at startup before Listen. A nil manager (or a server
+// constructed without this call) causes queue opcodes to surface
+// StatusInvalidRequest so v12 clients get a clear "not configured"
+// signal rather than a hang.
+func (s *Server) SetQueueManager(m *brokerqueue.Manager) {
+	s.queues = m
 }
 
 // AccountLimits caps the resources a single tenant account can own.
@@ -683,6 +700,16 @@ func (s *Server) dispatch(op proto.OpCode, reqID uint32, p auth.Principal, body 
 		return s.handleSync(reqID, body, w)
 	case proto.OpProduceBatch:
 		return s.handleProduceBatch(p, reqID, body, w)
+	case proto.OpQueueCreate:
+		return s.handleQueueCreate(reqID, body, w)
+	case proto.OpQueueConsume:
+		return s.handleQueueConsume(reqID, body, w)
+	case proto.OpQueueAck:
+		return s.handleQueueAck(reqID, body, w)
+	case proto.OpQueueNack:
+		return s.handleQueueNack(reqID, body, w)
+	case proto.OpQueuePublish:
+		return s.handleQueuePublish(reqID, body, w)
 	default:
 		return proto.WriteErrorResponse(w, op, reqID, proto.StatusInvalidRequest,
 			fmt.Sprintf("unknown opcode 0x%02x", byte(op)))

@@ -191,6 +191,10 @@ const (
 	// routes to the configured DLQ instead of requeuing. v12
 	// opcode.
 	OpQueueNack OpCode = 0x1D
+	// OpQueuePublish appends a record to a queue. Distinct from
+	// OpProduce (log append) because queues do not have partitions
+	// — the wire shape carries only (queue name, record). v12 opcode.
+	OpQueuePublish OpCode = 0x1E
 )
 
 // Status is the first byte of every response body.
@@ -2051,6 +2055,38 @@ type QueueNackResponse struct{}
 func (QueueNackResponse) Encode() []byte { return nil }
 func DecodeQueueNackResponse([]byte) (QueueNackResponse, error) {
 	return QueueNackResponse{}, nil
+}
+
+// QueuePublishRequest appends a record to the named queue. v12.
+type QueuePublishRequest struct {
+	Queue  string
+	Record Record
+}
+
+func (r QueuePublishRequest) Encode() []byte {
+	b := encodeString(nil, r.Queue)
+	return encodeRecord(b, r.Record)
+}
+
+func DecodeQueuePublishRequest(b []byte) (QueuePublishRequest, error) {
+	q, n, err := decodeString(b)
+	if err != nil {
+		return QueuePublishRequest{}, err
+	}
+	b = b[n:]
+	rec, _, err := decodeRecord(b)
+	if err != nil {
+		return QueuePublishRequest{}, fmt.Errorf("proto: QueuePublishRequest record: %w", err)
+	}
+	return QueuePublishRequest{Queue: q, Record: rec}, nil
+}
+
+// QueuePublishResponse is empty on success.
+type QueuePublishResponse struct{}
+
+func (QueuePublishResponse) Encode() []byte { return nil }
+func DecodeQueuePublishResponse([]byte) (QueuePublishResponse, error) {
+	return QueuePublishResponse{}, nil
 }
 
 // ===== Internal helpers =====
