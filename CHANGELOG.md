@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.98.0 (2026-12-06)
+
+### Features
+
+- **broker/mqtt:** $SYS/broker/subscriptions/count observability — slice 42 of M4 (#167) (302c32f)
+
 ## 0.97.0 (2026-12-06)
 
 ### Features
