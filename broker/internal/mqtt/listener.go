@@ -114,6 +114,15 @@ type Listener struct {
 	// rate the operator sees on their dashboard.
 	messagesSent atomic.Int64
 
+	// subscriptionCount tracks the total active subscription
+	// records held across all conns (one record per
+	// filter-per-conn) backing the $SYS/broker/subscriptions/
+	// count observability topic (slice 42). Incremented on each
+	// fresh SUBSCRIBE filter, decremented on UNSUBSCRIBE and in
+	// bulk on teardownConn. A SUBSCRIBE that replaces an existing
+	// filter is net-zero.
+	subscriptionCount atomic.Int64
+
 	// startedAt is the wall-clock timestamp Listen bound a socket,
 	// used by the $SYS/broker/uptime observability topic (slice 37)
 	// to publish elapsed seconds on each sysStatsLoop tick. Zero
@@ -336,6 +345,19 @@ func (l *Listener) publishMessagesSent() {
 	_, _ = l.router.PublishRetained(sysMessagesSentTopic, []byte(strconv.FormatInt(n, 10)))
 }
 
+// publishSubscriptionCount re-publishes $SYS/broker/subscriptions/
+// count with the current active-subscription count as a retained
+// ASCII-decimal payload. Tick-only — SUBSCRIBE and UNSUBSCRIBE
+// paths only bump the counter so a high churn rate does not fan
+// out a stats-publish per operation.
+func (l *Listener) publishSubscriptionCount() {
+	if l.router == nil {
+		return
+	}
+	n := l.subscriptionCount.Load()
+	_, _ = l.router.PublishRetained(sysSubscriptionsCountTopic, []byte(strconv.FormatInt(n, 10)))
+}
+
 // publishUptime re-publishes $SYS/broker/uptime with elapsed
 // whole seconds since Listen as a retained ASCII decimal payload.
 // Safe to call from any goroutine; routes through the router when
@@ -364,6 +386,7 @@ func (l *Listener) sysStatsLoop() {
 	l.publishMaxConnected()
 	l.publishMessagesReceived()
 	l.publishMessagesSent()
+	l.publishSubscriptionCount()
 	l.publishUptime()
 	t := time.NewTicker(sysStatsTickInterval)
 	defer t.Stop()
@@ -377,6 +400,7 @@ func (l *Listener) sysStatsLoop() {
 			l.publishMaxConnected()
 			l.publishMessagesReceived()
 			l.publishMessagesSent()
+			l.publishSubscriptionCount()
 			l.publishUptime()
 		}
 	}
@@ -575,6 +599,12 @@ const sysMessagesReceivedTopic = "$SYS/broker/messages/received"
 // window is the egress rate.
 const sysMessagesSentTopic = "$SYS/broker/messages/sent"
 
+// sysSubscriptionsCountTopic carries the current count of active
+// subscription records across all conns (slice 42). One record
+// per filter-per-conn. Operators derive filter-level fan-out
+// amplification from this against clients/connected.
+const sysSubscriptionsCountTopic = "$SYS/broker/subscriptions/count"
+
 // sysStatsTickInterval is how often the listener republishes the
 // $SYS stats topics (clients/connected, uptime). mosquitto's
 // default is 10 s and matches operator expectations; a smaller
@@ -604,6 +634,10 @@ func SysMessagesReceivedTopic() string { return sysMessagesReceivedTopic }
 // SysMessagesSentTopic returns the topic the broker publishes its
 // cumulative PUBLISH-sent counter on.
 func SysMessagesSentTopic() string { return sysMessagesSentTopic }
+
+// SysSubscriptionsCountTopic returns the topic the broker
+// publishes its active-subscription count on.
+func SysSubscriptionsCountTopic() string { return sysSubscriptionsCountTopic }
 
 // BrokerVersionString is the value emitted at $SYS/broker/version.
 // Exported so deployment-level code can override at link time if
@@ -916,6 +950,14 @@ func (l *Listener) teardownConn(state *connState) {
 		for _, s := range subs {
 			_ = l.router.Unsubscribe(s)
 		}
+	}
+	// Observability (slice 42): drop every record this conn held
+	// in one atomic decrement. The router Unsubscribe above
+	// already deregistered the fan-out handler; this just keeps
+	// $SYS/broker/subscriptions/count accurate.
+	if n := int64(len(subs)); n > 0 {
+		l.subscriptionCount.Add(-n)
+		l.publishSubscriptionCount()
 	}
 	inflight, next := state.snapshotInflight()
 	var attach *mqttSessionAttachment
@@ -1332,12 +1374,21 @@ func (l *Listener) handleSubscribe(state *connState, flags byte, body []byte) er
 		// If the client re-subscribes to the same filter, replace
 		// the prior entry and unregister the old handler so one
 		// message does not fan out to two writers.
-		if prior, ok := state.subs[filter]; ok {
+		prior, replacing := state.subs[filter]
+		if replacing {
 			_ = l.router.Unsubscribe(prior)
 		}
 		state.subs[filter] = rsub
 		state.subQoS[filter] = grantedQoS
 		state.subsMu.Unlock()
+		// Observability (slice 42): count the sub only when the
+		// filter is new to this conn — a replace is net zero.
+		// Publishing on the transition keeps the retained value
+		// accurate between 10 s sysStatsLoop ticks.
+		if !replacing {
+			l.subscriptionCount.Add(1)
+			l.publishSubscriptionCount()
+		}
 		// The reason code the client receives mirrors the granted
 		// QoS: 0x00 for QoS 0, 0x01 for QoS 1 (Section 3.9.3).
 		reasons = append(reasons, ReasonCode(grantedQoS))
@@ -1375,6 +1426,9 @@ func (l *Listener) handleUnsubscribe(state *connState, flags byte, body []byte) 
 			reasons = append(reasons, ReasonUnspecifiedError)
 			continue
 		}
+		// Observability (slice 42): one fewer active subscription.
+		l.subscriptionCount.Add(-1)
+		l.publishSubscriptionCount()
 		reasons = append(reasons, ReasonSuccess)
 	}
 	return state.send(EncodeUnsuback(unsub.PacketIdentifier, reasons))
