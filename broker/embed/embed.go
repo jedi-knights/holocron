@@ -21,6 +21,7 @@ import (
 	"github.com/jedi-knights/holocron/broker/internal/cluster"
 	"github.com/jedi-knights/holocron/broker/internal/groups"
 	"github.com/jedi-knights/holocron/broker/internal/metrics"
+	brokerqueue "github.com/jedi-knights/holocron/broker/internal/queue"
 	"github.com/jedi-knights/holocron/broker/internal/server"
 	"github.com/jedi-knights/holocron/broker/internal/storage"
 	"github.com/jedi-knights/holocron/broker/internal/topic"
@@ -51,6 +52,7 @@ type Broker struct {
 	transport *inproc.Transport
 	cluster   *cluster.Cluster
 	metrics   *metrics.Registry
+	queues    *brokerqueue.Manager
 
 	mu          sync.Mutex
 	closed      bool
@@ -96,12 +98,16 @@ func NewMemory() *Broker {
 	gm := groups.NewManager(groups.NewMemoryOffsetStore(), registry.PartitionsFor)
 	m := metrics.New()
 	core := broker.New(store, registry, broker.WithGroupManager(gm), broker.WithMetrics(m))
+	queues := brokerqueue.NewManager()
+	tr := inproc.New(core)
+	tr.SetQueueManager(queues)
 	return &Broker{
 		store:     store,
 		registry:  registry,
 		core:      core,
-		transport: inproc.New(core),
+		transport: tr,
 		metrics:   m,
+		queues:    queues,
 	}
 }
 
@@ -274,13 +280,20 @@ func NewDisk(dir string, opts ...DiskOption) (*Broker, error) {
 	if err := hydrateDedupFromTopic(store, core); err != nil {
 		return nil, fmt.Errorf("hydrate dedup: %w", err)
 	}
+	queues := brokerqueue.NewManager(brokerqueue.WithStorageDir(filepath.Join(dir, "queues")))
+	if _, err := queues.Recover(); err != nil {
+		return nil, fmt.Errorf("queue recover: %w", err)
+	}
+	tr := inproc.New(core)
+	tr.SetQueueManager(queues)
 	b := &Broker{
 		store:     store,
 		registry:  registry,
 		core:      core,
-		transport: inproc.New(core),
+		transport: tr,
 		cluster:   cl,
 		metrics:   m,
+		queues:    queues,
 	}
 
 	if cfg.retention > 0 || cfg.retentionBytes > 0 || cfg.compactionEnabled || len(cfg.accountRetentionBytes) > 0 {
@@ -294,6 +307,20 @@ func NewDisk(dir string, opts ...DiskOption) (*Broker, error) {
 
 // Transport returns the sdk.Transport that producers and consumers use.
 func (b *Broker) Transport() sdk.Transport { return b.transport }
+
+// SweepQueues reclaims every inflight queue delivery whose
+// visibility timeout has elapsed, moving the record back to pending
+// for re-consume. Exposed at the Broker level so tests can trigger a
+// sweep deterministically; production deployments drive this via
+// queue.Manager.Serve.
+//
+// No-op on a Broker that has no queue manager configured.
+func (b *Broker) SweepQueues() int {
+	if b.queues == nil {
+		return 0
+	}
+	return b.queues.Sweep()
+}
 
 // CreateTopic registers a topic with the given spec.
 // DeleteTopic removes the named topic and every record on it.
@@ -597,6 +624,9 @@ func (b *Broker) Listen(addr string, opts ...ListenOption) (string, error) {
 		return "", errors.New("embed: already listening")
 	}
 	srv := server.New(b.core)
+	if b.queues != nil {
+		srv.SetQueueManager(b.queues)
+	}
 	switch {
 	case cfg.verifier != nil && len(cfg.apiKeys) > 0:
 		b.mu.Unlock()

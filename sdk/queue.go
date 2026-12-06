@@ -1,0 +1,125 @@
+package sdk
+
+import (
+	"context"
+	"errors"
+	"time"
+
+	"github.com/jedi-knights/holocron/proto"
+)
+
+// QueueDelivery is the SDK-facing shape of a single queue message
+// handed to a consumer. Mirrors broker/internal/queue.Delivery with
+// client-side naming: ID is a wire-stable uint64 (not the internal
+// DeliveryID typedef) so it is trivially serializable in caller logs
+// + transport.
+type QueueDelivery struct {
+	ID            uint64
+	Queue         string
+	Record        proto.Record
+	DeliveryCount int32
+	// DeadlineAt is the instant after which the delivery becomes
+	// available for redelivery to another consumer. Zero value
+	// means the queue has no visibility timeout configured.
+	DeadlineAt time.Time
+}
+
+// QueueCreateOptions configures a new queue at CreateQueue time.
+// Zero-value fields disable the corresponding policy: no visibility
+// timeout, no delivery cap, no dead-letter routing.
+type QueueCreateOptions struct {
+	Name              string
+	VisibilityTimeout time.Duration
+	MaxDeliveryCount  int32
+	DeadLetterQueue   string
+}
+
+// QueueTransport is the optional capability a Transport may expose
+// when the broker it talks to supports the queue overlay (wire v12+).
+// The SDK's QueueClient obtains one via a type assertion on Transport
+// — same pattern as HighWaterTransport. Transports that do not
+// implement this surface yield ErrQueueUnsupported from NewQueueClient.
+type QueueTransport interface {
+	// QueueCreate registers a new queue. Returns an error that
+	// wraps ErrQueueExists when the name is already taken so
+	// idempotent create-or-use flows can detect it.
+	QueueCreate(ctx context.Context, opts QueueCreateOptions) error
+
+	// QueuePublish appends a record to the named queue.
+	QueuePublish(ctx context.Context, queue string, r proto.Record) error
+
+	// QueueConsume takes one pending message and hands it to the
+	// consumer. Returns (nil, nil) when the queue exists but has
+	// no pending messages — distinct from a transport error.
+	QueueConsume(ctx context.Context, queue, consumer string) (*QueueDelivery, error)
+
+	// QueueAck finalises a delivery. ID is the value from the
+	// QueueDelivery returned by QueueConsume.
+	QueueAck(ctx context.Context, deliveryID uint64) error
+
+	// QueueNack returns a delivery for redelivery (or DLQ routing
+	// if the source queue has a max-delivery-count and this
+	// delivery is at the cap).
+	QueueNack(ctx context.Context, deliveryID uint64) error
+}
+
+// ErrQueueUnsupported is returned by NewQueueClient when the supplied
+// Transport does not implement QueueTransport — either because the
+// broker speaks an older wire version (v11 or below) or because the
+// in-process broker was not constructed with a queue manager.
+var ErrQueueUnsupported = errors.New("sdk: transport does not implement QueueTransport")
+
+// ErrQueueExists is returned by QueueTransport.QueueCreate wrapped in
+// a transport error when the named queue is already registered.
+// Callers testing with errors.Is can treat it as a benign idempotent
+// condition.
+var ErrQueueExists = errors.New("sdk: queue already exists")
+
+// QueueClient is a thin wrapper over QueueTransport that pins a
+// specific queue + consumer identity so the common Consume/Ack/Nack
+// loop does not have to repeat them on every call. Constructed via
+// NewQueueClient.
+type QueueClient struct {
+	t        QueueTransport
+	queue    string
+	consumer string
+}
+
+// NewQueueClient binds t to the queue + consumer pair. Returns
+// ErrQueueUnsupported if t does not implement QueueTransport. The
+// client is safe for concurrent use.
+func NewQueueClient(t Transport, queue, consumer string) (*QueueClient, error) {
+	qt, ok := t.(QueueTransport)
+	if !ok {
+		return nil, ErrQueueUnsupported
+	}
+	return &QueueClient{t: qt, queue: queue, consumer: consumer}, nil
+}
+
+// Create forwards to the underlying transport. Separate from the
+// consumer-specific Consume/Ack/Nack surface because creating a
+// queue is an admin operation, not a per-consumer one.
+func (c *QueueClient) Create(ctx context.Context, opts QueueCreateOptions) error {
+	return c.t.QueueCreate(ctx, opts)
+}
+
+// Publish appends r to the client's bound queue.
+func (c *QueueClient) Publish(ctx context.Context, r proto.Record) error {
+	return c.t.QueuePublish(ctx, c.queue, r)
+}
+
+// Consume takes one pending message. See QueueTransport.QueueConsume
+// for the empty-queue vs. error distinction.
+func (c *QueueClient) Consume(ctx context.Context) (*QueueDelivery, error) {
+	return c.t.QueueConsume(ctx, c.queue, c.consumer)
+}
+
+// Ack finalises a delivery.
+func (c *QueueClient) Ack(ctx context.Context, deliveryID uint64) error {
+	return c.t.QueueAck(ctx, deliveryID)
+}
+
+// Nack returns a delivery for redelivery.
+func (c *QueueClient) Nack(ctx context.Context, deliveryID uint64) error {
+	return c.t.QueueNack(ctx, deliveryID)
+}

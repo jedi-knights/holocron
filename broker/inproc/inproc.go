@@ -10,14 +10,18 @@ import (
 	"time"
 
 	"github.com/jedi-knights/holocron/broker/internal/broker"
+	brokerqueue "github.com/jedi-knights/holocron/broker/internal/queue"
 	"github.com/jedi-knights/holocron/broker/internal/topic"
 	"github.com/jedi-knights/holocron/proto"
 	"github.com/jedi-knights/holocron/sdk"
 )
 
-// Transport is an in-process implementation of sdk.Transport.
+// Transport is an in-process implementation of sdk.Transport. An
+// optional queue.Manager wired via SetQueueManager unlocks the
+// sdk.QueueTransport surface for M1 queue ops.
 type Transport struct {
-	b *broker.Broker
+	b      *broker.Broker
+	queues *brokerqueue.Manager
 }
 
 // New returns a Transport wired to the given Broker.
