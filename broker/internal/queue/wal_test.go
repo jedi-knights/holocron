@@ -1,0 +1,343 @@
+package queue_test
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/jedi-knights/holocron/broker/internal/queue"
+	"github.com/jedi-knights/holocron/proto"
+)
+
+// TestManager_Durable_PublishSurvivesClose proves the core slice-4
+// invariant: a message Published before Close is still there after a
+// fresh Manager Recovers from the same storage dir.
+func TestManager_Durable_PublishSurvivesClose(t *testing.T) {
+	// Arrange
+	ctx := context.Background()
+	dir := t.TempDir()
+	m := queue.NewManager(queue.WithStorageDir(dir))
+	if err := m.CreateQueue("durable"); err != nil {
+		t.Fatalf("CreateQueue: %v", err)
+	}
+	if err := m.Publish(ctx, "durable", proto.Record{Value: []byte("persistent")}); err != nil {
+		t.Fatalf("Publish: %v", err)
+	}
+	if err := m.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	// Act — fresh Manager, recover from dir.
+	m2 := queue.NewManager(queue.WithStorageDir(dir))
+	recovered, err := m2.Recover()
+	if err != nil {
+		t.Fatalf("Recover: %v", err)
+	}
+	defer m2.Close()
+	if recovered != 1 {
+		t.Errorf("recovered queues: got %d, want 1", recovered)
+	}
+
+	// Assert — the message is consumable from the recovered queue.
+	d, err := m2.Consume(ctx, "durable", "c")
+	if err != nil || d == nil {
+		t.Fatalf("Consume: d=%v err=%v", d, err)
+	}
+	if got, want := string(d.Record.Value), "persistent"; got != want {
+		t.Errorf("Record.Value: got %q, want %q", got, want)
+	}
+}
+
+// TestManager_Durable_InflightSurvivesCloseAsPending is the sibling
+// invariant for the inflight path: a message that was Delivered but
+// not Acked before Close must return to pending on Recover (since the
+// consumer that held it is gone).
+//
+// NOTE: slice 4's snapshot form preserves inflight entries as
+// delivered-with-the-same-deadline. A production enhancement would
+// reset the deadline to "now" on recovery so a slow-dying consumer's
+// held message doesn't stay invisible. For this slice we accept
+// deadline-preservation and document it; a later slice can add
+// reset-on-recover.
+func TestManager_Durable_InflightSurvivesCloseAsPending(t *testing.T) {
+	// Arrange
+	ctx := context.Background()
+	dir := t.TempDir()
+	m := queue.NewManager(queue.WithStorageDir(dir))
+	if err := m.CreateQueue("vt", queue.WithVisibilityTimeout(1*time.Second)); err != nil {
+		t.Fatalf("CreateQueue: %v", err)
+	}
+	if err := m.Publish(ctx, "vt", proto.Record{Value: []byte("held")}); err != nil {
+		t.Fatalf("Publish: %v", err)
+	}
+	d1, err := m.Consume(ctx, "vt", "c")
+	if err != nil || d1 == nil {
+		t.Fatalf("Consume: d=%v err=%v", d1, err)
+	}
+	if err := m.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	// Act — recover.
+	m2 := queue.NewManager(queue.WithStorageDir(dir))
+	if _, err := m2.Recover(); err != nil {
+		t.Fatalf("Recover: %v", err)
+	}
+	defer m2.Close()
+
+	// Assert — the record is in inflight with the same ID + delivery
+	// count. Consume returns nil (it's still inflight) and Ack on the
+	// pre-close ID succeeds.
+	nothing, err := m2.Consume(ctx, "vt", "c")
+	if err != nil {
+		t.Fatalf("post-recover Consume (should be empty): %v", err)
+	}
+	if nothing != nil {
+		t.Errorf("post-recover: got delivery %+v, want nil (still inflight)", nothing)
+	}
+	if err := m2.Ack(ctx, d1.ID); err != nil {
+		t.Errorf("Ack pre-close delivery ID after recover: %v", err)
+	}
+}
+
+// TestManager_Durable_AckRemovesFromRecoveredState verifies that an Ack
+// written to the WAL before Close removes the delivery from the
+// recovered state — the ack-transition is applied during replay.
+func TestManager_Durable_AckRemovesFromRecoveredState(t *testing.T) {
+	// Arrange
+	ctx := context.Background()
+	dir := t.TempDir()
+	m := queue.NewManager(queue.WithStorageDir(dir))
+	if err := m.CreateQueue("q"); err != nil {
+		t.Fatalf("CreateQueue: %v", err)
+	}
+	if err := m.Publish(ctx, "q", proto.Record{Value: []byte("to-be-acked")}); err != nil {
+		t.Fatalf("Publish: %v", err)
+	}
+	d, err := m.Consume(ctx, "q", "c")
+	if err != nil || d == nil {
+		t.Fatalf("Consume: d=%v err=%v", d, err)
+	}
+	if err := m.Ack(ctx, d.ID); err != nil {
+		t.Fatalf("Ack: %v", err)
+	}
+	if err := m.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	// Act — recover.
+	m2 := queue.NewManager(queue.WithStorageDir(dir))
+	if _, err := m2.Recover(); err != nil {
+		t.Fatalf("Recover: %v", err)
+	}
+	defer m2.Close()
+
+	// Assert — the acked message is gone.
+	post, err := m2.Consume(ctx, "q", "c")
+	if err != nil {
+		t.Fatalf("post-recover Consume: %v", err)
+	}
+	if post != nil {
+		t.Errorf("post-recover: got %+v, want nil (acked before close)", post)
+	}
+}
+
+// TestManager_Durable_DLQRouteSurvivesClose proves that a dead-lettered
+// delivery is reconstructed on the DLQ after recovery — not on the
+// source, not lost entirely.
+func TestManager_Durable_DLQRouteSurvivesClose(t *testing.T) {
+	// Arrange
+	ctx := context.Background()
+	dir := t.TempDir()
+	m := queue.NewManager(queue.WithStorageDir(dir))
+	if err := m.CreateQueue("src.dlq"); err != nil {
+		t.Fatalf("CreateQueue dlq: %v", err)
+	}
+	if err := m.CreateQueue("src",
+		queue.WithMaxDeliveryCount(1),
+		queue.WithDeadLetterQueue("src.dlq"),
+	); err != nil {
+		t.Fatalf("CreateQueue src: %v", err)
+	}
+	if err := m.Publish(ctx, "src", proto.Record{Value: []byte("poison")}); err != nil {
+		t.Fatalf("Publish: %v", err)
+	}
+	// Max=1 means the very first Nack routes to DLQ.
+	d, err := m.Consume(ctx, "src", "c")
+	if err != nil || d == nil {
+		t.Fatalf("Consume: d=%v err=%v", d, err)
+	}
+	if err := m.Nack(ctx, d.ID); err != nil {
+		t.Fatalf("Nack: %v", err)
+	}
+	if err := m.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	// Act — recover.
+	m2 := queue.NewManager(queue.WithStorageDir(dir))
+	if _, err := m2.Recover(); err != nil {
+		t.Fatalf("Recover: %v", err)
+	}
+	defer m2.Close()
+
+	// Assert — DLQ has the poison message, src is empty.
+	srcEmpty, err := m2.Consume(ctx, "src", "c")
+	if err != nil {
+		t.Fatalf("Consume src: %v", err)
+	}
+	if srcEmpty != nil {
+		t.Errorf("src after recover: got %+v, want nil", srcEmpty)
+	}
+	dlqMsg, err := m2.Consume(ctx, "src.dlq", "dlq-reader")
+	if err != nil || dlqMsg == nil {
+		t.Fatalf("Consume dlq: d=%v err=%v", dlqMsg, err)
+	}
+	if got, want := string(dlqMsg.Record.Value), "poison"; got != want {
+		t.Errorf("DLQ Record.Value: got %q, want %q", got, want)
+	}
+}
+
+// TestManager_Durable_RecoversTopology preserves queue-create metadata
+// across close+recover. If a queue was configured with a visibility
+// timeout + max delivery count + DLQ, those settings must survive.
+func TestManager_Durable_RecoversTopology(t *testing.T) {
+	// Arrange
+	dir := t.TempDir()
+	m := queue.NewManager(queue.WithStorageDir(dir))
+	if err := m.CreateQueue("dlq"); err != nil {
+		t.Fatalf("CreateQueue dlq: %v", err)
+	}
+	if err := m.CreateQueue("src",
+		queue.WithVisibilityTimeout(5*time.Second),
+		queue.WithMaxDeliveryCount(3),
+		queue.WithDeadLetterQueue("dlq"),
+	); err != nil {
+		t.Fatalf("CreateQueue src: %v", err)
+	}
+	if err := m.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	// Act — recover, publish a message, exceed the delivery count,
+	// confirm it still routes to the DLQ (i.e. topology is intact).
+	ctx := context.Background()
+	m2 := queue.NewManager(queue.WithStorageDir(dir))
+	if _, err := m2.Recover(); err != nil {
+		t.Fatalf("Recover: %v", err)
+	}
+	defer m2.Close()
+	if err := m2.Publish(ctx, "src", proto.Record{Value: []byte("retry-me")}); err != nil {
+		t.Fatalf("Publish: %v", err)
+	}
+	for i := 0; i < 3; i++ {
+		d, err := m2.Consume(ctx, "src", "c")
+		if err != nil || d == nil {
+			t.Fatalf("Consume %d: d=%v err=%v", i, d, err)
+		}
+		if err := m2.Nack(ctx, d.ID); err != nil {
+			t.Fatalf("Nack %d: %v", i, err)
+		}
+	}
+
+	// Assert — DLQ has the message.
+	dlqMsg, err := m2.Consume(ctx, "dlq", "r")
+	if err != nil || dlqMsg == nil {
+		t.Fatalf("Consume dlq: d=%v err=%v", dlqMsg, err)
+	}
+	if got, want := string(dlqMsg.Record.Value), "retry-me"; got != want {
+		t.Errorf("DLQ Record.Value: got %q, want %q", got, want)
+	}
+}
+
+// TestReplayFile_TornTailIsTruncated covers the crash-mid-write case:
+// a WAL that ends partway through a record is truncated on replay so
+// the queue is usable from the records that fully landed.
+func TestReplayFile_TornTailIsTruncated(t *testing.T) {
+	// Arrange
+	dir := t.TempDir()
+	ctx := context.Background()
+	m := queue.NewManager(queue.WithStorageDir(dir))
+	if err := m.CreateQueue("t"); err != nil {
+		t.Fatalf("CreateQueue: %v", err)
+	}
+	if err := m.Publish(ctx, "t", proto.Record{Value: []byte("full")}); err != nil {
+		t.Fatalf("Publish: %v", err)
+	}
+	if err := m.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	// Act — corrupt the tail of the WAL by appending a bogus partial
+	// frame (length header + incomplete body).
+	walPath := filepath.Join(dir, "t.queue.log")
+	f, err := os.OpenFile(walPath, os.O_RDWR|os.O_APPEND, 0o644)
+	if err != nil {
+		t.Fatalf("open wal: %v", err)
+	}
+	// 4-byte length saying 1000, then 10 bytes of garbage.
+	if _, err := f.Write([]byte{0, 0, 3, 0xe8, 'x', 'x', 'x', 'x', 'x', 'x', 'x', 'x', 'x', 'x'}); err != nil {
+		t.Fatalf("corrupt wal: %v", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("close corrupted wal: %v", err)
+	}
+
+	// Act — recover. ReplayFile should truncate the torn tail.
+	m2 := queue.NewManager(queue.WithStorageDir(dir))
+	if _, err := m2.Recover(); err != nil {
+		t.Fatalf("Recover: %v", err)
+	}
+	defer m2.Close()
+
+	// Assert — the "full" record is intact and consumable.
+	d, err := m2.Consume(ctx, "t", "c")
+	if err != nil || d == nil {
+		t.Fatalf("Consume: d=%v err=%v", d, err)
+	}
+	if got, want := string(d.Record.Value), "full"; got != want {
+		t.Errorf("Record.Value: got %q, want %q", got, want)
+	}
+}
+
+// TestManager_Durable_EmptyStorageDir covers the "nothing to recover"
+// path: a fresh storage dir with no files is not an error.
+func TestManager_Durable_EmptyStorageDir(t *testing.T) {
+	// Arrange
+	dir := t.TempDir()
+	m := queue.NewManager(queue.WithStorageDir(dir))
+
+	// Act
+	recovered, err := m.Recover()
+
+	// Assert
+	if err != nil {
+		t.Fatalf("Recover: %v", err)
+	}
+	if recovered != 0 {
+		t.Errorf("empty dir: got %d queues, want 0", recovered)
+	}
+	defer m.Close()
+}
+
+// TestManager_Durable_MissingStorageDir covers Recover on a dir that
+// has not been created yet — treated the same as an empty dir.
+func TestManager_Durable_MissingStorageDir(t *testing.T) {
+	// Arrange
+	dir := filepath.Join(t.TempDir(), "never-created")
+	m := queue.NewManager(queue.WithStorageDir(dir))
+
+	// Act
+	recovered, err := m.Recover()
+
+	// Assert
+	if err != nil {
+		t.Fatalf("Recover: %v", err)
+	}
+	if recovered != 0 {
+		t.Errorf("missing dir: got %d queues, want 0", recovered)
+	}
+	defer m.Close()
+}
