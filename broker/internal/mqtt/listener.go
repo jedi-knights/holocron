@@ -57,12 +57,30 @@ type Listener struct {
 	cancelCtx context.CancelFunc
 	wg        sync.WaitGroup
 
+	// Session-takeover plumbing (slice 13). Maps ClientID → the
+	// currently-attached conn + a done channel that teardownConn
+	// closes. A second CONNECT with the same ClientID uses this
+	// to close the prior conn and wait for its teardown before
+	// Acquiring the session for itself (Section 4.13.2.1).
+	ownersMu sync.Mutex
+	owners   map[string]*connOwner
+
 	// defaultSessionExpiry is the fallback used when a CONNECT
 	// packet omits the Session Expiry Interval property — this is
 	// the server-side knob that controls how long a QoS 1
 	// subscriber's buffer survives disconnect. Mirrors the
 	// pub/sub-layer default from M3 slice 3.
 	defaultSessionExpiry time.Duration
+}
+
+// connOwner tracks one actively-attached MQTT client so a later
+// CONNECT with the same ClientID can kick the prior owner cleanly.
+// done is closed by teardownConn once the old handler has fully
+// unwound (router subs released, session.Release called, Will
+// delivered if applicable).
+type connOwner struct {
+	conn net.Conn
+	done chan struct{}
 }
 
 // SetRouter wires a pub/sub router into the listener so MQTT
@@ -81,6 +99,7 @@ func NewListener(sessions *session.Store) *Listener {
 	return &Listener{
 		sessions:             sessions,
 		conns:                make(map[net.Conn]struct{}),
+		owners:               make(map[string]*connOwner),
 		ctx:                  ctx,
 		cancelCtx:            cancel,
 		defaultSessionExpiry: time.Hour,
@@ -311,6 +330,12 @@ func (l *Listener) handleConn(conn net.Conn) {
 		willPayload:      hs.willPayload,
 		willRetain:       hs.willRetain,
 	}
+	// Register ourselves as the current owner of the ClientID so a
+	// later CONNECT with the same id can kick us (Section
+	// 4.13.2.1). teardownConn closes the done channel so the
+	// kicker can continue.
+	owner := l.registerOwner(hs.clientID, conn)
+	defer l.releaseOwner(hs.clientID, owner)
 	// Non-CleanStart reconnect that resumed a prior attachment:
 	// redeliver every stashed inflight message with DUP=1 so the
 	// subscriber side of the QoS-1 correlation still matches.
@@ -729,10 +754,14 @@ func (l *Listener) doHandshake(conn net.Conn, r *bufio.Reader) (handshakeResult,
 		connect.ClientID = assignedClientID
 	}
 
-	if l.sessions.IsAttached(connect.ClientID) {
-		writeConnackFailure(conn, ReasonSessionTakenOver, "client id already attached")
-		return handshakeResult{}, false
-	}
+	// Section 4.13.2.1: a second CONNECT with the same ClientID
+	// takes over the prior session. Close the previous conn and
+	// wait for its teardown so the session store slot is released
+	// before we Acquire it ourselves. Slice-2 rejected this with
+	// SessionTakenOver; the reject lives on for a different path
+	// (two conns racing the same Acquire from the native-wire
+	// tier where no takeover semantics are promised).
+	l.kickExistingOwner(connect.ClientID)
 	priorSess, existed := l.sessions.Get(connect.ClientID)
 	sessionExisted := existed == nil
 	var attachment *mqttSessionAttachment
@@ -786,6 +815,50 @@ func (l *Listener) doHandshake(conn net.Conn, r *bufio.Reader) (handshakeResult,
 		willRetain:      connect.WillRetain,
 		keepAlive:       connect.KeepAlive,
 	}, true
+}
+
+// kickExistingOwner closes any conn currently owning clientID and
+// waits for its handleConn goroutine to finish teardown. After this
+// returns, the session.Store slot for clientID is either Released
+// (owner finished cleanly) or about to be. Safe to call with no
+// current owner — just a no-op.
+func (l *Listener) kickExistingOwner(clientID string) {
+	l.ownersMu.Lock()
+	prior, ok := l.owners[clientID]
+	// Do NOT remove the entry here — teardownConn's deferred
+	// cleanup owns that step so the done channel's close is
+	// serialised with the map delete.
+	l.ownersMu.Unlock()
+	if !ok {
+		return
+	}
+	_ = prior.conn.Close()
+	<-prior.done
+}
+
+// registerOwner places this conn in the owners map so a future
+// CONNECT with the same ClientID can locate + kick it. Returns the
+// connOwner the new owner should close on teardown.
+func (l *Listener) registerOwner(clientID string, conn net.Conn) *connOwner {
+	owner := &connOwner{conn: conn, done: make(chan struct{})}
+	l.ownersMu.Lock()
+	l.owners[clientID] = owner
+	l.ownersMu.Unlock()
+	return owner
+}
+
+// releaseOwner removes this conn's entry from the owners map +
+// closes done so a kickExistingOwner waiter unblocks. Only removes
+// when the entry is still ours — a concurrent takeover may have
+// swapped in a replacement after kickExistingOwner closed our
+// socket.
+func (l *Listener) releaseOwner(clientID string, owner *connOwner) {
+	l.ownersMu.Lock()
+	if cur, ok := l.owners[clientID]; ok && cur == owner {
+		delete(l.owners, clientID)
+	}
+	l.ownersMu.Unlock()
+	close(owner.done)
 }
 
 // generateAssignedClientID returns a 32-char hex string drawn from

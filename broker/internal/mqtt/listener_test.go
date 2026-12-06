@@ -201,24 +201,26 @@ func TestListener_Ping_RoundTrip(t *testing.T) {
 	}
 }
 
-// TestListener_SessionTakeover_Rejected confirms slice-2's
-// simplification: a second CONNECT with an already-attached Client
-// ID is rejected with SessionTakenOver. Slice 7 adds proper
-// takeover semantics; until then, clients must disconnect cleanly
-// before reconnecting.
-func TestListener_SessionTakeover_Rejected(t *testing.T) {
+// TestListener_SessionTakeover_KicksPriorConn is the slice-13
+// acceptance for Section 4.13.2.1: a second CONNECT with the same
+// ClientID closes the first conn and succeeds with CONNACK
+// ReasonSuccess. The old conn's socket read returns EOF.
+func TestListener_SessionTakeover_KicksPriorConn(t *testing.T) {
 	// Arrange
-	addr, _, cleanup := newTestListener(t)
+	addr, sessions, cleanup := newTestListener(t)
 	defer cleanup()
 	c1, err := net.Dial("tcp", addr)
 	if err != nil {
 		t.Fatalf("dial 1: %v", err)
 	}
 	defer c1.Close()
-	if _, err := c1.Write(encodeConnectWire(t, "dup", true)); err != nil {
+	if _, err := c1.Write(encodeConnectWire(t, "takeover", true)); err != nil {
 		t.Fatalf("write 1: %v", err)
 	}
 	_ = readPacket(t, c1)
+	if !sessions.IsAttached("takeover") {
+		t.Fatal("precondition: first conn did not attach")
+	}
 
 	// Act — second conn with same ClientID.
 	c2, err := net.Dial("tcp", addr)
@@ -226,14 +228,25 @@ func TestListener_SessionTakeover_Rejected(t *testing.T) {
 		t.Fatalf("dial 2: %v", err)
 	}
 	defer c2.Close()
-	if _, err := c2.Write(encodeConnectWire(t, "dup", true)); err != nil {
+	if _, err := c2.Write(encodeConnectWire(t, "takeover", true)); err != nil {
 		t.Fatalf("write 2: %v", err)
 	}
 	resp := readPacket(t, c2)
 
-	// Assert
-	if mqtt.ReasonCode(resp.Body[1]) != mqtt.ReasonSessionTakenOver {
-		t.Errorf("Reason: got 0x%02x, want SessionTakenOver", resp.Body[1])
+	// Assert — second conn gets Success.
+	if mqtt.ReasonCode(resp.Body[1]) != mqtt.ReasonSuccess {
+		t.Errorf("new conn reason: got 0x%02x, want Success", resp.Body[1])
+	}
+	// The first conn should see EOF (server closed its side).
+	_ = c1.SetReadDeadline(time.Now().Add(1 * time.Second))
+	buf := make([]byte, 1)
+	n, err := c1.Read(buf)
+	if err == nil && n > 0 {
+		t.Errorf("first conn still alive; got byte 0x%02x", buf[0])
+	}
+	// Session is attached to the new conn.
+	if !sessions.IsAttached("takeover") {
+		t.Error("session not attached after takeover")
 	}
 }
 
