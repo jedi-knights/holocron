@@ -10,22 +10,26 @@ import (
 	"sync"
 	"time"
 
+	"github.com/jedi-knights/holocron/broker/internal/pubsub"
 	"github.com/jedi-knights/holocron/broker/internal/session"
 )
 
-// Listener is the MQTT 5.0 TCP front door (M4 slice 2). It accepts
-// connections, enforces the CONNECT → CONNACK handshake, and keeps
-// each conn alive until DISCONNECT, EOF, or an unrecoverable
-// protocol error. Slice 2 stops after the handshake: a client can
-// connect, authenticate its Client ID, receive CONNACK, send
-// DISCONNECT. Later slices extend the frame loop to handle
-// PUBLISH/SUBSCRIBE/UNSUBSCRIBE/PINGREQ.
+// Listener is the MQTT 5.0 TCP front door. It accepts connections,
+// enforces the CONNECT → CONNACK handshake, and dispatches PUBLISH /
+// SUBSCRIBE / UNSUBSCRIBE / PINGREQ frames through the shared
+// pubsub.Router + session.Store that the native-wire tier already
+// uses (ADR-0004: one topic namespace across all wire adapters).
 //
 // One Listener per broker process. The TCP accept loop runs in its
 // own goroutine; each accepted conn spawns one more goroutine that
-// handles the state machine.
+// runs the frame state machine.
 type Listener struct {
 	sessions *session.Store
+	// router is the pub/sub fan-out tree every MQTT PUBLISH lands
+	// in and every MQTT SUBSCRIBE registers against. Nil disables
+	// pub/sub routing — SUBSCRIBE/PUBLISH return the client a
+	// protocol error so misconfigurations surface loudly.
+	router *pubsub.Router
 
 	mu        sync.Mutex
 	listener  net.Listener
@@ -41,6 +45,14 @@ type Listener struct {
 	// subscriber's buffer survives disconnect. Mirrors the
 	// pub/sub-layer default from M3 slice 3.
 	defaultSessionExpiry time.Duration
+}
+
+// SetRouter wires a pub/sub router into the listener so MQTT
+// PUBLISH fan out and SUBSCRIBE registrations route through the
+// same broker-wide namespace as the native wire. Call once at
+// startup before Listen.
+func (l *Listener) SetRouter(r *pubsub.Router) {
+	l.router = r
 }
 
 // NewListener returns an unstarted Listener wired to sessions. Call
@@ -137,10 +149,30 @@ func (l *Listener) acceptLoop(nl net.Listener) {
 	}
 }
 
-// handleConn is the per-connection state machine. Slice 2 covers
-// CONNECT → CONNACK + loop reading further frames until DISCONNECT
-// or EOF. Future slices extend the loop body as more frame types
-// become handled.
+// connState holds the per-connection subscription book-keeping that
+// SUBSCRIBE/UNSUBSCRIBE mutate. Writes to the socket are serialised
+// through writeMu so handler goroutines (one per registered filter)
+// cannot interleave frame bytes with the main loop's responses.
+type connState struct {
+	conn     net.Conn
+	writeMu  sync.Mutex
+	subs     map[string]*pubsub.Subscription
+	subsMu   sync.Mutex
+	clientID string
+}
+
+func (c *connState) send(b []byte) error {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	_, err := c.conn.Write(b)
+	return err
+}
+
+// handleConn is the per-connection state machine. CONNECT → CONNACK
+// on first frame; subsequent PUBLISH / SUBSCRIBE / UNSUBSCRIBE /
+// PINGREQ / DISCONNECT frames route through the handlers below.
+// Any unimplemented packet type closes the conn so the client sees
+// a protocol failure rather than a silent drop.
 func (l *Listener) handleConn(conn net.Conn) {
 	defer l.wg.Done()
 	defer func() {
@@ -155,12 +187,15 @@ func (l *Listener) handleConn(conn net.Conn) {
 	if !ok {
 		return
 	}
-	// The session Release is deferred until the frame loop exits so
-	// the session's expiry timer arms against the actual last-seen
-	// instant.
-	defer func() {
-		_ = l.sessions.Release(clientID)
-	}()
+	state := &connState{
+		conn:     conn,
+		subs:     make(map[string]*pubsub.Subscription),
+		clientID: clientID,
+	}
+	// Ensure every router subscription owned by this conn is
+	// unregistered on exit, and the session is Released so the
+	// expiry timer arms against the real last-seen instant.
+	defer l.teardownConn(state)
 
 	for {
 		if l.ctx.Err() != nil {
@@ -168,30 +203,162 @@ func (l *Listener) handleConn(conn net.Conn) {
 		}
 		f, err := ReadFrame(r)
 		if err != nil {
-			// EOF is the clean-disconnect case. Any other error
-			// is logged indirectly by closing the conn.
 			return
 		}
 		switch f.Type {
 		case PacketDisconnect:
-			// Slice 2 does not parse the DISCONNECT body; the
-			// mere arrival is enough to exit cleanly.
 			return
 		case PacketPingreq:
-			// PINGRESP is a fixed-shape 2-byte packet — easy
-			// win for slice 2 so clients that heartbeat
-			// before issuing other ops stay alive.
-			if _, err := conn.Write([]byte{byte(PacketPingresp) << 4, 0x00}); err != nil {
+			if err := state.send([]byte{byte(PacketPingresp) << 4, 0x00}); err != nil {
+				return
+			}
+		case PacketPublish:
+			if err := l.handlePublish(state, f.Flags, f.Body); err != nil {
+				return
+			}
+		case PacketSubscribe:
+			if err := l.handleSubscribe(state, f.Flags, f.Body); err != nil {
+				return
+			}
+		case PacketUnsubscribe:
+			if err := l.handleUnsubscribe(state, f.Flags, f.Body); err != nil {
 				return
 			}
 		default:
-			// Any other packet type is not yet implemented.
-			// Close the conn so the client sees a protocol
-			// failure rather than a silent drop. Slice 3 adds
-			// PUBLISH/SUBSCRIBE handling here.
 			return
 		}
 	}
+}
+
+// teardownConn releases every router subscription owned by the conn
+// plus the session entry. Called from handleConn's exit defer so
+// both the happy path (DISCONNECT) and the error path (socket drop)
+// run the same cleanup.
+func (l *Listener) teardownConn(state *connState) {
+	state.subsMu.Lock()
+	subs := make([]*pubsub.Subscription, 0, len(state.subs))
+	for _, s := range state.subs {
+		subs = append(subs, s)
+	}
+	state.subs = nil
+	state.subsMu.Unlock()
+	if l.router != nil {
+		for _, s := range subs {
+			_ = l.router.Unsubscribe(s)
+		}
+	}
+	_ = l.sessions.Release(state.clientID)
+}
+
+// handlePublish fans one MQTT PUBLISH out through the pub/sub
+// router. Slice 3 handles QoS 0 only — any non-zero QoS closes the
+// conn (a later slice adds QoS 1 with PUBACK). Fixed-header flags
+// carry DUP/QoS/Retain per Section 3.3.1.
+func (l *Listener) handlePublish(state *connState, flags byte, body []byte) error {
+	if l.router == nil {
+		return errors.New("mqtt: pub/sub router not configured")
+	}
+	pub, err := DecodePublish(flags, body)
+	if err != nil {
+		return err
+	}
+	if pub.QoS != 0 {
+		// Slice 3 scope: QoS 0 only. Close the conn so the client
+		// retries with QoS 0 or escalates — silent downgrade would
+		// break conformance.
+		return fmt.Errorf("mqtt: QoS %d not yet supported", pub.QoS)
+	}
+	if pub.Retain {
+		_, err = l.router.PublishRetained(pub.TopicName, pub.Payload)
+	} else {
+		_, err = l.router.Publish(pub.TopicName, pub.Payload)
+	}
+	// Publish errors on an invalid topic are protocol errors on
+	// the client side — close the conn so the client sees it.
+	return err
+}
+
+// handleSubscribe registers each requested filter with the router
+// and replies with SUBACK. The registered handler encodes every
+// matching message as a PUBLISH frame and writes it back to this
+// conn (QoS 0 — no PUBACK, no retained-message replay-to-connection
+// yet beyond the router's existing retained-at-subscribe behavior).
+func (l *Listener) handleSubscribe(state *connState, flags byte, body []byte) error {
+	// Section 3.8.1: reserved flags nibble must be 0x02.
+	if flags != 0x02 {
+		return fmt.Errorf("%w: subscribe reserved flags 0x%02x", ErrMalformedPacket, flags)
+	}
+	if l.router == nil {
+		return errors.New("mqtt: pub/sub router not configured")
+	}
+	sub, err := DecodeSubscribe(body)
+	if err != nil {
+		return err
+	}
+	reasons := make([]ReasonCode, 0, len(sub.Filters))
+	for _, f := range sub.Filters {
+		filter := f.Filter
+		// The handler closure captures state so a late PUBLISH
+		// finds the live conn's write mutex + socket.
+		handler := func(topic string, payload []byte) {
+			frame := EncodePublish(Publish{
+				TopicName: topic,
+				QoS:       0, // slice 3: deliver at QoS 0 regardless of sub QoS
+				Payload:   payload,
+			})
+			_ = state.send(frame)
+		}
+		rsub, err := l.router.Subscribe(filter, handler)
+		if err != nil {
+			reasons = append(reasons, ReasonTopicFilterInvalid)
+			continue
+		}
+		state.subsMu.Lock()
+		// If the client re-subscribes to the same filter, replace
+		// the prior entry and unregister the old handler so one
+		// message does not fan out to two writers.
+		if prior, ok := state.subs[filter]; ok {
+			_ = l.router.Unsubscribe(prior)
+		}
+		state.subs[filter] = rsub
+		state.subsMu.Unlock()
+		reasons = append(reasons, ReasonSuccess)
+	}
+	return state.send(EncodeSuback(sub.PacketIdentifier, reasons))
+}
+
+// handleUnsubscribe tears down the router registration for each
+// filter and replies with UNSUBACK.
+func (l *Listener) handleUnsubscribe(state *connState, flags byte, body []byte) error {
+	if flags != 0x02 {
+		return fmt.Errorf("%w: unsubscribe reserved flags 0x%02x", ErrMalformedPacket, flags)
+	}
+	if l.router == nil {
+		return errors.New("mqtt: pub/sub router not configured")
+	}
+	unsub, err := DecodeUnsubscribe(body)
+	if err != nil {
+		return err
+	}
+	reasons := make([]ReasonCode, 0, len(unsub.Filters))
+	for _, filter := range unsub.Filters {
+		state.subsMu.Lock()
+		prior, ok := state.subs[filter]
+		if ok {
+			delete(state.subs, filter)
+		}
+		state.subsMu.Unlock()
+		if !ok {
+			reasons = append(reasons, 0x11) // No subscription existed
+			continue
+		}
+		if err := l.router.Unsubscribe(prior); err != nil {
+			reasons = append(reasons, ReasonUnspecifiedError)
+			continue
+		}
+		reasons = append(reasons, ReasonSuccess)
+	}
+	return state.send(EncodeUnsuback(unsub.PacketIdentifier, reasons))
 }
 
 // doHandshake reads the first frame on a new conn, expects it to be
