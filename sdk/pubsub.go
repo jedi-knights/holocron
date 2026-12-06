@@ -52,6 +52,14 @@ type PubSubTransport interface {
 	// reported (same number the response frame carried).
 	PubSubPublish(ctx context.Context, topic string, payload []byte) (int32, error)
 
+	// PubSubPublishRetained is PubSubPublish with the retain flag
+	// set: the broker stores payload as the latest retained value
+	// for topic and replays it to every new subscriber whose filter
+	// matches at Subscribe time (M3 slice 6). Only one retained
+	// message per topic — later retained publishes overwrite the
+	// prior value.
+	PubSubPublishRetained(ctx context.Context, topic string, payload []byte) (int32, error)
+
 	// PubSubSubscribe long-polls the broker for messages on the
 	// subscription identified by (subscriptionID, filter). Returns
 	// zero-or-more messages collected during the wait window.
@@ -139,12 +147,19 @@ func NewPubSubSubscriberWithPollWindow(t Transport, filter string, handler PubSu
 	// Synchronously register the subscription before returning so
 	// callers that publish immediately after NewPubSubSubscriber
 	// returns see their messages — otherwise the poll goroutine
-	// races the publisher and loses deliveries.
+	// races the publisher and loses deliveries. The initial call
+	// also drains any retained messages the broker replays at
+	// Subscribe time (M3 slice 6); dispatch those to the handler
+	// before the poll loop starts so callers observe them.
 	registerCtx, registerCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer registerCancel()
-	if _, err := pt.PubSubSubscribe(registerCtx, s.subscriptionID, s.filter, 0); err != nil {
+	initial, err := pt.PubSubSubscribe(registerCtx, s.subscriptionID, s.filter, 0)
+	if err != nil {
 		cancel()
 		return nil, fmt.Errorf("sdk: initial pub/sub subscribe: %w", err)
+	}
+	for _, m := range initial {
+		handler(m)
 	}
 	go s.loop(ctx)
 	return s, nil
@@ -232,4 +247,16 @@ func PubSubPublish(ctx context.Context, t Transport, topic string, payload []byt
 		return 0, ErrPubSubUnsupported
 	}
 	return pt.PubSubPublish(ctx, topic, payload)
+}
+
+// PubSubPublishRetained is the free-function helper for a one-shot
+// retained publish — the broker keeps payload as the latest retained
+// value for topic and replays it to every late subscriber whose
+// filter matches. See PubSubTransport.PubSubPublishRetained.
+func PubSubPublishRetained(ctx context.Context, t Transport, topic string, payload []byte) (int32, error) {
+	pt, ok := t.(PubSubTransport)
+	if !ok {
+		return 0, ErrPubSubUnsupported
+	}
+	return pt.PubSubPublishRetained(ctx, topic, payload)
 }

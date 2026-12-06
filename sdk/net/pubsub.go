@@ -10,7 +10,20 @@ import (
 
 // PubSubPublish implements sdk.PubSubTransport over the native wire.
 func (t *Transport) PubSubPublish(ctx context.Context, topic string, payload []byte) (int32, error) {
-	body, err := t.do(ctx, proto.OpPubSubPublish, proto.PubSubPublishRequest{Topic: topic, Payload: payload}.Encode())
+	return t.publishMaybeRetained(ctx, topic, payload, false)
+}
+
+// PubSubPublishRetained is PubSubPublish with the retain flag set
+// (M3 slice 6). The broker stores payload as the latest retained
+// value for topic and replays it to every new subscriber whose
+// filter matches at Subscribe time.
+func (t *Transport) PubSubPublishRetained(ctx context.Context, topic string, payload []byte) (int32, error) {
+	return t.publishMaybeRetained(ctx, topic, payload, true)
+}
+
+func (t *Transport) publishMaybeRetained(ctx context.Context, topic string, payload []byte, retain bool) (int32, error) {
+	req := proto.PubSubPublishRequest{Topic: topic, Payload: payload, Retain: retain}
+	body, err := t.do(ctx, proto.OpPubSubPublish, req.Encode())
 	if err != nil {
 		return 0, err
 	}

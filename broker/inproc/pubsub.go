@@ -46,6 +46,21 @@ func (t *Transport) PubSubPublish(_ context.Context, topic string, payload []byt
 	return int32(n), nil
 }
 
+// PubSubPublishRetained is PubSubPublish with retain semantics
+// (M3 slice 6): the broker stores payload as the topic's latest
+// retained value and replays it to every late-arriving subscriber
+// whose filter matches.
+func (t *Transport) PubSubPublishRetained(_ context.Context, topic string, payload []byte) (int32, error) {
+	if t.pubsub == nil {
+		return 0, errPubSubUnset
+	}
+	n, err := t.pubsub.PublishRetained(topic, payload)
+	if err != nil {
+		return 0, err
+	}
+	return int32(n), nil
+}
+
 // PubSubSubscribe mirrors the server-side long-poll shape: first
 // call registers a buffered handler; subsequent calls drain and
 // optionally wait. SubscriptionID is unique per transport instance;

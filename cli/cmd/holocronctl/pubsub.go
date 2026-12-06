@@ -10,6 +10,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 	"time"
@@ -21,13 +22,91 @@ import (
 // runPubSub dispatches `pubsub <subcommand>`.
 func runPubSub(args []string) error {
 	if len(args) == 0 {
-		return errors.New("pubsub: subcommand required (tree)")
+		return errors.New("pubsub: subcommand required (tree, publish)")
 	}
 	switch args[0] {
 	case "tree":
 		return runPubSubTree(args[1:])
+	case "publish":
+		return runPubSubPublish(args[1:])
 	}
 	return fmt.Errorf("pubsub: unknown subcommand %q", args[0])
+}
+
+// runPubSubPublish sends one message to the pub/sub tier with
+// optional retain semantics. Payload is read from --payload or
+// stdin so operators can pipe a JSON blob without quoting it on
+// the command line.
+func runPubSubPublish(args []string) error {
+	fs := flag.NewFlagSet("pubsub publish", flag.ContinueOnError)
+	addr := fs.String("addr", "127.0.0.1:9092", "broker address")
+	apiKey := fs.String("api-key", "", "API key for handshake")
+	topic := fs.String("topic", "", "topic to publish to (required)")
+	payload := fs.String("payload", "", "payload string; empty reads stdin until EOF")
+	retain := fs.Bool("retain", false, "publish as retained — broker replays to every late subscriber")
+	timeout := fs.Duration("timeout", 5*time.Second, "RPC timeout")
+	tlsCfg := clienttls.RegisterFlags(fs)
+	credFile := fs.String("credential-file", os.Getenv("HOLOCRON_CREDENTIAL_FILE"), "path to a JWT file (mutually exclusive with --api-key)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *topic == "" {
+		return errors.New("pubsub publish: --topic is required")
+	}
+
+	body, err := readPayloadOrStdin(*payload)
+	if err != nil {
+		return err
+	}
+
+	cfg, err := tlsCfg()
+	if err != nil {
+		return err
+	}
+	opts, err := credentialOpts(*credFile, *apiKey, dialOpts(cfg)...)
+	if err != nil {
+		return err
+	}
+	tr, err := dial(*addr, opts...)
+	if err != nil {
+		return fmt.Errorf("dial %s: %w", *addr, err)
+	}
+	defer tr.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), *timeout)
+	defer cancel()
+	var delivered int32
+	if *retain {
+		delivered, err = sdk.PubSubPublishRetained(ctx, tr, *topic, body)
+	} else {
+		delivered, err = sdk.PubSubPublish(ctx, tr, *topic, body)
+	}
+	if err != nil {
+		return fmt.Errorf("pubsub publish: %w", err)
+	}
+	fmt.Printf("delivered to %d %s\n", delivered, pluralSubscribers(delivered))
+	return nil
+}
+
+// readPayloadOrStdin returns the flag value when non-empty; otherwise
+// reads stdin to EOF so operators can pipe `cat file.json | ...`.
+func readPayloadOrStdin(flagValue string) ([]byte, error) {
+	if flagValue != "" {
+		return []byte(flagValue), nil
+	}
+	stat, err := os.Stdin.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("pubsub publish: stat stdin: %w", err)
+	}
+	if (stat.Mode() & os.ModeCharDevice) != 0 {
+		// Attached to a terminal with no --payload — nothing to read.
+		return nil, errors.New("pubsub publish: --payload is empty and stdin is a terminal; supply --payload or pipe data")
+	}
+	buf, err := io.ReadAll(os.Stdin)
+	if err != nil {
+		return nil, fmt.Errorf("pubsub publish: read stdin: %w", err)
+	}
+	return buf, nil
 }
 
 // runPubSubTree prints the current subscription tree + drop count.
