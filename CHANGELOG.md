@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.54.0 (2026-12-06)
+
+### Features
+
+- **broker/pubsub:** QoS 1 via session-promoted durable buffers — slice 3 of M3 (#122) (83ebc13)
+
 ## 0.53.0 (2026-12-06)
 
 ### Features
