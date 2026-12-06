@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.61.0 (2026-12-06)
+
+### Features
+
+- **broker/mqtt:** QoS 1 PUBLISH + PUBACK — slice 4 of M4 (#129) (81cada8)
+
 ## 0.60.0 (2026-12-06)
 
 ### Features
