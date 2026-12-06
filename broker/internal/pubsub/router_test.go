@@ -1,0 +1,386 @@
+package pubsub_test
+
+import (
+	"errors"
+	"sync"
+	"sync/atomic"
+	"testing"
+
+	"github.com/jedi-knights/holocron/broker/internal/pubsub"
+)
+
+// TestRouter_ExactMatch is the simplest acceptance: a subscriber on
+// a concrete filter receives messages published to that exact topic.
+func TestRouter_ExactMatch(t *testing.T) {
+	// Arrange
+	r := pubsub.NewRouter()
+	var got [][]byte
+	var mu sync.Mutex
+	_, err := r.Subscribe("a/b/c", func(topic string, payload []byte) {
+		mu.Lock()
+		got = append(got, append([]byte(nil), payload...))
+		mu.Unlock()
+	})
+	if err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+
+	// Act
+	n, err := r.Publish("a/b/c", []byte("hello"))
+	if err != nil {
+		t.Fatalf("Publish: %v", err)
+	}
+
+	// Assert
+	if n != 1 {
+		t.Errorf("Publish count: got %d, want 1", n)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(got) != 1 || string(got[0]) != "hello" {
+		t.Errorf("handler payloads: got %q, want [hello]", got)
+	}
+}
+
+// TestRouter_PlusSingleLevelWildcard — property 11 from
+// docs/multimodel/testing-strategy.md.
+func TestRouter_PlusSingleLevelWildcard(t *testing.T) {
+	// Arrange
+	r := pubsub.NewRouter()
+	var count atomic.Int32
+	_, err := r.Subscribe("a/+/c", func(string, []byte) { count.Add(1) })
+	if err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+
+	// Act + Assert — 3 matches, 2 non-matches.
+	cases := []struct {
+		topic string
+		match bool
+	}{
+		{"a/x/c", true},
+		{"a/y/c", true},
+		{"a/longer-level/c", true},
+		{"a/b/d", false},
+		{"a/b", false},
+		{"a/b/c/d", false},
+	}
+	for _, c := range cases {
+		before := count.Load()
+		if _, err := r.Publish(c.topic, nil); err != nil {
+			t.Fatalf("Publish %q: %v", c.topic, err)
+		}
+		after := count.Load()
+		matched := after > before
+		if matched != c.match {
+			t.Errorf("topic %q: matched=%v, want %v", c.topic, matched, c.match)
+		}
+	}
+}
+
+// TestRouter_HashMultiLevelWildcard proves '#' matches zero-or-more
+// levels at or below the filter's position — the multi-level trailing
+// wildcard specified by MQTT 5.0 Section 4.7.
+func TestRouter_HashMultiLevelWildcard(t *testing.T) {
+	// Arrange
+	r := pubsub.NewRouter()
+	var count atomic.Int32
+	_, err := r.Subscribe("a/#", func(string, []byte) { count.Add(1) })
+	if err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+
+	// Act — three publishes that should all match plus one that
+	// should not (differing root level).
+	topics := []string{"a/b", "a/b/c", "a/b/c/d/e/f/g"}
+	for _, topic := range topics {
+		if _, err := r.Publish(topic, nil); err != nil {
+			t.Fatalf("Publish %q: %v", topic, err)
+		}
+	}
+
+	// Assert — all three match.
+	if got, want := count.Load(), int32(3); got != want {
+		t.Errorf("match count: got %d, want %d", got, want)
+	}
+
+	// Act — a non-matching publish should not change the count.
+	before := count.Load()
+	if _, err := r.Publish("x/y", nil); err != nil {
+		t.Fatalf("Publish: %v", err)
+	}
+	if got := count.Load(); got != before {
+		t.Errorf("non-match publish incremented count: before=%d, after=%d", before, got)
+	}
+}
+
+// TestRouter_HashMatchesZeroLevels covers the edge case: filter "a/#"
+// MUST match publish "a" (the zero-level case). MQTT 5.0 §4.7.1.
+func TestRouter_HashMatchesZeroLevels(t *testing.T) {
+	// Arrange
+	r := pubsub.NewRouter()
+	var count atomic.Int32
+	_, err := r.Subscribe("a/#", func(string, []byte) { count.Add(1) })
+	if err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+
+	// Act
+	if _, err := r.Publish("a", nil); err != nil {
+		t.Fatalf("Publish: %v", err)
+	}
+
+	// Assert
+	if got, want := count.Load(), int32(1); got != want {
+		t.Errorf("zero-level match: got %d, want %d", got, want)
+	}
+}
+
+// TestRouter_HashOnlyMatchesEverything — the universal filter.
+func TestRouter_HashOnlyMatchesEverything(t *testing.T) {
+	// Arrange
+	r := pubsub.NewRouter()
+	var count atomic.Int32
+	_, err := r.Subscribe("#", func(string, []byte) { count.Add(1) })
+	if err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+
+	// Act — every topic should match '#'.
+	for _, topic := range []string{"a", "a/b", "a/b/c", "x/y/z"} {
+		if _, err := r.Publish(topic, nil); err != nil {
+			t.Fatalf("Publish %q: %v", topic, err)
+		}
+	}
+
+	// Assert
+	if got, want := count.Load(), int32(4); got != want {
+		t.Errorf("universal match: got %d, want %d", got, want)
+	}
+}
+
+// TestRouter_DollarTopicsExcludedFromRootWildcard — MQTT 5.0 §4.7.2:
+// '$'-prefixed topics are not matched by '+' or '#' at the root.
+func TestRouter_DollarTopicsExcludedFromRootWildcard(t *testing.T) {
+	// Arrange — a universal '#' subscriber plus a specific '$SYS'
+	// subscriber.
+	r := pubsub.NewRouter()
+	var hashHits, dollarHits atomic.Int32
+	if _, err := r.Subscribe("#", func(string, []byte) { hashHits.Add(1) }); err != nil {
+		t.Fatalf("Subscribe #: %v", err)
+	}
+	if _, err := r.Subscribe("$SYS/count", func(string, []byte) { dollarHits.Add(1) }); err != nil {
+		t.Fatalf("Subscribe $SYS: %v", err)
+	}
+
+	// Act — a dollar-prefixed publish must reach only the specific
+	// subscriber, not the universal one.
+	if _, err := r.Publish("$SYS/count", nil); err != nil {
+		t.Fatalf("Publish: %v", err)
+	}
+
+	// Assert
+	if got := hashHits.Load(); got != 0 {
+		t.Errorf("# matched $-topic: hashHits=%d, want 0", got)
+	}
+	if got := dollarHits.Load(); got != 1 {
+		t.Errorf("$SYS specific subscriber: dollarHits=%d, want 1", got)
+	}
+}
+
+// TestRouter_MultipleSubscribersEachGetMessage — property 10
+// (fan-out) from testing-strategy.md.
+func TestRouter_MultipleSubscribersEachGetMessage(t *testing.T) {
+	// Arrange
+	r := pubsub.NewRouter()
+	const n = 50
+	var hits atomic.Int32
+	for i := 0; i < n; i++ {
+		if _, err := r.Subscribe("fan/out", func(string, []byte) { hits.Add(1) }); err != nil {
+			t.Fatalf("Subscribe %d: %v", i, err)
+		}
+	}
+
+	// Act
+	delivered, err := r.Publish("fan/out", []byte("x"))
+	if err != nil {
+		t.Fatalf("Publish: %v", err)
+	}
+
+	// Assert
+	if delivered != n {
+		t.Errorf("delivered: got %d, want %d", delivered, n)
+	}
+	if got := hits.Load(); got != int32(n) {
+		t.Errorf("hits: got %d, want %d", got, n)
+	}
+}
+
+// TestRouter_Unsubscribe_RemovesHandler verifies the handle lifecycle.
+func TestRouter_Unsubscribe_RemovesHandler(t *testing.T) {
+	// Arrange
+	r := pubsub.NewRouter()
+	var hits atomic.Int32
+	sub, err := r.Subscribe("t", func(string, []byte) { hits.Add(1) })
+	if err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+	if _, err := r.Publish("t", nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := hits.Load(); got != 1 {
+		t.Fatalf("pre-unsubscribe: got %d, want 1", got)
+	}
+
+	// Act
+	if err := r.Unsubscribe(sub); err != nil {
+		t.Fatalf("Unsubscribe: %v", err)
+	}
+	if _, err := r.Publish("t", nil); err != nil {
+		t.Fatal(err)
+	}
+
+	// Assert
+	if got := hits.Load(); got != 1 {
+		t.Errorf("post-unsubscribe: got %d, want 1 (no additional hit)", got)
+	}
+}
+
+// TestRouter_Unsubscribe_UnknownReturnsError covers idempotent-unsub
+// callers that treat ErrUnknownSubscription as success.
+func TestRouter_Unsubscribe_UnknownReturnsError(t *testing.T) {
+	// Arrange
+	r := pubsub.NewRouter()
+	sub, err := r.Subscribe("t", func(string, []byte) {})
+	if err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+	if err := r.Unsubscribe(sub); err != nil {
+		t.Fatalf("first Unsubscribe: %v", err)
+	}
+
+	// Act — second unsub.
+	err = r.Unsubscribe(sub)
+
+	// Assert
+	if !errors.Is(err, pubsub.ErrUnknownSubscription) {
+		t.Errorf("got %v, want wrapping ErrUnknownSubscription", err)
+	}
+}
+
+// TestRouter_InvalidFilter_Rejected covers the three malformed
+// filter paths from validateFilter.
+func TestRouter_InvalidFilter_Rejected(t *testing.T) {
+	// Arrange
+	r := pubsub.NewRouter()
+
+	// Act + Assert
+	for _, bad := range []string{
+		"",          // empty
+		"a/#/b",     // # not final
+		"a+/b",      // + mixed with chars
+		"a/b/#more", // # mixed with chars
+	} {
+		_, err := r.Subscribe(bad, func(string, []byte) {})
+		if !errors.Is(err, pubsub.ErrInvalidFilter) {
+			t.Errorf("Subscribe %q: got %v, want wrapping ErrInvalidFilter", bad, err)
+		}
+	}
+}
+
+// TestRouter_PublishInvalidTopic_Rejected enforces wildcard-free
+// publish topics.
+func TestRouter_PublishInvalidTopic_Rejected(t *testing.T) {
+	// Arrange
+	r := pubsub.NewRouter()
+
+	// Act + Assert
+	for _, bad := range []string{"", "a/+/b", "a/#"} {
+		_, err := r.Publish(bad, nil)
+		if !errors.Is(err, pubsub.ErrInvalidTopic) {
+			t.Errorf("Publish %q: got %v, want wrapping ErrInvalidTopic", bad, err)
+		}
+	}
+}
+
+// TestRouter_Concurrent_PublishSubscribe covers the thread-safety
+// claim: concurrent subscribe + publish from many goroutines must
+// not race under -race and must not lose deliveries for
+// subscribers that were registered before their respective publishes.
+func TestRouter_Concurrent_PublishSubscribe(t *testing.T) {
+	// Arrange
+	r := pubsub.NewRouter()
+	const (
+		subCount      = 50
+		publishesEach = 100
+	)
+	var hits atomic.Int64
+	var subs []*pubsub.Subscription
+	for i := 0; i < subCount; i++ {
+		s, err := r.Subscribe("race/topic", func(string, []byte) { hits.Add(1) })
+		if err != nil {
+			t.Fatalf("Subscribe %d: %v", i, err)
+		}
+		subs = append(subs, s)
+	}
+
+	// Act — fan out publishers, each publishing publishesEach times.
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < publishesEach; j++ {
+				if _, err := r.Publish("race/topic", nil); err != nil {
+					t.Errorf("Publish: %v", err)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+
+	// Assert — every subscriber saw every publish.
+	wantHits := int64(8 * publishesEach * subCount)
+	if got := hits.Load(); got != wantHits {
+		t.Errorf("hits: got %d, want %d", got, wantHits)
+	}
+
+	// Act — unsubscribe all, confirm Size() is zero.
+	for _, s := range subs {
+		if err := r.Unsubscribe(s); err != nil {
+			t.Fatalf("Unsubscribe: %v", err)
+		}
+	}
+	if got := r.Size(); got != 0 {
+		t.Errorf("Size after full unsubscribe: got %d, want 0", got)
+	}
+}
+
+// TestRouter_Size_TracksSubscribers is a direct check on the
+// observability helper used by the slice-6 holocronctl pubsub tree.
+func TestRouter_Size_TracksSubscribers(t *testing.T) {
+	// Arrange
+	r := pubsub.NewRouter()
+	if got := r.Size(); got != 0 {
+		t.Fatalf("Size empty: got %d, want 0", got)
+	}
+
+	// Act
+	s1, _ := r.Subscribe("a/b", func(string, []byte) {})
+	s2, _ := r.Subscribe("a/+", func(string, []byte) {})
+	_, _ = r.Subscribe("a/#", func(string, []byte) {})
+
+	// Assert
+	if got := r.Size(); got != 3 {
+		t.Errorf("Size: got %d, want 3", got)
+	}
+	_ = r.Unsubscribe(s1)
+	if got := r.Size(); got != 2 {
+		t.Errorf("Size post-1-unsub: got %d, want 2", got)
+	}
+	_ = r.Unsubscribe(s2)
+	if got := r.Size(); got != 1 {
+		t.Errorf("Size post-2-unsub: got %d, want 1", got)
+	}
+}
