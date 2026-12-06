@@ -2820,3 +2820,82 @@ func TestListener_SysUptime_PublishesElapsedSeconds(t *testing.T) {
 		t.Errorf("uptime: got %d, want >= 0", n)
 	}
 }
+
+// TestListener_SysClientsTotal_MonotonicCount is the slice-38
+// acceptance: $SYS/broker/clients/total increments on every
+// successful CONNECT and never decrements. The monitor subscribes
+// after one client has already connected, so the retained payload
+// must be >= 1; after a second CONNECT it must strictly increase.
+func TestListener_SysClientsTotal_MonotonicCount(t *testing.T) {
+	// Arrange — attach one client so the counter is non-zero
+	// before the monitor subscribes.
+	addr, _, _, cleanup := newTestListenerWithRouter(t)
+	defer cleanup()
+
+	c1, _ := net.Dial("tcp", addr)
+	defer c1.Close()
+	mqttConnect(t, c1, "total-c1")
+
+	mon, _ := net.Dial("tcp", addr)
+	defer mon.Close()
+	mqttConnect(t, mon, "total-mon")
+	if _, err := mon.Write(buildSubscribe(t, 1, mqtt.SysClientsTotalTopic())); err != nil {
+		t.Fatalf("SUBSCRIBE: %v", err)
+	}
+
+	// Act — retained PUBLISH arrives before SUBACK.
+	first := readPacket(t, mon)
+	if first.Type != mqtt.PacketPublish {
+		t.Fatalf("first frame: got %v, want PUBLISH", first.Type)
+	}
+	topicLen := int(first.Body[0])<<8 | int(first.Body[1])
+	topic := string(first.Body[2 : 2+topicLen])
+	payload := first.Body[2+topicLen+1:]
+
+	// Assert — topic matches, payload parses as decimal >= 2
+	// (total-c1 + total-mon are both counted by now).
+	if topic != mqtt.SysClientsTotalTopic() {
+		t.Errorf("topic: got %q, want %q", topic, mqtt.SysClientsTotalTopic())
+	}
+	before, err := strconv.Atoi(string(payload))
+	if err != nil {
+		t.Fatalf("payload not ASCII decimal: %q", payload)
+	}
+	if before < 2 {
+		t.Errorf("total after 2 connects: got %d, want >= 2", before)
+	}
+
+	// Drain the SUBACK then any other retained PUBLISHes until
+	// we read one on this test's topic again.
+	// Act 2 — a third client connects, bumping the counter.
+	c3, _ := net.Dial("tcp", addr)
+	defer c3.Close()
+	mqttConnect(t, c3, "total-c3")
+
+	// Look for the next clients/total PUBLISH on mon.
+	const maxFrames = 32
+	var after int
+	var sawNext bool
+	for i := 0; i < maxFrames && !sawNext; i++ {
+		pkt := readPacket(t, mon)
+		if pkt.Type != mqtt.PacketPublish {
+			continue
+		}
+		tLen := int(pkt.Body[0])<<8 | int(pkt.Body[1])
+		if string(pkt.Body[2:2+tLen]) != mqtt.SysClientsTotalTopic() {
+			continue
+		}
+		pay := pkt.Body[2+tLen+1:]
+		after, err = strconv.Atoi(string(pay))
+		if err != nil {
+			t.Fatalf("payload not ASCII decimal: %q", pay)
+		}
+		sawNext = true
+	}
+	if !sawNext {
+		t.Fatalf("no follow-up clients/total PUBLISH within %d frames", maxFrames)
+	}
+	if after <= before {
+		t.Errorf("total did not increase after extra CONNECT: before=%d after=%d", before, after)
+	}
+}
