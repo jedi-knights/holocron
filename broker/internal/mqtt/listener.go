@@ -1439,10 +1439,15 @@ func (l *Listener) handleSubscribe(state *connState, flags byte, body []byte) er
 				// the publisher's original value.
 				MessageExpiryInterval: remainingExpiry(meta.ExpiresAt),
 			}
-			// RetainAsPublished (bit 3): preserve the publisher's
-			// Retain flag on delivery when set; rewrite to 0 (the
-			// default MQTT behavior) when clear.
-			if retainAsPub {
+			// Section 3.3.1.3: retained-replay deliveries MUST set
+			// Retain=1 regardless of RetainAsPublished, so the
+			// subscriber can tell a historical retained message
+			// from a live PUBLISH. For live fan-out, bit 3
+			// RetainAsPublished governs: when set, preserve the
+			// publisher's Retain flag; when clear, rewrite to 0.
+			if meta.ReplayAtSubscribe {
+				p.Retain = true
+			} else if retainAsPub {
 				p.Retain = meta.Retained
 			}
 			if grantedQoS == 1 {
