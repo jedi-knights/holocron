@@ -264,6 +264,12 @@ type connState struct {
 // 3.3.2.3.4).
 const serverTopicAliasMax = 10
 
+// serverMaxPacketSize caps the Remaining Length of any inbound
+// MQTT packet (Section 3.2.2.3.6). Advertised on CONNACK; enforced
+// before the body is allocated so an oversized frame does not
+// trigger a large allocation.
+const serverMaxPacketSize uint32 = 1 << 20 // 1 MiB
+
 func (c *connState) send(b []byte) error {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
@@ -434,7 +440,7 @@ func (l *Listener) handleConn(conn net.Conn) {
 		if keepAliveTimeout > 0 {
 			_ = conn.SetReadDeadline(time.Now().Add(keepAliveTimeout))
 		}
-		f, err := ReadFrame(r)
+		f, err := ReadFrameMax(r, serverMaxPacketSize)
 		if err != nil {
 			return
 		}
@@ -831,7 +837,7 @@ func (l *Listener) doHandshake(conn net.Conn, r *bufio.Reader) (handshakeResult,
 	// read deadline here keeps resource usage bounded if a
 	// scanner / port-scanner opens the port without ever sending.
 	_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
-	f, err := ReadFrame(r)
+	f, err := ReadFrameMax(r, serverMaxPacketSize)
 	_ = conn.SetReadDeadline(time.Time{})
 	if err != nil {
 		return handshakeResult{}, false
@@ -908,6 +914,7 @@ func (l *Listener) doHandshake(conn net.Conn, r *bufio.Reader) (handshakeResult,
 	wildcardAvail := uint8(1)
 	subIDAvail := uint8(1)
 	sharedAvail := uint8(1)
+	maxPacketSize := serverMaxPacketSize
 	connack := Connack{
 		SessionPresent:                  sessionExisted && !connect.CleanStart,
 		ReasonCode:                      ReasonSuccess,
@@ -917,6 +924,7 @@ func (l *Listener) doHandshake(conn net.Conn, r *bufio.Reader) (handshakeResult,
 		WildcardSubscriptionAvailable:   &wildcardAvail,
 		SubscriptionIdentifierAvailable: &subIDAvail,
 		SharedSubscriptionAvailable:     &sharedAvail,
+		MaximumPacketSize:               &maxPacketSize,
 	}
 	if assignedClientID != "" {
 		// Section 3.1.3.1: a server-assigned ClientID is returned in
