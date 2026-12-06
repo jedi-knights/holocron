@@ -1,6 +1,6 @@
 # ADR-0012 — Ordering is broker-enforced per-partition; not publisher-side
 
-- **Status**: Proposed
+- **Status**: Accepted (2026-12-06)
 - **Date**: 2026-12-06
 
 ## Context

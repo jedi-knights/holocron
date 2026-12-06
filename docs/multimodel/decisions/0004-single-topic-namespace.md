@@ -1,6 +1,6 @@
 # ADR-0004 — Single topic namespace; MQTT-style wildcards
 
-- **Status**: Proposed
+- **Status**: Accepted (2026-12-06)
 - **Date**: 2026-12-06
 
 ## Context

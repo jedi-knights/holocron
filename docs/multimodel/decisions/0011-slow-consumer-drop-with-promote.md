@@ -1,6 +1,6 @@
 # ADR-0011 — Ephemeral tier drops on slow consumer by default; opt-in promotion
 
-- **Status**: Proposed
+- **Status**: Accepted (2026-12-06)
 - **Date**: 2026-12-06
 
 ## Context

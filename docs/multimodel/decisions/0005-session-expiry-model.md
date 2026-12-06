@@ -1,6 +1,6 @@
 # ADR-0005 — Session expiry is per-session; retention is per-topic
 
-- **Status**: Proposed
+- **Status**: Accepted (2026-12-06)
 - **Date**: 2026-12-06
 
 ## Context

@@ -1,6 +1,6 @@
 # ADR-0003 — Queue is an overlay on the durable log, not a separate engine
 
-- **Status**: Proposed
+- **Status**: Accepted (2026-12-06)
 - **Date**: 2026-12-06
 
 ## Context

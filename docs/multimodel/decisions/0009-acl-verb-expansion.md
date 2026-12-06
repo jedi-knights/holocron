@@ -1,6 +1,6 @@
 # ADR-0009 — ACL verb expansion for queue + pub/sub
 
-- **Status**: Proposed
+- **Status**: Accepted (2026-12-06)
 - **Date**: 2026-12-06
 
 ## Context

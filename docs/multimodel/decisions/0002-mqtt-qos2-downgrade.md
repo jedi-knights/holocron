@@ -1,6 +1,6 @@
 # ADR-0002 — MQTT QoS 2 accepted on wire, downgraded internally
 
-- **Status**: Proposed
+- **Status**: Accepted (2026-12-06)
 - **Date**: 2026-12-06
 
 ## Context

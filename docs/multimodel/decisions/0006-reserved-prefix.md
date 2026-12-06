@@ -1,6 +1,6 @@
 # ADR-0006 — Reserved topic prefixes
 
-- **Status**: Proposed
+- **Status**: Accepted (2026-12-06)
 - **Date**: 2026-12-06
 
 ## Context

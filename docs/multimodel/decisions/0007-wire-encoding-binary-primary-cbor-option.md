@@ -1,6 +1,6 @@
 # ADR-0007 — Binary native wire primary; CBOR optional for admin
 
-- **Status**: Proposed
+- **Status**: Accepted (2026-12-06)
 - **Date**: 2026-12-06
 
 ## Context

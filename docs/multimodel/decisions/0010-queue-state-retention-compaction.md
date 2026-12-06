@@ -1,6 +1,6 @@
 # ADR-0010 — Queue state storage and compaction
 
-- **Status**: Proposed
+- **Status**: Accepted (2026-12-06)
 - **Date**: 2026-12-06
 
 ## Context

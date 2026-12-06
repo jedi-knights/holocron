@@ -1,6 +1,6 @@
 # ADR-0008 — Queue bindings use simplified AMQP exchange model
 
-- **Status**: Proposed
+- **Status**: Accepted (2026-12-06)
 - **Date**: 2026-12-06
 
 ## Context

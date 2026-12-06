@@ -1,6 +1,6 @@
 # ADR-0001 — Tiered architecture with a shared plane
 
-- **Status**: Proposed
+- **Status**: Accepted (2026-12-06)
 - **Date**: 2026-12-06
 - **Deciders**: (user)
 
