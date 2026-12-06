@@ -26,6 +26,7 @@ import (
 	"github.com/jedi-knights/holocron/broker/internal/pubsub"
 	brokerqueue "github.com/jedi-knights/holocron/broker/internal/queue"
 	"github.com/jedi-knights/holocron/broker/internal/server"
+	"github.com/jedi-knights/holocron/broker/internal/session"
 	"github.com/jedi-knights/holocron/broker/internal/storage"
 	"github.com/jedi-knights/holocron/broker/internal/topic"
 	"github.com/jedi-knights/holocron/proto"
@@ -57,6 +58,7 @@ type Broker struct {
 	metrics   *metrics.Registry
 	queues    *brokerqueue.Manager
 	pubsub    *pubsub.Router
+	sessions  *session.Store
 	// pubsubDropped is the broker-global pub/sub drop metric.
 	// Incremented every time a slow subscriber's buffer overflows
 	// (ADR-0011). Exposed via SweepPubSubDropped for tests.
@@ -110,6 +112,7 @@ func NewMemory() *Broker {
 		brokerqueue.WithNameExistsChecker(topicNameExistsIn(registry)),
 	)
 	router := pubsub.NewRouter()
+	sessions := session.NewStore()
 	tr := inproc.New(core)
 	tr.SetQueueManager(queues)
 	tr.SetPubSubRouter(router)
@@ -120,6 +123,7 @@ func NewMemory() *Broker {
 		transport: tr,
 		metrics:   m,
 		pubsub:    router,
+		sessions:  sessions,
 		queues:    queues,
 	}
 }
@@ -311,6 +315,7 @@ func NewDisk(dir string, opts ...DiskOption) (*Broker, error) {
 		return nil, fmt.Errorf("queue recover: %w", err)
 	}
 	router := pubsub.NewRouter()
+	sessions := session.NewStore()
 	tr := inproc.New(core)
 	tr.SetQueueManager(queues)
 	tr.SetPubSubRouter(router)
@@ -322,6 +327,7 @@ func NewDisk(dir string, opts ...DiskOption) (*Broker, error) {
 		cluster:   cl,
 		metrics:   m,
 		pubsub:    router,
+		sessions:  sessions,
 		queues:    queues,
 	}
 
@@ -685,6 +691,9 @@ func (b *Broker) Listen(addr string, opts ...ListenOption) (string, error) {
 		// cap with a counted drop. ADR-0011 opt-in promotion
 		// to the durable tier lives in M3.
 		srv.SetPubSubRouter(b.pubsub, 256, &b.pubsubDropped)
+		if b.sessions != nil {
+			srv.SetSessionStore(b.sessions)
+		}
 	}
 	switch {
 	case cfg.verifier != nil && len(cfg.apiKeys) > 0:
