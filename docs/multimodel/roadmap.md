@@ -203,12 +203,15 @@ queue broker. Still native-wire-only.
 - ✅ `$SYS/broker/messages/{received,sent}` — cumulative PUBLISH ingress + egress counters (slices 40, 41).
 - ✅ `$SYS/broker/subscriptions/count` — active subscription records across all conns (slice 42).
 - ✅ `$SYS/broker/retained/count` — current retained-store size via `pubsub.Router.RetainedCount()` (slice 43).
+- ✅ `$SYS/broker/bytes/{received,sent}` — cumulative on-wire ingress + egress byte counters across every MQTT packet type (slice 44).
+
+*CI validation*
+- ✅ External `mosquitto_pub` / `mosquitto_sub` smoke test in CI. Catches wire-level drift the in-tree Go harness (which uses the same encoder on both sides) can structurally miss (slice 45).
 
 **Still deferred**:
 - ⏳ WebSocket listener (RFC 6455 wrap of the MQTT TCP tier). Browser clients need this; low priority for the native MQTT use case.
 - ⏳ Enhanced authentication via the `AUTH` frame (Section 3.15 / 3.1.2.11.9). The existing JWT/mTLS native-wire path is already reachable from MQTT clients using `UserName`/`Password` CONNECT fields; enhanced auth is a later addition for clients that specifically negotiate it.
 - ⏳ Paho conformance gate in CI. The in-tree test suite shadows the Paho "Required" set and passes `-race` across 40+ scenarios; the external Python gate adds coverage for edge cases the in-tree harness does not generate.
-- ⏳ `mosquitto_pub` / `mosquitto_sub` external smoke test in CI.
 
 **Testing gate (current state)**:
 - `go test -race ./broker/internal/mqtt/...` — every slice covered by end-to-end acceptance tests that drive real TCP sockets against `embed.NewMemory().ListenMQTT`.
