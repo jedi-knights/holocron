@@ -725,6 +725,8 @@ func (s *Server) dispatch(op proto.OpCode, reqID uint32, p auth.Principal, body 
 		return s.handleQueueNack(reqID, body, w)
 	case proto.OpQueuePublish:
 		return s.handleQueuePublish(reqID, body, w)
+	case proto.OpQueueFlow:
+		return s.handleQueueFlow(reqID, body, w)
 	case proto.OpPubSubPublish:
 		return s.handlePubSubPublish(reqID, body, w)
 	case proto.OpPubSubSubscribe:

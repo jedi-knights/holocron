@@ -837,3 +837,199 @@ func TestManager_Nack_WithMaxCountButNoDLQ_DropsAtCap(t *testing.T) {
 		t.Errorf("src after cap-drop: got %+v, want nil", srcNext)
 	}
 }
+
+// TestManager_SetCredit_ZeroBlocksConsume verifies the AMQP-style
+// flow-control cap: with credit=0 for a (queue, consumer), Consume
+// returns nil even when the queue has pending records.
+func TestManager_SetCredit_ZeroBlocksConsume(t *testing.T) {
+	// Arrange
+	ctx := context.Background()
+	m := queue.NewManager()
+	if err := m.CreateQueue("orders"); err != nil {
+		t.Fatalf("CreateQueue: %v", err)
+	}
+	if err := m.Publish(ctx, "orders", proto.Record{Value: []byte("a")}); err != nil {
+		t.Fatalf("Publish: %v", err)
+	}
+
+	// Act
+	if err := m.SetCredit("orders", "c1", 0); err != nil {
+		t.Fatalf("SetCredit: %v", err)
+	}
+	d, err := m.Consume(ctx, "orders", "c1")
+
+	// Assert
+	if err != nil {
+		t.Fatalf("Consume: %v", err)
+	}
+	if d != nil {
+		t.Errorf("Consume at credit=0: got %+v, want nil", d)
+	}
+}
+
+// TestManager_SetCredit_CapsInflight verifies that credit N permits
+// at most N in-flight deliveries per (queue, consumer) — a third
+// Consume when two deliveries are already inflight returns nil.
+func TestManager_SetCredit_CapsInflight(t *testing.T) {
+	// Arrange
+	ctx := context.Background()
+	m := queue.NewManager()
+	if err := m.CreateQueue("q"); err != nil {
+		t.Fatalf("CreateQueue: %v", err)
+	}
+	for i := 0; i < 5; i++ {
+		if err := m.Publish(ctx, "q", proto.Record{Value: []byte{byte(i)}}); err != nil {
+			t.Fatalf("Publish %d: %v", i, err)
+		}
+	}
+	if err := m.SetCredit("q", "worker", 2); err != nil {
+		t.Fatalf("SetCredit: %v", err)
+	}
+
+	// Act — two consumes should succeed, the third is capped.
+	d1, _ := m.Consume(ctx, "q", "worker")
+	d2, _ := m.Consume(ctx, "q", "worker")
+	d3, err := m.Consume(ctx, "q", "worker")
+
+	// Assert
+	if err != nil {
+		t.Fatalf("Consume (3rd): %v", err)
+	}
+	if d1 == nil || d2 == nil {
+		t.Fatalf("first two consumes: d1=%v d2=%v, want both non-nil", d1, d2)
+	}
+	if d3 != nil {
+		t.Errorf("Consume at inflight cap: got %+v, want nil", d3)
+	}
+}
+
+// TestManager_SetCredit_AckFreesCapacity verifies that Ack reduces
+// the inflight count so capacity is restored — the next Consume
+// after an Ack-at-cap succeeds.
+func TestManager_SetCredit_AckFreesCapacity(t *testing.T) {
+	// Arrange
+	ctx := context.Background()
+	m := queue.NewManager()
+	if err := m.CreateQueue("q"); err != nil {
+		t.Fatalf("CreateQueue: %v", err)
+	}
+	for i := 0; i < 3; i++ {
+		if err := m.Publish(ctx, "q", proto.Record{Value: []byte{byte(i)}}); err != nil {
+			t.Fatalf("Publish %d: %v", i, err)
+		}
+	}
+	if err := m.SetCredit("q", "worker", 1); err != nil {
+		t.Fatalf("SetCredit: %v", err)
+	}
+
+	// Act
+	d1, _ := m.Consume(ctx, "q", "worker")
+	if d1 == nil {
+		t.Fatal("first consume returned nil")
+	}
+	// At cap — second consume is nil.
+	if d, _ := m.Consume(ctx, "q", "worker"); d != nil {
+		t.Fatalf("Consume at cap: got %+v, want nil", d)
+	}
+	if err := m.Ack(ctx, d1.ID); err != nil {
+		t.Fatalf("Ack: %v", err)
+	}
+	// Ack freed one unit of credit.
+	d2, err := m.Consume(ctx, "q", "worker")
+
+	// Assert
+	if err != nil {
+		t.Fatalf("Consume after Ack: %v", err)
+	}
+	if d2 == nil {
+		t.Error("Consume after Ack: got nil, want next message")
+	}
+}
+
+// TestManager_SetCredit_PerConsumerIsolation verifies that credit
+// scopes by (queue, consumer): one consumer at cap does not block a
+// different consumer on the same queue.
+func TestManager_SetCredit_PerConsumerIsolation(t *testing.T) {
+	// Arrange
+	ctx := context.Background()
+	m := queue.NewManager()
+	if err := m.CreateQueue("q"); err != nil {
+		t.Fatalf("CreateQueue: %v", err)
+	}
+	for i := 0; i < 4; i++ {
+		if err := m.Publish(ctx, "q", proto.Record{Value: []byte{byte(i)}}); err != nil {
+			t.Fatalf("Publish %d: %v", i, err)
+		}
+	}
+	if err := m.SetCredit("q", "a", 1); err != nil {
+		t.Fatalf("SetCredit a: %v", err)
+	}
+	if err := m.SetCredit("q", "b", 1); err != nil {
+		t.Fatalf("SetCredit b: %v", err)
+	}
+
+	// Act — each consumer gets exactly one (their cap).
+	da1, _ := m.Consume(ctx, "q", "a")
+	db1, _ := m.Consume(ctx, "q", "b")
+	da2, _ := m.Consume(ctx, "q", "a")
+
+	// Assert
+	if da1 == nil || db1 == nil {
+		t.Fatalf("first-round: a=%v b=%v, want both non-nil", da1, db1)
+	}
+	if da2 != nil {
+		t.Errorf("a at cap: got %+v, want nil", da2)
+	}
+}
+
+// TestManager_SetCredit_UnknownQueue returns ErrQueueNotFound so the
+// wire layer can map it to a clear status rather than succeeding on
+// a phantom queue.
+func TestManager_SetCredit_UnknownQueue(t *testing.T) {
+	// Arrange
+	m := queue.NewManager()
+
+	// Act
+	err := m.SetCredit("nope", "c", 1)
+
+	// Assert
+	if !errors.Is(err, queue.ErrQueueNotFound) {
+		t.Errorf("SetCredit on unknown queue: got %v, want ErrQueueNotFound", err)
+	}
+}
+
+// TestManager_Consume_DefaultUnlimitedCredit verifies the backward-
+// compatible default: a (queue, consumer) pair with no SetCredit call
+// sees no cap — Consume returns messages until the queue is empty.
+// Protects pre-slice-4 clients.
+func TestManager_Consume_DefaultUnlimitedCredit(t *testing.T) {
+	// Arrange
+	ctx := context.Background()
+	m := queue.NewManager()
+	if err := m.CreateQueue("q"); err != nil {
+		t.Fatalf("CreateQueue: %v", err)
+	}
+	for i := 0; i < 50; i++ {
+		if err := m.Publish(ctx, "q", proto.Record{Value: []byte{byte(i)}}); err != nil {
+			t.Fatalf("Publish %d: %v", i, err)
+		}
+	}
+
+	// Act — consume all 50 without ever calling SetCredit.
+	got := 0
+	for {
+		d, err := m.Consume(ctx, "q", "worker")
+		if err != nil {
+			t.Fatalf("Consume: %v", err)
+		}
+		if d == nil {
+			break
+		}
+		got++
+	}
+
+	// Assert
+	if got != 50 {
+		t.Errorf("Consume without SetCredit: got %d messages, want 50 (unbounded default)", got)
+	}
+}

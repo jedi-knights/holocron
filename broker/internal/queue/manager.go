@@ -152,6 +152,18 @@ type queueState struct {
 	maxDeliveryCount  int32
 	deadLetterQueue   string
 	wal               WAL
+
+	// credit implements AMQP-style link-credit flow control
+	// (M3 slice 4). Nil (not-present) means the (queue, consumer)
+	// has no cap — the pre-slice-4 behavior preserved for back-compat.
+	// Zero means "cap of zero" and Consume returns nil until the
+	// client raises credit via SetCredit. inflightByConsumer tracks
+	// how many deliveries are currently outstanding to each consumer
+	// so the cap check is O(1); it is maintained in lockstep with
+	// inflight only when credit is set, so the no-flow fast path
+	// pays nothing.
+	credit             map[string]uint32
+	inflightByConsumer map[string]uint32
 }
 
 // pendingRec couples a record with its cumulative delivery-count so a
@@ -290,9 +302,42 @@ func (m *Manager) Publish(ctx context.Context, name string, r proto.Record) erro
 	return nil
 }
 
+// SetCredit configures AMQP-style link credit for one (queue,
+// consumer) pair (M3 slice 4). While a credit entry exists for
+// (name, consumer), Consume refuses to hand out a delivery once the
+// consumer's inflight count has reached credit — the message stays
+// on pending for later consumption. Ack and Nack free credit back
+// up. Credit=0 blocks Consume entirely until SetCredit raises it.
+//
+// A (queue, consumer) pair that never calls SetCredit sees no cap —
+// Consume behaves as it did pre-slice-4. Credit is in-memory only;
+// a broker restart drops the cap, and consumers reconnect expected
+// to re-arm their credit.
+func (m *Manager) SetCredit(name, consumer string, credit uint32) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	q, ok := m.queues[name]
+	if !ok {
+		return fmt.Errorf("%w: %q", ErrQueueNotFound, name)
+	}
+	if q.credit == nil {
+		q.credit = make(map[string]uint32)
+		q.inflightByConsumer = make(map[string]uint32)
+		// Seed the inflight counter from any outstanding deliveries
+		// that were handed out before credit was armed, so the first
+		// SetCredit call observes the real inflight state.
+		for _, d := range q.inflight {
+			q.inflightByConsumer[d.Consumer]++
+		}
+	}
+	q.credit[consumer] = credit
+	return nil
+}
+
 // Consume takes the oldest pending message off the named queue and
 // hands it to consumer as a Delivery. Returns (nil, nil) when the queue
-// exists but is empty — distinct from ErrQueueNotFound.
+// exists but is empty, or when a credit cap is armed for (name,
+// consumer) and already fully utilized — distinct from ErrQueueNotFound.
 //
 // If the queue was created with WithVisibilityTimeout(d > 0), the
 // returned Delivery's DeadlineAt is set to `now + d`; Sweep moves
@@ -308,6 +353,11 @@ func (m *Manager) Consume(ctx context.Context, name, consumer string) (*Delivery
 	q, ok := m.queues[name]
 	if !ok {
 		return nil, fmt.Errorf("%w: %q", ErrQueueNotFound, name)
+	}
+	if q.credit != nil {
+		if cap, ok := q.credit[consumer]; ok && q.inflightByConsumer[consumer] >= cap {
+			return nil, nil
+		}
 	}
 	if len(q.pending) == 0 {
 		return nil, nil
@@ -346,6 +396,9 @@ func (m *Manager) Consume(ctx context.Context, name, consumer string) (*Delivery
 		return nil, fmt.Errorf("queue: wal sync for %q: %w", name, err)
 	}
 	q.inflight[id] = d
+	if q.inflightByConsumer != nil {
+		q.inflightByConsumer[consumer]++
+	}
 	return d, nil
 }
 
@@ -360,7 +413,7 @@ func (m *Manager) Ack(ctx context.Context, id DeliveryID) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for _, q := range m.queues {
-		if _, ok := q.inflight[id]; ok {
+		if d, ok := q.inflight[id]; ok {
 			if err := q.wal.Append(walRecord{Op: walOpAcked, Queue: q.name, DeliveryID: id}); err != nil {
 				return fmt.Errorf("queue: wal acked for %q: %w", q.name, err)
 			}
@@ -368,10 +421,24 @@ func (m *Manager) Ack(ctx context.Context, id DeliveryID) error {
 				return fmt.Errorf("queue: wal sync for %q: %w", q.name, err)
 			}
 			delete(q.inflight, id)
+			releaseCreditLocked(q, d.Consumer)
 			return nil
 		}
 	}
 	return fmt.Errorf("%w: id=%d", ErrDeliveryNotFound, id)
+}
+
+// releaseCreditLocked decrements the consumer's inflight counter so
+// Consume's cap check rearms. No-op when flow control is not armed
+// for this queue (q.inflightByConsumer is nil) — keeps the fast path
+// on no-flow queues allocation-free. Caller holds m.mu.
+func releaseCreditLocked(q *queueState, consumer string) {
+	if q.inflightByConsumer == nil {
+		return
+	}
+	if n := q.inflightByConsumer[consumer]; n > 0 {
+		q.inflightByConsumer[consumer] = n - 1
+	}
 }
 
 // Nack puts the delivery back on the queue for redelivery, preserving
@@ -403,6 +470,7 @@ func (m *Manager) Nack(ctx context.Context, id DeliveryID) error {
 				return fmt.Errorf("queue: wal sync for %q: %w", q.name, err)
 			}
 			delete(q.inflight, id)
+			releaseCreditLocked(q, d.Consumer)
 			m.routeToDeadLetterLocked(q, d.Record)
 			return nil
 		}
@@ -413,6 +481,7 @@ func (m *Manager) Nack(ctx context.Context, id DeliveryID) error {
 			return fmt.Errorf("queue: wal sync for %q: %w", q.name, err)
 		}
 		delete(q.inflight, id)
+		releaseCreditLocked(q, d.Consumer)
 		q.pending = append([]pendingRec{{record: d.Record, deliveries: d.DeliveryCount}}, q.pending...)
 		return nil
 	}
@@ -470,11 +539,13 @@ func (m *Manager) Sweep() int {
 				_ = q.wal.Append(walRecord{Op: walOpDeadLettered, Queue: q.name, DeliveryID: id})
 				_ = q.wal.Sync()
 				delete(q.inflight, id)
+				releaseCreditLocked(q, d.Consumer)
 				m.routeToDeadLetterLocked(q, d.Record)
 			} else {
 				_ = q.wal.Append(walRecord{Op: walOpNacked, Queue: q.name, DeliveryID: id})
 				_ = q.wal.Sync()
 				delete(q.inflight, id)
+				releaseCreditLocked(q, d.Consumer)
 				q.pending = append([]pendingRec{{record: d.Record, deliveries: d.DeliveryCount}}, q.pending...)
 			}
 			reclaimed++
