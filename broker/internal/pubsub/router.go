@@ -50,6 +50,19 @@ type PublishMeta struct {
 	ResponseTopic   *string
 	CorrelationData []byte
 	CorrelationSet  bool
+
+	// UserProperties (Section 3.3.2.3.7) carries publisher-set
+	// UTF-8 key/value pairs. MQTT allows duplicate keys; the
+	// broker preserves order on delivery. Opaque []PublishUserProp
+	// so the pubsub package does not depend on an MQTT-specific
+	// shape.
+	UserProperties []PublishUserProp
+}
+
+// PublishUserProp is one entry in PublishMeta.UserProperties.
+type PublishUserProp struct {
+	Key   string
+	Value string
 }
 
 // Handler is called for every published message that matches a

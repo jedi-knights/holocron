@@ -754,6 +754,7 @@ func (l *Listener) handlePublish(state *connState, flags byte, body []byte) erro
 				ResponseTopic:          pub.ResponseTopic,
 				CorrelationData:        pub.CorrelationData,
 				CorrelationSet:         pub.correlationSet,
+				UserProperties:         toRouterUserProps(pub.UserProperties),
 			})
 			if err != nil {
 				return err
@@ -770,6 +771,7 @@ func (l *Listener) handlePublish(state *connState, flags byte, body []byte) erro
 		ResponseTopic:          pub.ResponseTopic,
 		CorrelationData:        pub.CorrelationData,
 		CorrelationSet:         pub.correlationSet,
+		UserProperties:         toRouterUserProps(pub.UserProperties),
 	})
 	if err != nil {
 		return err
@@ -778,6 +780,35 @@ func (l *Listener) handlePublish(state *connState, flags byte, body []byte) erro
 		return state.send(EncodePuback(Puback{PacketIdentifier: pub.PacketIdentifier}))
 	}
 	return nil
+}
+
+// toRouterUserProps copies MQTT UserProperty pairs into the
+// pubsub.PublishUserProp shape — same fields, different package.
+// Returns nil for an empty input so PublishMeta's zero value stays
+// cheap when no properties are present.
+func toRouterUserProps(in []UserProperty) []pubsub.PublishUserProp {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]pubsub.PublishUserProp, len(in))
+	for i, p := range in {
+		out[i] = pubsub.PublishUserProp{Key: p.Key, Value: p.Value}
+	}
+	return out
+}
+
+// fromRouterUserProps is the inverse; used by the subscribe-side
+// handler to echo the publisher's User Properties onto each
+// outbound PUBLISH.
+func fromRouterUserProps(in []pubsub.PublishUserProp) []UserProperty {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]UserProperty, len(in))
+	for i, p := range in {
+		out[i] = UserProperty{Key: p.Key, Value: p.Value}
+	}
+	return out
 }
 
 // publishExpiresAt converts a PUBLISH's Message Expiry Interval
@@ -896,6 +927,7 @@ func (l *Listener) handleSubscribe(state *connState, flags byte, body []byte) er
 				ResponseTopic:          meta.ResponseTopic,
 				CorrelationData:        meta.CorrelationData,
 				correlationSet:         meta.CorrelationSet,
+				UserProperties:         fromRouterUserProps(meta.UserProperties),
 			}
 			// RetainAsPublished (bit 3): preserve the publisher's
 			// Retain flag on delivery when set; rewrite to 0 (the

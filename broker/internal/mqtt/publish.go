@@ -60,6 +60,11 @@ type Publish struct {
 	CorrelationData []byte
 	correlationSet  bool
 
+	// UserProperties (Section 3.3.2.3.7) is a list of UTF-8 pairs
+	// the broker passes through to subscribers in the same order.
+	// MQTT allows duplicate keys.
+	UserProperties []UserProperty
+
 	// Payload (Section 3.3.3) — raw bytes, caller-owned.
 	Payload []byte
 }
@@ -104,6 +109,11 @@ func EncodePublish(p Publish) []byte {
 	if p.SubscriptionIdentifier != nil {
 		props = append(props, 0x0B)
 		props = encodeVarint(props, *p.SubscriptionIdentifier)
+	}
+	for _, up := range p.UserProperties {
+		props = append(props, 0x26)
+		props = encodeUTF8(props, up.Key)
+		props = encodeUTF8(props, up.Value)
 	}
 	variable = encodeVarint(variable, uint32(len(props)))
 	variable = append(variable, props...)
@@ -274,17 +284,18 @@ func skipPublishProperty(id byte, body *[]byte, p *Publish) (int, error) {
 		}
 		*body = (*body)[n:]
 		return n, nil
-	case 0x26: // User Property — UTF-8 pair
-		_, n, err := decodeUTF8(*body)
+	case 0x26: // User Property — UTF-8 pair (slice 31)
+		k, n, err := decodeUTF8(*body)
 		if err != nil {
 			return 0, fmt.Errorf("%w: user property key: %v", ErrMalformedPacket, err)
 		}
 		*body = (*body)[n:]
-		_, m, err := decodeUTF8(*body)
+		v, m, err := decodeUTF8(*body)
 		if err != nil {
 			return 0, fmt.Errorf("%w: user property value: %v", ErrMalformedPacket, err)
 		}
 		*body = (*body)[m:]
+		p.UserProperties = append(p.UserProperties, UserProperty{Key: k, Value: v})
 		return n + m, nil
 	case 0x0B: // Subscription Identifier — Variable Byte Integer
 		_, n, err := decodeVarint(*body)
