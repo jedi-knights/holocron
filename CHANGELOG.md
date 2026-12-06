@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.100.0 (2026-12-06)
+
+### Features
+
+- **broker/mqtt:** $SYS/broker/bytes/{received,sent} observability — slice 44 of M4 (#170) (d74abad)
+
 ## 0.99.0 (2026-12-06)
 
 ### Features
