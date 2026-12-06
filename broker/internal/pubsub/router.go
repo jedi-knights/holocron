@@ -55,6 +55,14 @@ type Router struct {
 	mu     sync.RWMutex
 	root   *node
 	nextID atomic.Uint64
+
+	// retained stores the last payload published with retain=true
+	// per concrete topic (MQTT 5.0 §3.3.1.3 + ADR-0002). Guarded
+	// by mu alongside the trie. Delivery to new subscribers that
+	// match the retained topic happens inside Subscribe's write
+	// lock to avoid a lost-retain race where a Publish between
+	// Subscribe's register + replay would double-deliver.
+	retained map[string][]byte
 }
 
 // node is one level of the subject tree. children[name] descends to
@@ -74,7 +82,10 @@ type node struct {
 
 // NewRouter constructs an empty Router.
 func NewRouter() *Router {
-	return &Router{root: &node{children: map[string]*node{}}}
+	return &Router{
+		root:     &node{children: map[string]*node{}},
+		retained: make(map[string][]byte),
+	}
 }
 
 // Subscribe registers handler against filter. Returns the
@@ -82,6 +93,11 @@ func NewRouter() *Router {
 // MQTT 5.0 Section 4.7 syntax: '/'-separated levels, '+' matches one
 // level, '#' matches zero or more trailing levels. Empty filter and
 // filters with '#' in a non-terminal position are rejected.
+//
+// Retained-message replay: on successful registration, any retained
+// message whose topic matches filter is delivered to handler before
+// Subscribe returns. The replay runs under the router's write lock
+// so a concurrent Publish cannot interleave a duplicate delivery.
 func (r *Router) Subscribe(filter string, handler Handler) (*Subscription, error) {
 	if err := validateFilter(filter); err != nil {
 		return nil, err
@@ -108,6 +124,7 @@ func (r *Router) Subscribe(filter string, handler Handler) (*Subscription, error
 				cur.hash = &node{children: map[string]*node{}}
 			}
 			cur.hash.subs = append(cur.hash.subs, s)
+			r.replayRetainedLocked(filter, handler)
 			return s, nil
 		default:
 			next, ok := cur.children[level]
@@ -123,7 +140,22 @@ func (r *Router) Subscribe(filter string, handler Handler) (*Subscription, error
 			cur.subs = append(cur.subs, s)
 		}
 	}
+	r.replayRetainedLocked(filter, handler)
 	return s, nil
+}
+
+// replayRetainedLocked invokes handler for every retained message
+// whose topic matches filter. Caller holds r.mu (write lock) so no
+// concurrent Publish can race.
+func (r *Router) replayRetainedLocked(filter string, handler Handler) {
+	if len(r.retained) == 0 {
+		return
+	}
+	for topic, payload := range r.retained {
+		if topicMatchesFilter(topic, filter) {
+			handler(topic, payload)
+		}
+	}
 }
 
 // Unsubscribe removes s from the router. Returns ErrUnknownSubscription
@@ -188,12 +220,45 @@ func removeSub(subs *[]*Subscription, id uint64) bool {
 // against subscribers specifically — per MQTT 5.0 Section 4.7.2, root-
 // level '+' and '#' wildcards do NOT match topics that start with '$'.
 func (r *Router) Publish(topic string, payload []byte) (int, error) {
+	return r.publish(topic, payload, false)
+}
+
+// PublishRetained publishes and simultaneously stores payload as the
+// retained message for topic (MQTT 5.0 §3.3.1.3 + ADR-0002). New
+// subscribers whose filters match topic receive the retained payload
+// on Subscribe. An empty (nil or zero-length) payload with retain=true
+// clears the retained message for the topic — the "delete retained"
+// convention from MQTT.
+func (r *Router) PublishRetained(topic string, payload []byte) (int, error) {
+	return r.publish(topic, payload, true)
+}
+
+// publish is the internal entry both Publish and PublishRetained
+// route through. retain=true updates the retained store under the
+// write lock so Subscribe's replay sees the new state coherently.
+func (r *Router) publish(topic string, payload []byte, retain bool) (int, error) {
 	if err := validateTopic(topic); err != nil {
 		return 0, err
 	}
 	levels := strings.Split(topic, "/")
-	r.mu.RLock()
-	defer r.mu.RUnlock()
+	// Take the write lock when we need to mutate retained; read lock
+	// otherwise. Keeps concurrent non-retain publishes parallel.
+	if retain {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		if len(payload) == 0 {
+			delete(r.retained, topic)
+		} else {
+			// Copy so callers mutating payload after return
+			// cannot corrupt stored state.
+			stored := make([]byte, len(payload))
+			copy(stored, payload)
+			r.retained[topic] = stored
+		}
+	} else {
+		r.mu.RLock()
+		defer r.mu.RUnlock()
+	}
 	var count int
 	r.walkLocked(r.root, levels, 0, topic, payload, &count, startsWithDollar(topic))
 	return count, nil
@@ -368,4 +433,49 @@ func validateTopic(topic string) error {
 
 func startsWithDollar(topic string) bool {
 	return len(topic) > 0 && topic[0] == '$'
+}
+
+// topicMatchesFilter reports whether a concrete publish topic matches
+// an MQTT-style filter. Used by the retained-message replay path on
+// Subscribe. Pure function — no trie walk, works level-by-level.
+// Applies the §4.7.2 '$'-prefix guard: root-level '+' / '#' do not
+// match '$'-prefixed topics.
+func topicMatchesFilter(topic, filter string) bool {
+	topicLevels := strings.Split(topic, "/")
+	filterLevels := strings.Split(filter, "/")
+	isDollar := startsWithDollar(topic)
+	return matchLevels(topicLevels, filterLevels, isDollar)
+}
+
+// matchLevels is the recursive worker for topicMatchesFilter. Called
+// with the remaining topic + filter level slices; isDollarRoot is
+// true on the first call iff topic begins with '$'.
+func matchLevels(topicLevels, filterLevels []string, isDollarRoot bool) bool {
+	if len(filterLevels) == 0 {
+		return len(topicLevels) == 0
+	}
+	f := filterLevels[0]
+	if f == "#" {
+		// '#' at root level does not match '$'-prefixed topics.
+		if isDollarRoot && len(filterLevels) == 1 {
+			// '#' alone matches everything except '$' at root.
+			return false
+		}
+		// '#' matches zero or more trailing levels.
+		return true
+	}
+	if len(topicLevels) == 0 {
+		return false
+	}
+	t := topicLevels[0]
+	if f == "+" {
+		if isDollarRoot {
+			return false
+		}
+		return matchLevels(topicLevels[1:], filterLevels[1:], false)
+	}
+	if f != t {
+		return false
+	}
+	return matchLevels(topicLevels[1:], filterLevels[1:], false)
 }
