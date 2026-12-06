@@ -37,12 +37,21 @@ func EncodePublish(p Publish) []byte {
 		panic(fmt.Sprintf("mqtt: invalid QoS %d", p.QoS))
 	}
 	// Variable header: Topic Name + (Packet Identifier) + Property
-	// Length + Payload.
+	// Length + Properties + Payload. Slice 15 encodes the Topic
+	// Alias property (0x23) when set so the outbound-alias flow
+	// in listener.go can register/reuse per-conn aliases
+	// (Section 3.3.2.3.4).
 	variable := encodeUTF8(nil, p.TopicName)
 	if p.QoS > 0 {
 		variable = encodeUint16(variable, p.PacketIdentifier)
 	}
-	variable = encodeVarint(variable, 0) // empty properties for slice 3
+	var props []byte
+	if p.TopicAlias != nil {
+		props = append(props, 0x23)
+		props = encodeUint16(props, *p.TopicAlias)
+	}
+	variable = encodeVarint(variable, uint32(len(props)))
+	variable = append(variable, props...)
 	variable = append(variable, p.Payload...)
 
 	// Fixed header flags byte (Section 3.3.1): [DUP|QoS2|QoS1|Retain]
