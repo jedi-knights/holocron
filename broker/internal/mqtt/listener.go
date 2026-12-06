@@ -745,14 +745,24 @@ func (l *Listener) handlePublish(state *connState, flags byte, body []byte) erro
 		}
 		state.qos2ReceivedMu.Unlock()
 		if !dup {
-			_, err = l.router.PublishWithMeta(pub.TopicName, pub.Payload, state.clientID, pub.Retain, publishExpiresAt(pub))
+			_, err = l.router.PublishWithMeta(pub.TopicName, pub.Payload, pubsub.PublishMeta{
+				Origin:                 state.clientID,
+				Retained:               pub.Retain,
+				ExpiresAt:              publishExpiresAt(pub),
+				PayloadFormatIndicator: pub.PayloadFormatIndicator,
+			})
 			if err != nil {
 				return err
 			}
 		}
 		return state.send(EncodePubrec(pub.PacketIdentifier, ReasonSuccess))
 	}
-	_, err = l.router.PublishWithMeta(pub.TopicName, pub.Payload, state.clientID, pub.Retain, publishExpiresAt(pub))
+	_, err = l.router.PublishWithMeta(pub.TopicName, pub.Payload, pubsub.PublishMeta{
+		Origin:                 state.clientID,
+		Retained:               pub.Retain,
+		ExpiresAt:              publishExpiresAt(pub),
+		PayloadFormatIndicator: pub.PayloadFormatIndicator,
+	})
 	if err != nil {
 		return err
 	}
@@ -870,6 +880,10 @@ func (l *Listener) handleSubscribe(state *connState, flags byte, body []byte) er
 				Payload:                payload,
 				QoS:                    grantedQoS,
 				SubscriptionIdentifier: subID,
+				// Payload Format Indicator (Section 3.3.2.3.2):
+				// pass the publisher's hint through unchanged so
+				// UTF-8-aware clients can act on it.
+				PayloadFormatIndicator: meta.PayloadFormatIndicator,
 			}
 			// RetainAsPublished (bit 3): preserve the publisher's
 			// Retain flag on delivery when set; rewrite to 0 (the

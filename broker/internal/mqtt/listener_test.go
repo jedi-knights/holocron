@@ -2265,3 +2265,69 @@ func TestListener_MessageExpiry_DropsStaleInflight(t *testing.T) {
 		t.Errorf("expired inflight still replayed; got byte 0x%02x", buf[0])
 	}
 }
+
+// buildPublishQoS0_PFI crafts a QoS-0 PUBLISH with Payload Format
+// Indicator (property 0x01). pfi=1 asserts UTF-8, 0 asserts bytes.
+func buildPublishQoS0_PFI(t *testing.T, topic string, payload []byte, pfi uint8) []byte {
+	t.Helper()
+	body := appendUTF8(nil, topic)
+	props := []byte{0x01, pfi}
+	body = appendVarint(body, uint32(len(props)))
+	body = append(body, props...)
+	body = append(body, payload...)
+	out := []byte{byte(mqtt.PacketPublish) << 4}
+	out = appendVarint(out, uint32(len(body)))
+	return append(out, body...)
+}
+
+// TestListener_PayloadFormatIndicator_EchoedOnDelivery is the
+// slice-29 acceptance: a PUBLISH that carries Payload Format
+// Indicator=1 (UTF-8) delivers to the subscriber with the same
+// property + value on the outbound PUBLISH (Section 3.3.2.3.2).
+func TestListener_PayloadFormatIndicator_EchoedOnDelivery(t *testing.T) {
+	// Arrange
+	addr, _, _, cleanup := newTestListenerWithRouter(t)
+	defer cleanup()
+	sub, _ := net.Dial("tcp", addr)
+	defer sub.Close()
+	pub, _ := net.Dial("tcp", addr)
+	defer pub.Close()
+	mqttConnect(t, sub, "pfi-sub")
+	mqttConnect(t, pub, "pfi-pub")
+	if _, err := sub.Write(buildSubscribe(t, 1, "evt/#")); err != nil {
+		t.Fatalf("SUBSCRIBE: %v", err)
+	}
+	_ = readPacket(t, sub)
+
+	// Act — publish with PFI=1.
+	if _, err := pub.Write(buildPublishQoS0_PFI(t, "evt/one", []byte("hello"), 1)); err != nil {
+		t.Fatalf("PUBLISH: %v", err)
+	}
+
+	// Assert — delivered PUBLISH carries PFI=1.
+	frame := readPacket(t, sub)
+	if frame.Type != mqtt.PacketPublish {
+		t.Fatalf("delivery: got %v, want PUBLISH", frame.Type)
+	}
+	// Walk the variable header: topic (UTF-8 len-prefixed) + property
+	// block (varint length + bytes) + payload.
+	topicLen := int(frame.Body[0])<<8 | int(frame.Body[1])
+	rest := frame.Body[2+topicLen:]
+	propLen := int(rest[0] & 0x7F)
+	props := rest[1 : 1+propLen]
+	foundPFI := int(-1)
+	for i := 0; i < len(props); {
+		id := props[i]
+		i++
+		switch id {
+		case 0x01:
+			foundPFI = int(props[i])
+			i++
+		default:
+			t.Fatalf("unexpected property 0x%02x", id)
+		}
+	}
+	if foundPFI != 1 {
+		t.Errorf("Payload Format Indicator: got %d, want 1", foundPFI)
+	}
+}
