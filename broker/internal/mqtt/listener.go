@@ -526,6 +526,15 @@ func (l *Listener) handleConn(conn net.Conn) {
 				state.clearedWill = true
 				state.willMu.Unlock()
 			}
+			// Section 3.14.2.2.2.3: the client may override its
+			// session expiry at disconnect time. Re-Acquire the
+			// session with the new interval so the deferred
+			// teardownConn → Release stamps ExpiresAt from the
+			// new value.
+			if err == nil && dc.SessionExpiryInterval != nil {
+				newExpiry := time.Duration(*dc.SessionExpiryInterval) * time.Second
+				_, _ = l.sessions.Acquire(state.clientID, newExpiry)
+			}
 			return
 		case PacketPingreq:
 			if err := state.send([]byte{byte(PacketPingresp) << 4, 0x00}); err != nil {

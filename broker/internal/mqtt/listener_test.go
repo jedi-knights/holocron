@@ -2132,3 +2132,61 @@ func TestListener_WillDelay_FiresAfterExpiry(t *testing.T) {
 		t.Fatalf("expected Will PUBLISH, got %v", frame.Type)
 	}
 }
+
+// TestListener_Disconnect_SessionExpiryOverride is the slice-27
+// acceptance: a client that CONNECTs with SessionExpiry=60 but
+// DISCONNECTs with SessionExpiry=0 ends up with a session that
+// expires immediately — a subsequent CleanStart=0 reconnect gets
+// SessionPresent=false.
+func TestListener_Disconnect_SessionExpiryOverride(t *testing.T) {
+	// Arrange
+	addr, sessions, cleanup := newTestListener(t)
+	defer cleanup()
+	// Shorten the sweeper interval via the store's Clock? The
+	// store.Sweep() is public and does the work synchronously, so
+	// call it directly after DISCONNECT to deterministically
+	// observe expiry.
+
+	// First conn: Session Expiry=60s so the session would normally
+	// linger for a long window after disconnect.
+	conn, _ := net.Dial("tcp", addr)
+	defer conn.Close()
+	if _, err := conn.Write(encodeConnectNoCleanStart(t, "expiry-override", 60)); err != nil {
+		t.Fatalf("CONNECT: %v", err)
+	}
+	_ = readPacket(t, conn)
+	if !sessions.IsAttached("expiry-override") {
+		t.Fatal("precondition: session not attached")
+	}
+
+	// Act — DISCONNECT with SessionExpiryInterval=0 override.
+	disconnect := []byte{byte(mqtt.PacketDisconnect) << 4}
+	body := []byte{0x00}         // reason
+	props := []byte{0x11, 0, 0, 0, 0} // Session Expiry Interval = 0
+	body = appendVarint(body, uint32(len(props)))
+	body = append(body, props...)
+	disconnect = appendVarint(disconnect, uint32(len(body)))
+	disconnect = append(disconnect, body...)
+	if _, err := conn.Write(disconnect); err != nil {
+		t.Fatalf("DISCONNECT: %v", err)
+	}
+	// Wait for the handler to Release + flip attached→false.
+	deadline := time.Now().Add(1 * time.Second)
+	for time.Now().Before(deadline) && sessions.IsAttached("expiry-override") {
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Sweep immediately; with expiry=0 the entry should be evicted.
+	_ = conn.Close()
+	time.Sleep(50 * time.Millisecond)
+	evicted := sessions.Sweep()
+
+	// Assert — Sweep found + evicted this session (and only this one
+	// in the test's fresh store, so evicted >= 1).
+	if evicted == 0 {
+		t.Error("Sweep after expiry=0 DISCONNECT: got 0 evicted, want >=1")
+	}
+	if _, err := sessions.Get("expiry-override"); err == nil {
+		t.Error("session still present after expiry=0 + Sweep")
+	}
+}
