@@ -60,6 +60,8 @@ type QueueOption func(*queueConfig)
 // Promoted into queueState after validation.
 type queueConfig struct {
 	visibilityTimeout time.Duration
+	maxDeliveryCount  int32
+	deadLetterQueue   string
 }
 
 // WithVisibilityTimeout sets the per-delivery timeout for the queue.
@@ -70,6 +72,29 @@ type queueConfig struct {
 // explicit Ack or Nack.
 func WithVisibilityTimeout(d time.Duration) QueueOption {
 	return func(c *queueConfig) { c.visibilityTimeout = d }
+}
+
+// WithMaxDeliveryCount caps the number of times a message is delivered
+// to a consumer before it is routed to the configured dead-letter
+// queue. A positive n means "attempt delivery up to n times; after n
+// nacks or visibility-timeout reclaims, send to the DLQ." Zero (the
+// default) means no cap — messages redeliver indefinitely.
+//
+// Requires a dead-letter queue to be configured via WithDeadLetterQueue.
+// CreateQueue returns ErrInvalidMaxDeliveryCount if n is negative.
+func WithMaxDeliveryCount(n int32) QueueOption {
+	return func(c *queueConfig) { c.maxDeliveryCount = n }
+}
+
+// WithDeadLetterQueue names an already-created queue that will receive
+// messages exceeding this queue's max delivery count. The target queue
+// must exist at CreateQueue time (strict dependency — no auto-create
+// in M1 slice 3) so misrouted messages do not fall into a hole on
+// threshold.
+//
+// Pass the empty string to disable dead-letter routing (the default).
+func WithDeadLetterQueue(name string) QueueOption {
+	return func(c *queueConfig) { c.deadLetterQueue = name }
 }
 
 // queueState holds one queue's pending + inflight messages. Pending is
@@ -85,6 +110,8 @@ type queueState struct {
 	pending           []pendingRec
 	inflight          map[DeliveryID]*Delivery
 	visibilityTimeout time.Duration
+	maxDeliveryCount  int32
+	deadLetterQueue   string
 }
 
 // pendingRec couples a record with its cumulative delivery-count so a
@@ -129,15 +156,25 @@ func (m *Manager) CreateQueue(name string, opts ...QueueOption) error {
 	for _, opt := range opts {
 		opt(&cfg)
 	}
+	if cfg.maxDeliveryCount < 0 {
+		return fmt.Errorf("%w: got %d", ErrInvalidMaxDeliveryCount, cfg.maxDeliveryCount)
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if _, exists := m.queues[name]; exists {
 		return fmt.Errorf("%w: %q", ErrQueueExists, name)
 	}
+	if cfg.deadLetterQueue != "" {
+		if _, ok := m.queues[cfg.deadLetterQueue]; !ok {
+			return fmt.Errorf("%w: %q (for queue %q)", ErrDeadLetterQueueNotFound, cfg.deadLetterQueue, name)
+		}
+	}
 	m.queues[name] = &queueState{
 		name:              name,
 		inflight:          make(map[DeliveryID]*Delivery),
 		visibilityTimeout: cfg.visibilityTimeout,
+		maxDeliveryCount:  cfg.maxDeliveryCount,
+		deadLetterQueue:   cfg.deadLetterQueue,
 	}
 	return nil
 }
@@ -224,6 +261,10 @@ func (m *Manager) Ack(ctx context.Context, id DeliveryID) error {
 // "try again immediately" ergonomics matching how most queue clients
 // expect nack to behave. Strict ordering across nacks is documented as
 // not guaranteed; see docs/multimodel/spec-review.md §2.
+//
+// If the source queue was created with WithMaxDeliveryCount and the
+// current delivery is already at the limit, the record is routed to
+// the configured dead-letter queue instead of being requeued.
 func (m *Manager) Nack(ctx context.Context, id DeliveryID) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -236,10 +277,38 @@ func (m *Manager) Nack(ctx context.Context, id DeliveryID) error {
 			continue
 		}
 		delete(q.inflight, id)
+		if m.shouldDeadLetter(q, d.DeliveryCount) {
+			m.routeToDeadLetterLocked(q, d.Record)
+			return nil
+		}
 		q.pending = append([]pendingRec{{record: d.Record, deliveries: d.DeliveryCount}}, q.pending...)
 		return nil
 	}
 	return fmt.Errorf("%w: id=%d", ErrDeliveryNotFound, id)
+}
+
+// shouldDeadLetter reports whether a delivery with the supplied
+// DeliveryCount should be routed to the DLQ rather than requeued on
+// the source. True exactly when the source has a positive
+// maxDeliveryCount and the current delivery is already at or above it.
+func (m *Manager) shouldDeadLetter(q *queueState, currentDeliveryCount int32) bool {
+	return q.maxDeliveryCount > 0 && currentDeliveryCount >= q.maxDeliveryCount
+}
+
+// routeToDeadLetterLocked appends r to the source queue's configured
+// DLQ. Caller holds m.mu. Silently drops if the DLQ was validated at
+// CreateQueue but has since been deleted (DeleteQueue is not in M1
+// slice 3, so this is a defensive no-op rather than an error path for
+// the current scope).
+func (m *Manager) routeToDeadLetterLocked(src *queueState, r proto.Record) {
+	if src.deadLetterQueue == "" {
+		return
+	}
+	dlq, ok := m.queues[src.deadLetterQueue]
+	if !ok {
+		return
+	}
+	dlq.pending = append(dlq.pending, pendingRec{record: r})
 }
 
 // Sweep reclaims every inflight delivery whose DeadlineAt has passed
@@ -261,7 +330,11 @@ func (m *Manager) Sweep() int {
 				continue
 			}
 			delete(q.inflight, id)
-			q.pending = append([]pendingRec{{record: d.Record, deliveries: d.DeliveryCount}}, q.pending...)
+			if m.shouldDeadLetter(q, d.DeliveryCount) {
+				m.routeToDeadLetterLocked(q, d.Record)
+			} else {
+				q.pending = append([]pendingRec{{record: d.Record, deliveries: d.DeliveryCount}}, q.pending...)
+			}
 			reclaimed++
 		}
 	}
