@@ -93,3 +93,38 @@ Broker reports partition count = 8.
 00000000  00 00 00 08                                       |....|
 ```
 
+## FetchResponse
+
+Two records on topic "events", codec=None. Each record is framed with a 4-byte length prefix and a trailing CRC32C.
+
+```
+00000000  00 00 00 00 02 00 00 00  20 00 00 00 00 00 00 00  |........ .......|
+00000010  64 00 00 01 8b cf e5 68  00 00 00 00 02 6b 31 00  |d......h.....k1.|
+00000020  00 00 02 76 31 00 00 00  00 09 c4 d2 29 00 00 00  |...v1.......)...|
+00000030  20 00 00 00 00 00 00 00  65 00 00 01 8b cf e5 6b  | .......e......k|
+00000040  e8 00 00 00 02 6b 32 00  00 00 02 76 32 00 00 00  |.....k2....v2...|
+00000050  00 2c 47 57 16                                    |.,GW.|
+```
+
+## ProduceBatchRequest
+
+Append three inline records to topic "events", partition 0, codec=None. Records are inline (no framing / no CRC) — the CRC framing only applies on the Fetch response side.
+
+```
+00000000  00 00 00 06 65 76 65 6e  74 73 00 00 00 00 00 00  |....events......|
+00000010  00 00 03 00 00 00 00 00  00 00 00 00 00 00 00 00  |................|
+00000020  00 00 00 00 00 00 01 61  00 00 00 01 31 00 00 00  |.......a....1...|
+00000030  00 00 00 00 00 00 00 00  00 00 00 00 00 00 00 00  |................|
+00000040  00 00 00 00 01 62 00 00  00 01 32 00 00 00 00 00  |.....b....2.....|
+00000050  00 00 00 00 00 00 00 00  00 00 00 00 00 00 00 00  |................|
+00000060  00 00 01 63 00 00 00 01  33 00 00 00 00           |...c....3....|
+```
+
+## ProduceBatchResponse
+
+Broker acknowledges a 3-record batch starting at offset 100.
+
+```
+00000000  00 00 00 00 00 00 00 64  00 00 00 03              |.......d....|
+```
+

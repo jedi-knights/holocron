@@ -93,6 +93,72 @@
         "PartitionCount": 8
       },
       "hex": "00000008"
+    },
+    {
+      "name": "FetchResponse",
+      "about": "Two records on topic \"events\", codec=None. Each record is framed with a 4-byte length prefix and a trailing CRC32C.",
+      "struct": {
+        "Codec": 0,
+        "Records": [
+          {
+            "HeaderKeys": [],
+            "Key_b64": "azE=",
+            "Offset": 100,
+            "Timestamp": 1700000000000,
+            "Value_b64": "djE="
+          },
+          {
+            "HeaderKeys": [],
+            "Key_b64": "azI=",
+            "Offset": 101,
+            "Timestamp": 1700000001000,
+            "Value_b64": "djI="
+          }
+        ]
+      },
+      "hex": "00000000020000002000000000000000640000018bcfe56800000000026b310000000276310000000009c4d2290000002000000000000000650000018bcfe56be8000000026b32000000027632000000002c475716"
+    },
+    {
+      "name": "ProduceBatchRequest",
+      "about": "Append three inline records to topic \"events\", partition 0, codec=None. Records are inline (no framing / no CRC) — the CRC framing only applies on the Fetch response side.",
+      "struct": {
+        "Codec": 0,
+        "Partition": 0,
+        "Records": [
+          {
+            "HeaderKeys": [],
+            "Key_b64": "YQ==",
+            "Offset": 0,
+            "Timestamp": 0,
+            "Value_b64": "MQ=="
+          },
+          {
+            "HeaderKeys": [],
+            "Key_b64": "Yg==",
+            "Offset": 0,
+            "Timestamp": 0,
+            "Value_b64": "Mg=="
+          },
+          {
+            "HeaderKeys": [],
+            "Key_b64": "Yw==",
+            "Offset": 0,
+            "Timestamp": 0,
+            "Value_b64": "Mw=="
+          }
+        ],
+        "Topic": "events"
+      },
+      "hex": "000000066576656e7473000000000000000003000000000000000000000000000000000000000161000000013100000000000000000000000000000000000000000000000162000000013200000000000000000000000000000000000000000000000163000000013300000000"
+    },
+    {
+      "name": "ProduceBatchResponse",
+      "about": "Broker acknowledges a 3-record batch starting at offset 100.",
+      "struct": {
+        "BaseOffset": 100,
+        "Count": 3
+      },
+      "hex": "000000000000006400000003"
     }
   ]
 }
