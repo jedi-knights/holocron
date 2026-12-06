@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.86.0 (2026-12-06)
+
+### Features
+
+- **broker/pubsub,mqtt:** req/reply PUBLISH properties — slice 30 of M4 (#155) (c02c95e)
+
 ## 0.85.0 (2026-12-06)
 
 ### Features
