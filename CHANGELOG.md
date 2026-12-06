@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.71.0 (2026-12-06)
+
+### Features
+
+- **broker/mqtt:** topic alias (inbound) — slice 14 of M4 (#139) (2b15eb0)
+
 ## 0.70.0 (2026-12-06)
 
 ### Features
