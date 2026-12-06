@@ -643,11 +643,34 @@ type FetchResponse struct {
 	Codec   Codec
 }
 
+// framedRecordOverhead is the per-record frame overhead emitted by
+// encodeFramedRecord: 4-byte length prefix + 4-byte trailing CRC32C.
+// Mirrors broker/internal/log.FrameOverhead — duplicated here to keep
+// the proto package free of a broker/internal/log import.
+const framedRecordOverhead = 8
+
+// framedRecordSize returns the exact byte length encodeFramedRecord
+// emits for r (frame overhead plus the encoded body length).
+func framedRecordSize(r Record) int {
+	return framedRecordOverhead + encodedRecordSize(r)
+}
+
 // fetchPayload encodes the count + framed records portion. Used both
 // for the codec=None inline path and as the source bytes for codec=LZ4
 // compression.
+//
+// Pre-sizes the buffer exactly — without this, the per-record
+// encodeFramedRecord calls walk a doubling-append growth curve that
+// dominates allocation for large-record Fetch responses (observed:
+// 138 MB/op allocated on BenchmarkFetchBatch_Network/102400B with
+// the old unsized path; the actual payload is only ~10 MB).
 func (r FetchResponse) fetchPayload() []byte {
-	b := binary.BigEndian.AppendUint32(nil, uint32(len(r.Records)))
+	total := 4 // uint32 count header
+	for _, rec := range r.Records {
+		total += framedRecordSize(rec)
+	}
+	b := make([]byte, 0, total)
+	b = binary.BigEndian.AppendUint32(b, uint32(len(r.Records)))
 	for _, rec := range r.Records {
 		b = encodeFramedRecord(b, rec)
 	}
@@ -657,7 +680,13 @@ func (r FetchResponse) fetchPayload() []byte {
 func (r FetchResponse) Encode() []byte {
 	if r.Codec != CodecLZ4 {
 		// CodecNone (or any unknown codec we'd emit as None): inline.
-		b := []byte{byte(CodecNone)}
+		// Pre-size: 1 codec byte + fetchPayload's exact size.
+		payloadSize := 4
+		for _, rec := range r.Records {
+			payloadSize += framedRecordSize(rec)
+		}
+		b := make([]byte, 0, 1+payloadSize)
+		b = append(b, byte(CodecNone))
 		return append(b, r.fetchPayload()...)
 	}
 	payload := r.fetchPayload()
@@ -665,10 +694,12 @@ func (r FetchResponse) Encode() []byte {
 	if err != nil {
 		// Compression refused (e.g., empty payload): fall back to
 		// codec=None so the wire response is still well-formed.
-		b := []byte{byte(CodecNone)}
+		b := make([]byte, 0, 1+len(payload))
+		b = append(b, byte(CodecNone))
 		return append(b, payload...)
 	}
-	b := []byte{byte(CodecLZ4)}
+	b := make([]byte, 0, 1+4+len(compressed))
+	b = append(b, byte(CodecLZ4))
 	b = binary.BigEndian.AppendUint32(b, uint32(len(payload)))
 	return append(b, compressed...)
 }
