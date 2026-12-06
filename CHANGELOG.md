@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.39.8 (2026-12-06)
+
+### Performance Improvements
+
+- **sdk/net:** pool pendingCall and its result channel (#100) (caea0a4)
+
 ## 0.39.7 (2026-12-06)
 
 ### Performance Improvements
