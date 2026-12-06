@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.75.0 (2026-12-06)
+
+### Features
+
+- **broker/mqtt:** advertise CONNACK capabilities — slice 18 of M4 (#143) (1ec1b53)
+
 ## 0.74.0 (2026-12-06)
 
 ### Features
