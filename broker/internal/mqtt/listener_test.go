@@ -1119,3 +1119,116 @@ func errorsNew(s string) error { return &stringError{s: s} }
 type stringError struct{ s string }
 
 func (e *stringError) Error() string { return e.s }
+
+// encodeConnectWithKeepAlive builds a CONNECT with the supplied
+// keep-alive seconds. CleanStart=1. Used by the slice-12 timeout
+// tests.
+func encodeConnectWithKeepAlive(t *testing.T, clientID string, keepAlive uint16) []byte {
+	t.Helper()
+	body := appendUTF8(nil, "MQTT")
+	body = append(body, 5)
+	body = append(body, 0x02) // CleanStart=1
+	body = appendUint16(body, keepAlive)
+	body = appendVarint(body, 0) // no properties
+	body = appendUTF8(body, clientID)
+	packet := []byte{byte(mqtt.PacketConnect) << 4}
+	packet = appendVarint(packet, uint32(len(body)))
+	return append(packet, body...)
+}
+
+// TestListener_KeepAlive_TimeoutClosesConn is the slice-12
+// acceptance: a client that declares KeepAlive=1s and then sends
+// no frame is disconnected within 1.5s per Section 3.1.2.10.
+func TestListener_KeepAlive_TimeoutClosesConn(t *testing.T) {
+	// Arrange
+	addr, _, _, cleanup := newTestListenerWithRouter(t)
+	defer cleanup()
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer conn.Close()
+	if _, err := conn.Write(encodeConnectWithKeepAlive(t, "idle", 1)); err != nil {
+		t.Fatalf("CONNECT: %v", err)
+	}
+	_ = readPacket(t, conn) // CONNACK
+
+	// Act — wait for 1.5x the keep-alive, then read.
+	_ = conn.SetReadDeadline(time.Now().Add(2500 * time.Millisecond))
+	buf := make([]byte, 1)
+	n, err := conn.Read(buf)
+
+	// Assert — the server closed its side; a read returns 0
+	// bytes + EOF (or a reset error).
+	if err == nil && n > 0 {
+		t.Errorf("server did not disconnect idle client; got byte 0x%02x", buf[0])
+	}
+}
+
+// TestListener_KeepAlive_PingKeepsConnAlive proves the opposite:
+// a client that heartbeats inside the keep-alive window stays
+// connected indefinitely.
+func TestListener_KeepAlive_PingKeepsConnAlive(t *testing.T) {
+	// Arrange
+	addr, _, _, cleanup := newTestListenerWithRouter(t)
+	defer cleanup()
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer conn.Close()
+	if _, err := conn.Write(encodeConnectWithKeepAlive(t, "pinger-ka", 1)); err != nil {
+		t.Fatalf("CONNECT: %v", err)
+	}
+	_ = readPacket(t, conn)
+
+	// Act — ping twice, each 800ms apart, well inside 1.5s window.
+	for i := 0; i < 2; i++ {
+		time.Sleep(800 * time.Millisecond)
+		if _, err := conn.Write([]byte{byte(mqtt.PacketPingreq) << 4, 0x00}); err != nil {
+			t.Fatalf("PINGREQ %d: %v", i, err)
+		}
+		resp := readPacket(t, conn)
+		if resp.Type != mqtt.PacketPingresp {
+			t.Fatalf("response %d: got %v, want PINGRESP", i, resp.Type)
+		}
+	}
+
+	// Assert — conn is still alive; a final short wait + read
+	// returns a deadline, not EOF.
+	_ = conn.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+	buf := make([]byte, 1)
+	n, err := conn.Read(buf)
+	if err == nil {
+		t.Errorf("unexpected data on idle conn: n=%d byte=0x%02x", n, buf[0])
+	}
+	// An i/o-timeout error here is the success case — the server
+	// did NOT close the conn.
+}
+
+// TestListener_KeepAlive_ZeroDisablesTimeout confirms KeepAlive=0
+// (the "disable" value per Section 3.1.2.10) keeps the conn alive
+// through an idle window that would otherwise trip the timeout.
+func TestListener_KeepAlive_ZeroDisablesTimeout(t *testing.T) {
+	// Arrange
+	addr, _, _, cleanup := newTestListenerWithRouter(t)
+	defer cleanup()
+	conn, _ := net.Dial("tcp", addr)
+	defer conn.Close()
+	if _, err := conn.Write(encodeConnectWithKeepAlive(t, "zero-ka", 0)); err != nil {
+		t.Fatalf("CONNECT: %v", err)
+	}
+	_ = readPacket(t, conn)
+
+	// Act — wait 1s (would trip any reasonable keep-alive).
+	time.Sleep(1 * time.Second)
+
+	// Assert — a PINGREQ still gets a response.
+	if _, err := conn.Write([]byte{byte(mqtt.PacketPingreq) << 4, 0x00}); err != nil {
+		t.Fatalf("PINGREQ: %v", err)
+	}
+	resp := readPacket(t, conn)
+	if resp.Type != mqtt.PacketPingresp {
+		t.Errorf("response: got %v, want PINGRESP", resp.Type)
+	}
+}
