@@ -458,13 +458,28 @@ func (s *Server) Close() error {
 	return nil
 }
 
+// isLongPollOp reports whether op may block the handler for an
+// extended period waiting on broker-side state (new records, rebalance
+// signal). These ops must dispatch off the connection's reader
+// goroutine so faster requests pipelined behind them are not stalled.
+// Everything else returns promptly and dispatches inline.
+func isLongPollOp(op proto.OpCode) bool {
+	switch op {
+	case proto.OpFetch, proto.OpHeartbeat:
+		return true
+	default:
+		return false
+	}
+}
+
 // serveConn handles one TCP connection. After a synchronous handshake,
-// the connection enters pipelined mode: a reader loop spawns one
-// handler goroutine per incoming frame so slow handlers (long-poll
-// Fetch, cluster RPCs that cross the FSM, etc.) don't block faster
-// handlers on the same connection. A writer goroutine serializes
-// response frames to the real conn — wire v11's per-frame reqID
-// lets the client correlate interleaved responses back to requests.
+// the connection enters pipelined mode: a reader loop dispatches each
+// request inline unless it is a long-poll op (Fetch, Heartbeat), in
+// which case it spawns a handler goroutine so slow handlers don't
+// block faster ones on the same connection. A writer goroutine
+// serializes response frames to the real conn — wire v11's per-frame
+// reqID lets the client correlate interleaved responses back to
+// requests.
 func (s *Server) serveConn(conn net.Conn) {
 	defer s.wg.Done()
 	defer func() {
@@ -511,6 +526,7 @@ func (s *Server) serveConn(conn net.Conn) {
 	}()
 
 	var handlersWG sync.WaitGroup
+readLoop:
 	for {
 		op, reqID, body, err := proto.ReadFrame(r)
 		if err != nil {
@@ -527,24 +543,41 @@ func (s *Server) serveConn(conn net.Conn) {
 			}
 			break
 		}
-		handlersWG.Add(1)
-		go func(op proto.OpCode, reqID uint32, body []byte) {
-			defer handlersWG.Done()
-			var buf bytes.Buffer
-			// dispatch writes the response frame into buf; its
-			// return value (an error from the write path) is
-			// already captured inside the frame via
-			// WriteErrorResponse, so we ignore it here. The writer
-			// goroutine delivers the frame.
-			_ = s.dispatch(op, reqID, principal, body, &buf)
-			if buf.Len() == 0 {
-				return
-			}
-			select {
-			case responses <- buf.Bytes():
-			case <-s.ctx.Done():
-			}
-		}(op, reqID, body)
+		if isLongPollOp(op) {
+			// Long-poll ops (Fetch, Heartbeat) must run off the
+			// reader goroutine so one blocked handler doesn't stall
+			// faster calls pipelined behind it on the same conn.
+			handlersWG.Add(1)
+			go func(op proto.OpCode, reqID uint32, body []byte) {
+				defer handlersWG.Done()
+				var buf bytes.Buffer
+				_ = s.dispatch(op, reqID, principal, body, &buf)
+				if buf.Len() == 0 {
+					return
+				}
+				select {
+				case responses <- buf.Bytes():
+				case <-s.ctx.Done():
+				}
+			}(op, reqID, body)
+			continue
+		}
+		// Non-long-poll ops complete quickly — dispatch inline to
+		// skip the per-request goroutine spawn and its attendant
+		// scheduler + stack allocation. The writer goroutine owns
+		// the socket, so the reader blocking briefly on `responses`
+		// is fine; one connection's requests are naturally ordered
+		// anyway.
+		var buf bytes.Buffer
+		_ = s.dispatch(op, reqID, principal, body, &buf)
+		if buf.Len() == 0 {
+			continue
+		}
+		select {
+		case responses <- buf.Bytes():
+		case <-s.ctx.Done():
+			break readLoop
+		}
 	}
 	// Drain outstanding handlers before closing the response channel
 	// so their responses land on the wire where possible.
