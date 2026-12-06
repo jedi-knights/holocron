@@ -1318,7 +1318,9 @@ func TestListener_TopicAlias_RegisterAndResolve(t *testing.T) {
 
 // TestListener_TopicAlias_UnregisteredAliasClosesConn verifies the
 // error path: a PUBLISH with alias set + topic empty, but no prior
-// register of that alias, is a protocol error that closes the conn.
+// register of that alias, is a protocol error. Slice 26 emits a
+// server DISCONNECT with ReasonProtocolError before closing the
+// socket.
 func TestListener_TopicAlias_UnregisteredAliasClosesConn(t *testing.T) {
 	// Arrange
 	addr, _, _, cleanup := newTestListenerWithRouter(t)
@@ -1331,13 +1333,14 @@ func TestListener_TopicAlias_UnregisteredAliasClosesConn(t *testing.T) {
 	if _, err := conn.Write(buildPublishQoS0_TopicAlias(t, "", 5, []byte("x"))); err != nil {
 		t.Fatalf("PUBLISH: %v", err)
 	}
-	_ = conn.SetReadDeadline(time.Now().Add(1 * time.Second))
-	buf := make([]byte, 16)
-	_, err := conn.Read(buf)
 
-	// Assert — server closed the socket.
-	if err == nil {
-		t.Error("expected server to close conn on unregistered alias; got no error")
+	// Assert — server sent DISCONNECT with ProtocolError.
+	resp := readPacket(t, conn)
+	if resp.Type != mqtt.PacketDisconnect {
+		t.Fatalf("response: got %v, want DISCONNECT", resp.Type)
+	}
+	if mqtt.ReasonCode(resp.Body[0]) != mqtt.ReasonProtocolError {
+		t.Errorf("reason: got 0x%02x, want 0x82 ProtocolError", resp.Body[0])
 	}
 }
 
@@ -1355,13 +1358,14 @@ func TestListener_TopicAlias_OverMaxClosesConn(t *testing.T) {
 	if _, err := conn.Write(buildPublishQoS0_TopicAlias(t, "t", 999, []byte("x"))); err != nil {
 		t.Fatalf("PUBLISH: %v", err)
 	}
-	_ = conn.SetReadDeadline(time.Now().Add(1 * time.Second))
-	buf := make([]byte, 16)
-	_, err := conn.Read(buf)
 
-	// Assert
-	if err == nil {
-		t.Error("expected server to close conn on out-of-range alias; got no error")
+	// Assert — DISCONNECT with ProtocolError.
+	resp := readPacket(t, conn)
+	if resp.Type != mqtt.PacketDisconnect {
+		t.Fatalf("response: got %v, want DISCONNECT", resp.Type)
+	}
+	if mqtt.ReasonCode(resp.Body[0]) != mqtt.ReasonProtocolError {
+		t.Errorf("reason: got 0x%02x, want 0x82 ProtocolError", resp.Body[0])
 	}
 }
 
@@ -1723,16 +1727,14 @@ func TestListener_MaxPacketSize_EnforcedOnInboundPublish(t *testing.T) {
 		t.Fatalf("write fixed: %v", err)
 	}
 
-	// Act
-	_ = conn.SetReadDeadline(time.Now().Add(1 * time.Second))
-	buf := make([]byte, 16)
-	_, err := conn.Read(buf)
-
-	// Assert — server closed the conn without reading the oversized
-	// body (we never sent one). A plain EOF / reset is the success
-	// case; no PUBACK, no PUBLISH, no fan-out.
-	if err == nil {
-		t.Error("expected server to close conn on oversize PUBLISH")
+	// Assert — slice 26 sends DISCONNECT with Packet Too Large
+	// (0x95) before closing.
+	resp := readPacket(t, conn)
+	if resp.Type != mqtt.PacketDisconnect {
+		t.Fatalf("response: got %v, want DISCONNECT", resp.Type)
+	}
+	if resp.Body[0] != 0x95 {
+		t.Errorf("reason: got 0x%02x, want 0x95 PacketTooLarge", resp.Body[0])
 	}
 }
 
@@ -1760,18 +1762,19 @@ func TestListener_ReceiveMaximum_CloseOnExceed(t *testing.T) {
 			t.Fatalf("PUBREC for %d: got %v", id, pubrec.Type)
 		}
 	}
-	// The 129th should trip the cap. Server closes the conn
-	// without replying.
+	// The 129th should trip the cap. Slice 26 sends DISCONNECT
+	// with ReasonReceiveMaximumExceeded before closing.
 	if _, err := conn.Write(buildPublishQoS2(t, 129, "t", []byte("x"))); err != nil {
 		t.Fatalf("PUBLISH 129: %v", err)
 	}
-	_ = conn.SetReadDeadline(time.Now().Add(1 * time.Second))
-	buf := make([]byte, 16)
-	_, err := conn.Read(buf)
 
 	// Assert
-	if err == nil {
-		t.Error("expected server to close conn on Receive Maximum exceeded")
+	resp := readPacket(t, conn)
+	if resp.Type != mqtt.PacketDisconnect {
+		t.Fatalf("response: got %v, want DISCONNECT", resp.Type)
+	}
+	if mqtt.ReasonCode(resp.Body[0]) != mqtt.ReasonReceiveMaximumExceeded {
+		t.Errorf("reason: got 0x%02x, want 0x93 ReceiveMaximumExceeded", resp.Body[0])
 	}
 }
 
