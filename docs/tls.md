@@ -214,4 +214,4 @@ Cluster TLS (`--cluster-tls-*`) is also **not** hot-reloaded — Raft connection
 
 - **Client CA bundle rotation still requires a restart.** Only the server cert hot-reloads; `--tls-client-ca` is read once at startup.
 - **Cluster TLS (Raft) does not hot-reload.** Rotating `--cluster-tls-*` material requires restarting nodes.
-- **No client cert → identity mapping yet.** Required mTLS confirms the client holds a cert signed by the configured CA but does not yet derive an authenticated principal from it. JWT/account-based auth is the next item in Wave 1 after the TLS sequence completes.
+- **No client cert → identity mapping yet.** Required mTLS confirms the client holds a cert signed by the configured CA but does not yet derive an authenticated principal from it. For authenticated principals today use the shipped JWT/account auth ([`auth.md`](auth.md), [`authorization.md`](authorization.md)), which runs orthogonally to mTLS.

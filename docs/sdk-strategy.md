@@ -1,18 +1,24 @@
 # Multi-language SDK strategy
 
-> **Status: proposal.** The Wave 3 entry in [`roadmap.md`](roadmap.md)
-> currently lists native Python and TypeScript SDKs. This document treats
+> **Status: proposal.** The first non-Go SDK (Python, hand-written, in
+> [`holocron-python`](https://github.com/jedi-knights/holocron-python)) has
+> already shipped against the live wire v1 protocol. This document treats
 > *language independence* and *no performance regression* as non-negotiable
-> requirements and recommends a Rust client core with thin per-language
-> bindings (the `librdkafka` model) as the only path that satisfies both.
-> It supersedes the Wave 3 SDK plan only if accepted; until then, treat the
-> current roadmap as authoritative.
+> requirements for the **remaining** SDKs on the roadmap and recommends a
+> Rust client core with thin per-language bindings (the `librdkafka` model)
+> as the only path that satisfies both. It supersedes the Wave 3 SDK plan
+> only if accepted; until then, treat the current roadmap as authoritative
+> and the Python SDK as an exception that proves the hand-written approach
+> does not generalize across N languages at parity.
 
 ## The question
 
-Holocron ships only a Go SDK today. Closing the non-Go gap is Wave 3 in
-[`roadmap.md`](roadmap.md). Two requirements are non-negotiable and scope
-the choice:
+Holocron ships a Go SDK in-tree and a hand-written Python SDK in the
+sibling [`holocron-python`](https://github.com/jedi-knights/holocron-python)
+repo. Closing the remaining non-Go gap — TypeScript next, then the rest —
+is the active Wave 3 entry in [`roadmap.md`](roadmap.md). Two requirements
+are non-negotiable and scope the choice for how the next language SDKs
+should be built:
 
 1. **Language independence.** Holocron exists to provide event-driven
    architecture capabilities across heterogeneous services. Any strategy
