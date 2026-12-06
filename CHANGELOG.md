@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.78.0 (2026-12-06)
+
+### Features
+
+- **broker/mqtt:** SUBSCRIBE RetainHandling=2 — slice 21 of M4 (#146) (659aa51)
+
 ## 0.77.0 (2026-12-06)
 
 ### Features
