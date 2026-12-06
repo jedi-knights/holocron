@@ -2584,3 +2584,95 @@ func TestListener_MessageExpiry_DecrementedOnDelivery(t *testing.T) {
 		t.Errorf("MEI: got %d, suspiciously small from a 60s publish", mei)
 	}
 }
+
+// encodeConnectWithCreds builds a CONNECT with UserName + Password
+// fields set. Used by the slice-33 auth-hook tests.
+func encodeConnectWithCreds(t *testing.T, clientID, user string, pass []byte) []byte {
+	t.Helper()
+	body := appendUTF8(nil, "MQTT")
+	body = append(body, 5)
+	// Flags: CleanStart | UserName | Password = 0xC2
+	body = append(body, 0xC2)
+	body = appendUint16(body, 30)
+	body = appendVarint(body, 0) // no properties
+	body = appendUTF8(body, clientID)
+	body = appendUTF8(body, user)
+	body = appendUint16(body, uint16(len(pass)))
+	body = append(body, pass...)
+	packet := []byte{byte(mqtt.PacketConnect) << 4}
+	packet = appendVarint(packet, uint32(len(body)))
+	return append(packet, body...)
+}
+
+// TestListener_Auth_RejectsBadCreds is the slice-33 acceptance:
+// an installed AuthFunc that returns ok=false surfaces the given
+// reason code on CONNACK.
+func TestListener_Auth_RejectsBadCreds(t *testing.T) {
+	// Arrange
+	sessions := session.NewStore()
+	router := pubsub.NewRouter()
+	l := mqtt.NewListener(sessions)
+	l.SetRouter(router)
+	l.SetAuth(func(clientID, user string, pass []byte) (bool, mqtt.ReasonCode) {
+		if user == "alice" && string(pass) == "s3cret" {
+			return true, mqtt.ReasonSuccess
+		}
+		return false, mqtt.ReasonBadUserNameOrPassword
+	})
+	addrNet, err := l.Listen("127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+	defer func() { _ = l.Close() }()
+
+	// Act — wrong password.
+	conn, err := net.Dial("tcp", addrNet.String())
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer conn.Close()
+	if _, err := conn.Write(encodeConnectWithCreds(t, "cid", "alice", []byte("wrong"))); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	resp := readPacket(t, conn)
+
+	// Assert — CONNACK with ReasonBadUserNameOrPassword (0x86).
+	if resp.Type != mqtt.PacketConnack {
+		t.Fatalf("response: got %v, want CONNACK", resp.Type)
+	}
+	if mqtt.ReasonCode(resp.Body[1]) != mqtt.ReasonBadUserNameOrPassword {
+		t.Errorf("reason: got 0x%02x, want 0x86", resp.Body[1])
+	}
+}
+
+// TestListener_Auth_AdmitsCorrectCreds is the complementary case:
+// the AuthFunc accepts matching credentials and the handshake
+// proceeds to CONNACK Success.
+func TestListener_Auth_AdmitsCorrectCreds(t *testing.T) {
+	// Arrange
+	sessions := session.NewStore()
+	router := pubsub.NewRouter()
+	l := mqtt.NewListener(sessions)
+	l.SetRouter(router)
+	l.SetAuth(func(clientID, user string, pass []byte) (bool, mqtt.ReasonCode) {
+		return user == "alice" && string(pass) == "s3cret", mqtt.ReasonBadUserNameOrPassword
+	})
+	addrNet, err := l.Listen("127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+	defer func() { _ = l.Close() }()
+
+	// Act
+	conn, _ := net.Dial("tcp", addrNet.String())
+	defer conn.Close()
+	if _, err := conn.Write(encodeConnectWithCreds(t, "cid-ok", "alice", []byte("s3cret"))); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	resp := readPacket(t, conn)
+
+	// Assert
+	if mqtt.ReasonCode(resp.Body[1]) != mqtt.ReasonSuccess {
+		t.Errorf("reason: got 0x%02x, want Success", resp.Body[1])
+	}
+}

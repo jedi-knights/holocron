@@ -74,6 +74,10 @@ type Listener struct {
 	pendingWillsMu sync.Mutex
 	pendingWills   map[string]*time.Timer
 
+	// authFn is the optional UserName/Password validator installed
+	// via SetAuth. Nil admits every CONNECT.
+	authFn AuthFunc
+
 	// defaultSessionExpiry is the fallback used when a CONNECT
 	// packet omits the Session Expiry Interval property — this is
 	// the server-side knob that controls how long a QoS 1
@@ -127,6 +131,23 @@ func reasonOf(err error) ReasonCode {
 // startup before Listen.
 func (l *Listener) SetRouter(r *pubsub.Router) {
 	l.router = r
+}
+
+// AuthFunc validates a CONNECT's UserName + Password (MQTT 5.0
+// Sections 3.1.3.5–6). Return ok=true to admit the client, false
+// to reject with reason. A nil AuthFunc (the default) admits every
+// CONNECT regardless of UserName/Password presence — matches the
+// no-auth path the native wire's AnonymousVerifier takes.
+//
+// Called after the handshake has validated the protocol version
+// and ClientID, so the credential fields are already extracted
+// from the CONNECT payload.
+type AuthFunc func(clientID, username string, password []byte) (ok bool, reason ReasonCode)
+
+// SetAuth installs the UserName/Password validator. Pass nil to
+// restore the admit-all default.
+func (l *Listener) SetAuth(fn AuthFunc) {
+	l.authFn = fn
 }
 
 // NewListener returns an unstarted Listener wired to sessions. Call
@@ -1138,6 +1159,20 @@ func (l *Listener) doHandshake(conn net.Conn, r *bufio.Reader) (handshakeResult,
 		}
 		assignedClientID = l.generateAssignedClientID()
 		connect.ClientID = assignedClientID
+	}
+
+	// UserName/Password validation (Section 3.1.3.5–6, slice 33).
+	// A configured AuthFunc may reject the connection with a
+	// specific reason code before any session state is touched.
+	if l.authFn != nil {
+		ok, reason := l.authFn(connect.ClientID, connect.UserName, connect.Password)
+		if !ok {
+			if reason == 0 {
+				reason = ReasonBadUserNameOrPassword
+			}
+			writeConnackFailure(conn, reason, "authentication failed")
+			return handshakeResult{}, false
+		}
 	}
 
 	// Section 4.13.2.1: a second CONNECT with the same ClientID
