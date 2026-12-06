@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.59.0 (2026-12-06)
+
+### Features
+
+- **broker/mqtt:** TCP listener + CONNECT/CONNACK handshake — slice 2 of M4 (#127) (fc70fd3)
+
 ## 0.58.0 (2026-12-06)
 
 ### Features
