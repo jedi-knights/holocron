@@ -2676,3 +2676,41 @@ func TestListener_Auth_AdmitsCorrectCreds(t *testing.T) {
 		t.Errorf("reason: got 0x%02x, want Success", resp.Body[1])
 	}
 }
+
+// TestListener_SysVersion_RetainedAtListen is the slice-35
+// acceptance: a client that subscribes to $SYS/# after the
+// listener starts receives the retained $SYS/broker/version
+// value without any publisher connecting first.
+func TestListener_SysVersion_RetainedAtListen(t *testing.T) {
+	// Arrange
+	addr, _, _, cleanup := newTestListenerWithRouter(t)
+	defer cleanup()
+	sub, _ := net.Dial("tcp", addr)
+	defer sub.Close()
+	mqttConnect(t, sub, "sys-sub")
+
+	// Act — subscribe to $SYS/#. Section 4.7.2: $-prefixed
+	// topics do not match root-level wildcards (+ or #), so the
+	// filter has to start with $SYS explicitly.
+	if _, err := sub.Write(buildSubscribe(t, 1, "$SYS/#")); err != nil {
+		t.Fatalf("SUBSCRIBE: %v", err)
+	}
+	first := readPacket(t, sub)
+
+	// Assert — retained replay arrives before SUBACK: the frame
+	// is a PUBLISH carrying the version string.
+	if first.Type != mqtt.PacketPublish {
+		t.Fatalf("first frame: got %v, want PUBLISH (retained replay)", first.Type)
+	}
+	topicLen := int(first.Body[0])<<8 | int(first.Body[1])
+	topic := string(first.Body[2 : 2+topicLen])
+	if topic != mqtt.SysVersionTopic() {
+		t.Errorf("topic: got %q, want %q", topic, mqtt.SysVersionTopic())
+	}
+	// Payload is past topic + property length (0 for a retained
+	// publish with no extra props).
+	payload := first.Body[2+topicLen+1:]
+	if len(payload) == 0 {
+		t.Error("$SYS/broker/version payload is empty")
+	}
+}
