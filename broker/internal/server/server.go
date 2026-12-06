@@ -606,9 +606,16 @@ func (s *Server) handshake(r io.Reader, w io.Writer) (auth.Principal, error) {
 		_ = proto.WriteErrorResponse(w, op, reqID, proto.StatusInvalidRequest, err.Error())
 		return auth.Principal{}, err
 	}
-	if hs.Version != proto.WireVersion {
+	// Accept any version in the range [MinSupportedWireVersion,
+	// WireVersion] inclusive. An older-version handshake proceeds,
+	// but the response byte carries the client's version — not the
+	// server's — so the client knows which opcode subset it may
+	// invoke. Queue opcodes (v12+) sent by a v11 client will be
+	// rejected downstream with StatusInvalidRequest. See
+	// docs/multimodel/questions-answered.md Q6.
+	if hs.Version < proto.MinSupportedWireVersion || hs.Version > proto.WireVersion {
 		_ = proto.WriteErrorResponse(w, op, reqID, proto.StatusVersionMismatch,
-			fmt.Sprintf("server speaks v%d, client v%d", proto.WireVersion, hs.Version))
+			fmt.Sprintf("server speaks v%d..v%d, client v%d", proto.MinSupportedWireVersion, proto.WireVersion, hs.Version))
 		return auth.Principal{}, errors.New("handshake: version mismatch")
 	}
 	s.mu.Lock()
@@ -623,7 +630,7 @@ func (s *Server) handshake(r io.Reader, w io.Writer) (auth.Principal, error) {
 		_ = proto.WriteErrorResponse(w, op, reqID, proto.StatusUnauthorized, err.Error())
 		return auth.Principal{}, fmt.Errorf("handshake: %w", err)
 	}
-	return principal, proto.WriteResponse(w, op, reqID, proto.StatusOK, []byte{proto.WireVersion})
+	return principal, proto.WriteResponse(w, op, reqID, proto.StatusOK, []byte{hs.Version})
 }
 
 func (s *Server) dispatch(op proto.OpCode, reqID uint32, p auth.Principal, body []byte, w io.Writer) error {
