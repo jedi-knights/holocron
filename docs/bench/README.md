@@ -50,7 +50,7 @@ Record sizes swept: 100 B, 1 KiB, 10 KiB, 100 KiB.
   near-zero allocs; network paths allocate the frame + any
   serialization buffers.
 
-## Snapshot (2026-12-04, Apple M2 Ultra, darwin/arm64)
+## Snapshot (2026-12-05, Apple M2 Ultra, darwin/arm64)
 
 Representative numbers from `make bench` on a developer laptop.
 **Not** a canonical baseline — do not cite these for comparisons.
@@ -61,73 +61,86 @@ goarch: arm64
 pkg: github.com/jedi-knights/holocron/bench
 cpu: Apple M2 Ultra
 
-BenchmarkProduce_Inproc/100B-24          258.8 ns/op     386.47 MB/s
-BenchmarkProduce_Inproc/1024B-24         282.1 ns/op    3630.18 MB/s
-BenchmarkProduce_Inproc/10240B-24        254.2 ns/op   40288.00 MB/s
-BenchmarkProduce_Inproc/102400B-24       251.2 ns/op  407562.19 MB/s
+BenchmarkProduce_Inproc/100B-24          155.8 ns/op     641.84 MB/s
+BenchmarkProduce_Inproc/1024B-24         164.7 ns/op    6215.78 MB/s
+BenchmarkProduce_Inproc/10240B-24        175.5 ns/op   58348.64 MB/s
+BenchmarkProduce_Inproc/102400B-24       158.7 ns/op  645277.16 MB/s
 
-BenchmarkProduce_Network/100B-24          94286 ns/op     1.06 MB/s
-BenchmarkProduce_Network/1024B-24         63328 ns/op    16.17 MB/s
-BenchmarkProduce_Network/10240B-24       102940 ns/op    99.48 MB/s
-BenchmarkProduce_Network/102400B-24      131068 ns/op   781.27 MB/s
+BenchmarkProduce_Network/100B-24          32579 ns/op       3.07 MB/s
+BenchmarkProduce_Network/1024B-24         35901 ns/op      28.52 MB/s
+BenchmarkProduce_Network/10240B-24        41099 ns/op     249.15 MB/s
+BenchmarkProduce_Network/102400B-24       81785 ns/op    1252.06 MB/s
 
-BenchmarkProduceBatch_Network/100B-24      172333 ns/op     58.03 MB/s
-BenchmarkProduceBatch_Network/1024B-24     269564 ns/op    379.87 MB/s
-BenchmarkProduceBatch_Network/10240B-24    803789 ns/op   1273.97 MB/s
-BenchmarkProduceBatch_Network/102400B-24  7075507 ns/op   1447.25 MB/s
+BenchmarkProduceBatch_Network/100B-24      73680 ns/op    135.72 MB/s
+BenchmarkProduceBatch_Network/1024B-24    119563 ns/op    856.45 MB/s
+BenchmarkProduceBatch_Network/10240B-24   399639 ns/op   2562.32 MB/s
+BenchmarkProduceBatch_Network/102400B-24 4367197 ns/op   2344.75 MB/s
 
-BenchmarkFetch_Inproc/100B-24             188.8 ns/op     529.80 MB/s
-BenchmarkFetch_Inproc/1024B-24            165.4 ns/op    6190.68 MB/s
-BenchmarkFetch_Inproc/10240B-24           181.7 ns/op   56365.94 MB/s
-BenchmarkFetch_Inproc/102400B-24          133.8 ns/op  765607.48 MB/s
+BenchmarkProduceLinger_Network/100B-24          342.8 ns/op     291.73 MB/s
+BenchmarkProduceLinger_Network/1024B-24         493.6 ns/op    2074.73 MB/s
+BenchmarkProduceLinger_Network/10240B-24       4253   ns/op    2407.72 MB/s
+BenchmarkProduceLinger_Network/102400B-24     58309   ns/op    1756.16 MB/s
 
-BenchmarkFetch_Network/100B-24           29895 ns/op       3.35 MB/s
-BenchmarkFetch_Network/1024B-24          47744 ns/op      21.45 MB/s
-BenchmarkFetch_Network/10240B-24         56691 ns/op     180.63 MB/s
-BenchmarkFetch_Network/102400B-24       126628 ns/op     808.67 MB/s
+BenchmarkFetch_Inproc/100B-24             651.2 ns/op     153.56 MB/s
+BenchmarkFetch_Inproc/1024B-24            654.5 ns/op    1564.47 MB/s
+BenchmarkFetch_Inproc/10240B-24           672.1 ns/op   15235.39 MB/s
+BenchmarkFetch_Inproc/102400B-24          698.0 ns/op  146694.88 MB/s
 
-BenchmarkFetchBatch_Network/100B-24        52726 ns/op     189.66 MB/s
-BenchmarkFetchBatch_Network/1024B-24       95268 ns/op    1074.87 MB/s
-BenchmarkFetchBatch_Network/10240B-24     339700 ns/op    3014.42 MB/s
-BenchmarkFetchBatch_Network/102400B-24  10792388 ns/op     948.82 MB/s
+BenchmarkFetch_Network/100B-24            34214 ns/op       2.92 MB/s
+BenchmarkFetch_Network/1024B-24           46450 ns/op      22.05 MB/s
+BenchmarkFetch_Network/10240B-24          53327 ns/op     192.02 MB/s
+BenchmarkFetch_Network/102400B-24        130044 ns/op     787.43 MB/s
 
-BenchmarkConsumerPoll_Assign_Network/100B-24       6585 ns/op     15.19 MB/s
-BenchmarkConsumerPoll_Assign_Network/1024B-24      6552 ns/op    156.28 MB/s
-BenchmarkConsumerPoll_Assign_Network/10240B-24    40484 ns/op    252.94 MB/s
-BenchmarkConsumerPoll_Assign_Network/102400B-24  385399 ns/op    265.70 MB/s
+BenchmarkFetchBatch_Network/100B-24        83874 ns/op     119.23 MB/s
+BenchmarkFetchBatch_Network/1024B-24      176141 ns/op     581.35 MB/s
+BenchmarkFetchBatch_Network/10240B-24     809665 ns/op    1264.72 MB/s
+BenchmarkFetchBatch_Network/102400B-24   6257050 ns/op    1636.55 MB/s
 
-BenchmarkConsumerPoll_Group_Network/100B-24        8737 ns/op     11.45 MB/s
-BenchmarkConsumerPoll_Group_Network/1024B-24       6330 ns/op    161.76 MB/s
-BenchmarkConsumerPoll_Group_Network/10240B-24     42752 ns/op    239.52 MB/s
-BenchmarkConsumerPoll_Group_Network/102400B-24   328662 ns/op    311.57 MB/s
+BenchmarkConsumerPoll_Assign_Network/100B-24       945.1 ns/op    105.81 MB/s
+BenchmarkConsumerPoll_Assign_Network/1024B-24     1876   ns/op    545.84 MB/s
+BenchmarkConsumerPoll_Assign_Network/10240B-24    9702   ns/op   1055.50 MB/s
+BenchmarkConsumerPoll_Assign_Network/102400B-24  79870   ns/op   1282.09 MB/s
 
-BenchmarkConsumerGroup_JoinLatency_Network-24    742279 ns/op
+BenchmarkConsumerPoll_Group_Network/100B-24       1125   ns/op     88.88 MB/s
+BenchmarkConsumerPoll_Group_Network/1024B-24      1848   ns/op    554.07 MB/s
+BenchmarkConsumerPoll_Group_Network/10240B-24     9744   ns/op   1050.94 MB/s
+BenchmarkConsumerPoll_Group_Network/102400B-24   78041   ns/op   1312.13 MB/s
+
+BenchmarkConsumerGroup_JoinLatency_Network-24    563599 ns/op
 ```
 
 **Observations worth noting** (not publishable without replication):
 
-- **Produce 100 B single** is **RTT-dominated** (94 µs / request on
-  loopback); at 100 KiB the bytes dominate (131 µs for a 100 KiB
-  record = 781 MB/s payload throughput).
-- **Produce batching** (100 records/call) buys ~55× throughput
-  improvement at 100 B records — a working implication for any SDK's
-  high-throughput producer.
-- **Fetch batching** peaks at **~3 GB/s** payload throughput at 10 KiB
-  records, batch=100; at 100 KiB the per-batch allocation (152 MB per
-  call) starts hurting. Suggests a per-batch size target around
-  1–10 KiB × 100 records = 100 KiB–1 MiB.
-- **`sdk.Consumer.Poll` vs raw Fetch**: Poll at 100 B is **~5× faster**
-  per record than raw Fetch (6.5 µs vs 30 µs). The SDK pump prefetches
-  batches internally, so each `Poll(1)` reads from a local queue
-  rather than issuing an RPC.
+- **Produce single-record sync** is RTT-dominated below 10 KiB — 33 µs
+  per call at 100 B on loopback, growing to 82 µs at 100 KiB where
+  bytes start to dominate.
+- **Produce batching** (`PublishBatch`, 100 records/call) hits
+  **~2.5 GB/s** at 10 KiB records and holds ~2.3 GB/s at 100 KiB —
+  the throughput ceiling for a single producer on a single
+  connection.
+- **Linger-driven produce** (SDK producer's auto-batching path) hits
+  **~2.4 GB/s** at 10 KiB with 5-record in-flight pipelining —
+  near-parity with explicit batch calls while being ergonomic for
+  single-record producers.
+- **Fetch batching** scales from 119 MB/s at 100 B records (per-call
+  overhead dominates) to **1.6 GB/s at 100 KiB × 100 records** —
+  now allocation-proportional after the FetchResponse encode-presize
+  fix (previously inflated 13× for large records).
+- **`sdk.Consumer.Poll` steady-state** is ~1-10 µs per record
+  depending on size, dominated by SDK pump amortization rather than
+  per-Poll RTT (Poll(1) reads from the prefetch queue).
 - **Group mode is essentially free at steady state**: `WithGroup`
   Poll latencies match Assign mode within noise. Heartbeat runs on
   its own goroutine and doesn't block the pump.
-- **Group join is a 742 µs one-shot cost**: TCP dial + handshake +
-  JoinGroup + first Poll. Roughly 8× a single-record publish RTT,
+- **Group join is a 564 µs one-shot cost**: TCP dial + handshake +
+  JoinGroup + first Poll. Roughly 20× a single-record publish RTT,
   which tracks (dial + 2 round trips for group coordination).
 - **Inproc numbers are only meaningful as upper bounds**; they don't
   copy record bytes, so the "MB/s" is not a storage-write rate.
+  Inproc Produce (156 ns/op) reflects pure broker-core append cost
+  after the 2026-12-05 `time.Now()` hoist on the non-idempotent
+  path; inproc Fetch (~670 ns/op) carries the storage-read + record
+  allocation.
 
 ## Percentile-latency scenarios
 
