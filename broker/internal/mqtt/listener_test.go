@@ -454,38 +454,106 @@ func TestListener_Unsubscribe_StopsDelivery(t *testing.T) {
 	}
 }
 
-// TestListener_Publish_QoS2_ClosesConn — slice 4 adds QoS 1 but
-// still refuses QoS 2 (the downgrade-to-QoS-1 behavior ADR-0002
-// describes lands in a later slice). Verify the conn is closed
-// rather than silently coerced.
-func TestListener_Publish_QoS2_ClosesConn(t *testing.T) {
+// buildPublishQoS2 crafts a PUBLISH packet at QoS 2 (flags bits 1-2
+// = 0b10 → 0x04) with a packet identifier in the variable header.
+func buildPublishQoS2(t *testing.T, packetID uint16, topic string, payload []byte) []byte {
+	t.Helper()
+	body := appendUTF8(nil, topic)
+	body = appendUint16(body, packetID)
+	body = appendVarint(body, 0) // no properties
+	body = append(body, payload...)
+	out := []byte{byte(mqtt.PacketPublish)<<4 | 0x04}
+	out = appendVarint(out, uint32(len(body)))
+	return append(out, body...)
+}
+
+// TestListener_PublishQoS2_FullHandshake is the slice-8 acceptance:
+// a QoS-2 PUBLISH walks the full PUBLISH → PUBREC → PUBREL →
+// PUBCOMP handshake per Section 4.3.3. The message fans out
+// exactly once per ADR-0002.
+func TestListener_PublishQoS2_FullHandshake(t *testing.T) {
 	// Arrange
 	addr, _, _, cleanup := newTestListenerWithRouter(t)
 	defer cleanup()
-	conn, _ := net.Dial("tcp", addr)
-	defer conn.Close()
-	mqttConnect(t, conn, "qos-x")
+	pub, _ := net.Dial("tcp", addr)
+	defer pub.Close()
+	sub, _ := net.Dial("tcp", addr)
+	defer sub.Close()
+	mqttConnect(t, pub, "q2-p")
+	mqttConnect(t, sub, "q2-s")
+	// Subscribe at QoS 0 so the subscriber side stays simple; this
+	// test focuses on the publisher-side handshake.
+	if _, err := sub.Write(buildSubscribe(t, 1, "evt/#")); err != nil {
+		t.Fatalf("write SUBSCRIBE: %v", err)
+	}
+	_ = readPacket(t, sub)
 
-	// Build a PUBLISH with QoS=2 flag (bits 1-2 of flag nibble = 0b10).
-	body := appendUTF8(nil, "x")
-	body = appendUint16(body, 1) // packet id
-	body = appendVarint(body, 0) // no properties
-	body = append(body, []byte("hi")...)
-	packet := []byte{byte(mqtt.PacketPublish)<<4 | 0x04}
-	packet = appendVarint(packet, uint32(len(body)))
-	packet = append(packet, body...)
-	if _, err := conn.Write(packet); err != nil {
-		t.Fatalf("write: %v", err)
+	// Act — step 1: PUBLISH QoS 2.
+	if _, err := pub.Write(buildPublishQoS2(t, 42, "evt/ping", []byte("hi"))); err != nil {
+		t.Fatalf("write PUBLISH: %v", err)
+	}
+	// Server replies with PUBREC.
+	pubrec := readPacket(t, pub)
+	if pubrec.Type != mqtt.PacketPubrec {
+		t.Fatalf("after PUBLISH: got %v, want PUBREC", pubrec.Type)
+	}
+	if id := uint16(pubrec.Body[0])<<8 | uint16(pubrec.Body[1]); id != 42 {
+		t.Errorf("PUBREC packet id: got %d, want 42", id)
 	}
 
-	// Act — read until the server closes (EOF).
-	_ = conn.SetReadDeadline(time.Now().Add(1 * time.Second))
-	buf := make([]byte, 16)
-	_, err := conn.Read(buf)
+	// Subscriber receives the published message exactly once.
+	frame := readPacket(t, sub)
+	if frame.Type != mqtt.PacketPublish {
+		t.Fatalf("subscriber frame: got %v, want PUBLISH", frame.Type)
+	}
 
-	// Assert — any error (EOF, closed, deadline-exceeded) is fine.
-	if err == nil {
-		t.Errorf("expected server to close conn on QoS 2 publish; got no error")
+	// Step 2: client sends PUBREL; server replies PUBCOMP.
+	pubrel := []byte{byte(mqtt.PacketPubrel)<<4 | 0x02, 0x02, 0x00, 42}
+	if _, err := pub.Write(pubrel); err != nil {
+		t.Fatalf("write PUBREL: %v", err)
+	}
+	pubcomp := readPacket(t, pub)
+	if pubcomp.Type != mqtt.PacketPubcomp {
+		t.Fatalf("after PUBREL: got %v, want PUBCOMP", pubcomp.Type)
+	}
+	if id := uint16(pubcomp.Body[0])<<8 | uint16(pubcomp.Body[1]); id != 42 {
+		t.Errorf("PUBCOMP packet id: got %d, want 42", id)
+	}
+}
+
+// TestListener_PublishQoS2_Dedup confirms ADR-0002's dedup: a
+// retransmitted QoS-2 PUBLISH with the same packet id (before
+// PUBREL closes the handshake) MUST NOT be re-published to
+// subscribers. The server still replies with PUBREC so the client
+// sees the handshake advance.
+func TestListener_PublishQoS2_Dedup(t *testing.T) {
+	// Arrange
+	addr, _, _, cleanup := newTestListenerWithRouter(t)
+	defer cleanup()
+	pub, _ := net.Dial("tcp", addr)
+	defer pub.Close()
+	sub, _ := net.Dial("tcp", addr)
+	defer sub.Close()
+	mqttConnect(t, pub, "dp-p")
+	mqttConnect(t, sub, "dp-s")
+	_, _ = sub.Write(buildSubscribe(t, 1, "dup/#"))
+	_ = readPacket(t, sub)
+
+	// Act — send the same QoS 2 PUBLISH twice.
+	_, _ = pub.Write(buildPublishQoS2(t, 7, "dup/x", []byte("one")))
+	_ = readPacket(t, pub) // first PUBREC
+	_, _ = pub.Write(buildPublishQoS2(t, 7, "dup/x", []byte("one-dup")))
+	_ = readPacket(t, pub) // second PUBREC (dedup still acks)
+
+	// Assert — the subscriber sees exactly one PUBLISH, not two.
+	frame := readPacket(t, sub)
+	if frame.Type != mqtt.PacketPublish {
+		t.Fatalf("subscriber: got %v, want PUBLISH", frame.Type)
+	}
+	_ = sub.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+	buf := make([]byte, 1)
+	if n, err := sub.Read(buf); err == nil && n > 0 {
+		t.Errorf("duplicate QoS 2 PUBLISH caused duplicate delivery; got byte 0x%02x", buf[0])
 	}
 }
 
