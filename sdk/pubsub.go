@@ -26,6 +26,22 @@ type PubSubMessage struct {
 // running.
 type PubSubHandler func(PubSubMessage)
 
+// PubSubFilterInfo pairs a filter string with its subscriber count —
+// the SDK-facing shape of proto.PubSubFilterInfo returned by
+// PubSubTree.
+type PubSubFilterInfo struct {
+	Filter string
+	Count  int32
+}
+
+// PubSubTreeSnapshot is the operator-facing snapshot returned by
+// PubSubTree: every active filter plus the broker-global drop
+// counter.
+type PubSubTreeSnapshot struct {
+	Filters      []PubSubFilterInfo
+	DroppedTotal int64
+}
+
 // PubSubTransport is the optional capability a Transport may expose
 // when the broker it talks to supports the pub/sub tier (wire v12+).
 // Same pattern as QueueTransport + HighWaterTransport — type-assert
@@ -46,6 +62,10 @@ type PubSubTransport interface {
 	// releases buffered messages and removes the subscription
 	// from the router.
 	PubSubUnsubscribe(ctx context.Context, subscriptionID uint64) error
+
+	// PubSubTree returns the operator snapshot used by
+	// `holocronctl pubsub tree`.
+	PubSubTree(ctx context.Context) (PubSubTreeSnapshot, error)
 }
 
 // ErrPubSubUnsupported is returned by NewPubSubSubscriber (and the

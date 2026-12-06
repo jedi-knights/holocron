@@ -208,6 +208,11 @@ const (
 	// OpPubSubUnsubscribe cancels interest for a SubscriptionID
 	// registered via OpPubSubSubscribe. v12 opcode.
 	OpPubSubUnsubscribe OpCode = 0x21
+	// OpPubSubTree returns a snapshot of every active filter with
+	// its subscriber count and the broker-global drop counter.
+	// Operator-facing introspection — no delivery semantics.
+	// v12 opcode (M2 slice 6).
+	OpPubSubTree OpCode = 0x22
 )
 
 // Status is the first byte of every response body.
@@ -2247,6 +2252,65 @@ type PubSubUnsubscribeResponse struct{}
 func (PubSubUnsubscribeResponse) Encode() []byte { return nil }
 func DecodePubSubUnsubscribeResponse([]byte) (PubSubUnsubscribeResponse, error) {
 	return PubSubUnsubscribeResponse{}, nil
+}
+
+// PubSubTreeRequest is empty; the response carries every active
+// filter + the drop count. v12.
+type PubSubTreeRequest struct{}
+
+func (PubSubTreeRequest) Encode() []byte { return nil }
+func DecodePubSubTreeRequest([]byte) (PubSubTreeRequest, error) {
+	return PubSubTreeRequest{}, nil
+}
+
+// PubSubFilterInfo pairs a filter string with its subscriber count.
+type PubSubFilterInfo struct {
+	Filter string
+	Count  int32
+}
+
+// PubSubTreeResponse carries the snapshot: sorted filters +
+// broker-global drop counter.
+type PubSubTreeResponse struct {
+	Filters      []PubSubFilterInfo
+	DroppedTotal int64
+}
+
+func (r PubSubTreeResponse) Encode() []byte {
+	b := binary.BigEndian.AppendUint32(nil, uint32(len(r.Filters)))
+	for _, f := range r.Filters {
+		b = encodeString(b, f.Filter)
+		b = binary.BigEndian.AppendUint32(b, uint32(f.Count))
+	}
+	b = binary.BigEndian.AppendUint64(b, uint64(r.DroppedTotal))
+	return b
+}
+
+func DecodePubSubTreeResponse(b []byte) (PubSubTreeResponse, error) {
+	if len(b) < 4 {
+		return PubSubTreeResponse{}, errors.New("proto: short PubSubTreeResponse")
+	}
+	n := binary.BigEndian.Uint32(b[:4])
+	b = b[4:]
+	filters := make([]PubSubFilterInfo, 0, n)
+	for i := uint32(0); i < n; i++ {
+		filter, consumed, err := decodeString(b)
+		if err != nil {
+			return PubSubTreeResponse{}, fmt.Errorf("proto: PubSubTreeResponse filter[%d]: %w", i, err)
+		}
+		b = b[consumed:]
+		if len(b) < 4 {
+			return PubSubTreeResponse{}, fmt.Errorf("proto: PubSubTreeResponse count[%d]: truncated", i)
+		}
+		count := int32(binary.BigEndian.Uint32(b[:4]))
+		b = b[4:]
+		filters = append(filters, PubSubFilterInfo{Filter: filter, Count: count})
+	}
+	if len(b) < 8 {
+		return PubSubTreeResponse{}, errors.New("proto: PubSubTreeResponse dropped: truncated")
+	}
+	dropped := int64(binary.BigEndian.Uint64(b[:8]))
+	return PubSubTreeResponse{Filters: filters, DroppedTotal: dropped}, nil
 }
 
 // ===== Internal helpers =====

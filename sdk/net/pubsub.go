@@ -55,5 +55,26 @@ func (t *Transport) PubSubUnsubscribe(ctx context.Context, subscriptionID uint64
 	return err
 }
 
+// PubSubTree asks the broker for the current filter + drop snapshot.
+// Operator-facing introspection used by `holocronctl pubsub tree`.
+func (t *Transport) PubSubTree(ctx context.Context) (sdk.PubSubTreeSnapshot, error) {
+	body, err := t.do(ctx, proto.OpPubSubTree, proto.PubSubTreeRequest{}.Encode())
+	if err != nil {
+		return sdk.PubSubTreeSnapshot{}, err
+	}
+	resp, err := proto.DecodePubSubTreeResponse(body)
+	if err != nil {
+		return sdk.PubSubTreeSnapshot{}, err
+	}
+	out := sdk.PubSubTreeSnapshot{
+		DroppedTotal: resp.DroppedTotal,
+		Filters:      make([]sdk.PubSubFilterInfo, len(resp.Filters)),
+	}
+	for i, f := range resp.Filters {
+		out.Filters[i] = sdk.PubSubFilterInfo{Filter: f.Filter, Count: f.Count}
+	}
+	return out, nil
+}
+
 // Compile-time check that *Transport satisfies sdk.PubSubTransport.
 var _ sdk.PubSubTransport = (*Transport)(nil)
