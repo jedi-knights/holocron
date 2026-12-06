@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.52.0 (2026-12-06)
+
+### Features
+
+- **broker/session:** ClientID-keyed session primitive — slice 1 of M3 (#120) (2d54476)
+
 ## 0.51.0 (2026-12-06)
 
 ### Features
