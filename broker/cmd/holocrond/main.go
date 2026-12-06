@@ -65,6 +65,7 @@ func run(args []string) error {
 	mqttTLSClientCA := fs.String("mqtt-tls-client-ca", envOrDefault("HOLOCRON_MQTT_TLS_CLIENT_CA", ""), "PEM CA bundle for MQTT client-cert verification (optional mTLS unless --mqtt-tls-require-client-cert)")
 	mqttTLSRequireClient := fs.Bool("mqtt-tls-require-client-cert", boolEnvOrDefault("HOLOCRON_MQTT_TLS_REQUIRE_CLIENT_CERT", false), "reject MQTT clients that do not present a cert verified by --mqtt-tls-client-ca")
 	mqttTLSMinVer := fs.String("mqtt-tls-min-version", envOrDefault("HOLOCRON_MQTT_TLS_MIN_VERSION", "1.3"), "minimum TLS version for the MQTT listener: 1.2 or 1.3 (default 1.3)")
+	mqttCredsFile := fs.String("mqtt-credentials-file", envOrDefault("HOLOCRON_MQTT_CREDENTIALS_FILE", ""), "path to a username:password-per-line file; presence enables UserName/Password auth on the MQTT listener")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -174,6 +175,16 @@ func run(args []string) error {
 		if mqttTLSCfg != nil {
 			mqttOpts = append(mqttOpts, embed.WithMQTTTLS(mqttTLSCfg))
 		}
+		authNote := "none"
+		if *mqttCredsFile != "" {
+			fn, count, err := loadMQTTCredentials(*mqttCredsFile)
+			if err != nil {
+				_ = b.Close()
+				return fmt.Errorf("mqtt credentials: %w", err)
+			}
+			mqttOpts = append(mqttOpts, embed.WithMQTTAuth(fn))
+			authNote = fmt.Sprintf("%d users", count)
+		}
 		mqttAddr, err := b.ListenMQTT(*mqttListen, mqttOpts...)
 		if err != nil {
 			_ = b.Close()
@@ -183,7 +194,7 @@ func run(args []string) error {
 		if mqttTLSCfg != nil {
 			scheme = "mqtts"
 		}
-		fmt.Printf("mqtt listening on %s (%s)\n", mqttAddr, scheme)
+		fmt.Printf("mqtt listening on %s (%s, auth=%s)\n", mqttAddr, scheme, authNote)
 	}
 
 	// SIGHUP reloads the denylist file and rotates the wire TLS cert
