@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.87.0 (2026-12-06)
+
+### Features
+
+- **broker/pubsub,mqtt:** User Property pass-through on PUBLISH — slice 31 of M4 (#156) (46c9b2a)
+
 ## 0.86.0 (2026-12-06)
 
 ### Features
