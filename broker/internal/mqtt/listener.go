@@ -171,6 +171,13 @@ type connState struct {
 	inflightMu       sync.Mutex
 	outboundInflight map[uint16]pendingDelivery
 	nextPktID        uint16
+
+	// qos2ReceivedMu guards qos2Received, the set of client-chosen
+	// packet identifiers whose QoS-2 PUBLISH has arrived but whose
+	// PUBREL has not. Entries are added on first PUBLISH, hit by
+	// dedup on retry, and removed on PUBREL per ADR-0002.
+	qos2ReceivedMu sync.Mutex
+	qos2Received   map[uint16]struct{}
 }
 
 func (c *connState) send(b []byte) error {
@@ -256,6 +263,7 @@ func (l *Listener) handleConn(conn net.Conn) {
 		subs:             make(map[string]*pubsub.Subscription),
 		subQoS:           make(map[string]uint8),
 		outboundInflight: make(map[uint16]pendingDelivery),
+		qos2Received:     make(map[uint16]struct{}),
 		clientID:         hs.clientID,
 		cleanStart:       hs.cleanStart,
 	}
@@ -318,6 +326,15 @@ func (l *Listener) handleConn(conn net.Conn) {
 			if err := l.handlePuback(state, f.Body); err != nil {
 				return
 			}
+		case PacketPubrel:
+			// Fixed-header flags for PUBREL must be 0x02 per
+			// Section 3.6.1 — any other value is Malformed.
+			if f.Flags != 0x02 {
+				return
+			}
+			if err := l.handlePubrel(state, f.Body); err != nil {
+				return
+			}
 		default:
 			return
 		}
@@ -361,10 +378,11 @@ func (l *Listener) teardownConn(state *connState) {
 
 // handlePublish fans one MQTT PUBLISH out through the pub/sub
 // router. QoS 0 is fire-and-forget; QoS 1 fans out then responds
-// with PUBACK so the publisher knows the server accepted the
-// message (Section 4.3.2). QoS 2 is not supported and closes the
-// conn — a later slice may add the downgrade-to-QoS-1 behavior
-// ADR-0002 describes.
+// with PUBACK (Section 4.3.2); QoS 2 performs the full 4-way
+// handshake with the client (PUBLISH → PUBREC → PUBREL → PUBCOMP,
+// Section 4.3.3) but fans out exactly once and treats subscribers
+// as at-least-once (ADR-0002: QoS 2 accepted on wire, downgraded
+// internally).
 func (l *Listener) handlePublish(state *connState, flags byte, body []byte) error {
 	if l.router == nil {
 		return errors.New("mqtt: pub/sub router not configured")
@@ -373,8 +391,32 @@ func (l *Listener) handlePublish(state *connState, flags byte, body []byte) erro
 	if err != nil {
 		return err
 	}
-	if pub.QoS > 1 {
-		return fmt.Errorf("mqtt: QoS %d not supported", pub.QoS)
+	if pub.QoS > 2 {
+		return fmt.Errorf("mqtt: invalid QoS %d", pub.QoS)
+	}
+	// QoS 2 dedup: a retransmission of the same packet-id (DUP=1 or
+	// not) MUST NOT be re-published to subscribers (Section 4.4 +
+	// ADR-0002). If the id is already in the pending set, skip the
+	// publish but still ack with a fresh PUBREC so the client sees
+	// the handshake advance.
+	if pub.QoS == 2 {
+		state.qos2ReceivedMu.Lock()
+		_, dup := state.qos2Received[pub.PacketIdentifier]
+		if !dup {
+			state.qos2Received[pub.PacketIdentifier] = struct{}{}
+		}
+		state.qos2ReceivedMu.Unlock()
+		if !dup {
+			if pub.Retain {
+				_, err = l.router.PublishRetained(pub.TopicName, pub.Payload)
+			} else {
+				_, err = l.router.Publish(pub.TopicName, pub.Payload)
+			}
+			if err != nil {
+				return err
+			}
+		}
+		return state.send(EncodePubrec(pub.PacketIdentifier, ReasonSuccess))
 	}
 	if pub.Retain {
 		_, err = l.router.PublishRetained(pub.TopicName, pub.Payload)
@@ -388,6 +430,29 @@ func (l *Listener) handlePublish(state *connState, flags byte, body []byte) erro
 		return state.send(EncodePuback(Puback{PacketIdentifier: pub.PacketIdentifier}))
 	}
 	return nil
+}
+
+// handlePubrel closes the QoS-2 handshake for one packet identifier.
+// Section 3.6: the server clears its "received PUBLISH" state and
+// replies with PUBCOMP. A PUBREL for an unknown id still gets a
+// PUBCOMP, but with ReasonPacketIdentifierNotFound (0x92) per
+// Section 3.6.2.1.
+func (l *Listener) handlePubrel(state *connState, body []byte) error {
+	rel, err := DecodePubrel(body)
+	if err != nil {
+		return err
+	}
+	state.qos2ReceivedMu.Lock()
+	_, known := state.qos2Received[rel.PacketIdentifier]
+	if known {
+		delete(state.qos2Received, rel.PacketIdentifier)
+	}
+	state.qos2ReceivedMu.Unlock()
+	reason := ReasonSuccess
+	if !known {
+		reason = ReasonPacketIdentifierNotFound
+	}
+	return state.send(EncodePubcomp(rel.PacketIdentifier, reason))
 }
 
 // handlePuback clears the inflight entry for a packet identifier
