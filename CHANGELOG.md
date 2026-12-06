@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.99.0 (2026-12-06)
+
+### Features
+
+- **broker/mqtt:** $SYS/broker/retained/count observability — slice 43 of M4 (#168) (b6fdb79)
+
 ## 0.98.0 (2026-12-06)
 
 ### Features
