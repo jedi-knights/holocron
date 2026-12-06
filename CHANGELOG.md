@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.90.0 (2026-12-06)
+
+### Features
+
+- **holocrond,embed:** --mqtt-credentials-file flag — slice 34 of M4 (#159) (19e4a92)
+
 ## 0.89.0 (2026-12-06)
 
 ### Features
