@@ -460,14 +460,24 @@ func (l *Listener) handleConn(conn net.Conn) {
 	// Non-CleanStart reconnect that resumed a prior attachment:
 	// redeliver every stashed inflight message with DUP=1 so the
 	// subscriber side of the QoS-1 correlation still matches.
+	// Section 3.3.2.3.3: drop entries past their Message Expiry
+	// Interval instead of replaying them.
 	if hs.priorAttachment != nil {
+		now := time.Now()
+		live := make(map[uint16]pendingDelivery, len(hs.priorAttachment.Inflight))
+		for id, d := range hs.priorAttachment.Inflight {
+			if !d.ExpiresAt.IsZero() && d.ExpiresAt.Before(now) {
+				continue
+			}
+			live[id] = d
+		}
 		state.inflightMu.Lock()
 		state.nextPktID = hs.priorAttachment.NextPacketID
-		for id, d := range hs.priorAttachment.Inflight {
+		for id, d := range live {
 			state.outboundInflight[id] = d
 		}
 		state.inflightMu.Unlock()
-		for id, d := range hs.priorAttachment.Inflight {
+		for id, d := range live {
 			frame := EncodePublish(Publish{
 				TopicName:        d.Topic,
 				Payload:          d.Payload,
@@ -735,14 +745,14 @@ func (l *Listener) handlePublish(state *connState, flags byte, body []byte) erro
 		}
 		state.qos2ReceivedMu.Unlock()
 		if !dup {
-			_, err = l.router.PublishWithOrigin(pub.TopicName, pub.Payload, state.clientID, pub.Retain)
+			_, err = l.router.PublishWithMeta(pub.TopicName, pub.Payload, state.clientID, pub.Retain, publishExpiresAt(pub))
 			if err != nil {
 				return err
 			}
 		}
 		return state.send(EncodePubrec(pub.PacketIdentifier, ReasonSuccess))
 	}
-	_, err = l.router.PublishWithOrigin(pub.TopicName, pub.Payload, state.clientID, pub.Retain)
+	_, err = l.router.PublishWithMeta(pub.TopicName, pub.Payload, state.clientID, pub.Retain, publishExpiresAt(pub))
 	if err != nil {
 		return err
 	}
@@ -750,6 +760,17 @@ func (l *Listener) handlePublish(state *connState, flags byte, body []byte) erro
 		return state.send(EncodePuback(Puback{PacketIdentifier: pub.PacketIdentifier}))
 	}
 	return nil
+}
+
+// publishExpiresAt converts a PUBLISH's Message Expiry Interval
+// property (Section 3.3.2.3.3) to a wall-clock instant. Zero-value
+// time means "no expiry": nil property OR property value 0 both
+// map there per the spec.
+func publishExpiresAt(p Publish) time.Time {
+	if p.MessageExpiryInterval == nil || *p.MessageExpiryInterval == 0 {
+		return time.Time{}
+	}
+	return time.Now().Add(time.Duration(*p.MessageExpiryInterval) * time.Second)
 }
 
 // handlePubrel closes the QoS-2 handshake for one packet identifier.
@@ -872,10 +893,11 @@ func (l *Listener) handleSubscribe(state *connState, flags byte, body []byte) er
 				// handed to the handler only for the duration
 				// of the call.
 				state.recordInflight(id, pendingDelivery{
-					Topic:    topic,
-					Payload:  append([]byte(nil), payload...),
-					QoS:      grantedQoS,
-					PacketID: id,
+					Topic:     topic,
+					Payload:   append([]byte(nil), payload...),
+					QoS:       grantedQoS,
+					PacketID:  id,
+					ExpiresAt: meta.ExpiresAt,
 				})
 			}
 			// Outbound Topic Alias (slice 15). First use sends

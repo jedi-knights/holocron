@@ -1,14 +1,22 @@
 package mqtt
 
+import "time"
+
 // pendingDelivery captures everything the listener needs to re-
 // encode one server-to-client PUBLISH frame on reconnect. Stored
 // in mqttSessionAttachment and handed to EncodePublish verbatim
 // (with DUP=1 set) when a non-CleanStart reconnect arrives.
+//
+// ExpiresAt is the wall-clock instant after which this entry
+// should be dropped instead of replayed (Section 3.3.2.3.3 Message
+// Expiry Interval). Zero-value time means "no expiry" per the
+// spec.
 type pendingDelivery struct {
-	Topic    string
-	Payload  []byte
-	QoS      uint8
-	PacketID uint16
+	Topic     string
+	Payload   []byte
+	QoS       uint8
+	PacketID  uint16
+	ExpiresAt time.Time
 }
 
 // mqttSessionAttachment is the slice-5 attachment hung on

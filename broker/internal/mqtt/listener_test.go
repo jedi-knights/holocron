@@ -2190,3 +2190,78 @@ func TestListener_Disconnect_SessionExpiryOverride(t *testing.T) {
 		t.Error("session still present after expiry=0 + Sweep")
 	}
 }
+
+// buildPublishQoS1_Expiry crafts a QoS-1 PUBLISH with Message
+// Expiry Interval set in the properties block.
+func buildPublishQoS1_Expiry(t *testing.T, packetID uint16, topic string, payload []byte, expirySecs uint32) []byte {
+	t.Helper()
+	body := appendUTF8(nil, topic)
+	body = appendUint16(body, packetID)
+	props := []byte{0x02,
+		byte(expirySecs >> 24), byte(expirySecs >> 16),
+		byte(expirySecs >> 8), byte(expirySecs)}
+	body = appendVarint(body, uint32(len(props)))
+	body = append(body, props...)
+	body = append(body, payload...)
+	out := []byte{byte(mqtt.PacketPublish)<<4 | 0x02}
+	out = appendVarint(out, uint32(len(body)))
+	return append(out, body...)
+}
+
+// TestListener_MessageExpiry_DropsStaleInflight is the slice-28
+// acceptance: a QoS-1 delivery with Message Expiry Interval=1s
+// that misses its PUBACK and gets stashed into the session
+// attachment is dropped (not replayed) when the client reconnects
+// more than a second later.
+func TestListener_MessageExpiry_DropsStaleInflight(t *testing.T) {
+	// Arrange
+	addr, _, _, cleanup := newTestListenerWithRouter(t)
+	defer cleanup()
+	sub, _ := net.Dial("tcp", addr)
+	// Subscriber with CleanStart=0, SessionExpiryInterval=3600.
+	if _, err := sub.Write(encodeConnectNoCleanStart(t, "exp-client", 3600)); err != nil {
+		t.Fatalf("CONNECT sub: %v", err)
+	}
+	_ = readPacket(t, sub)
+	if _, err := sub.Write(buildSubscribeQoS(t, 1, "msg/#", 1)); err != nil {
+		t.Fatalf("SUBSCRIBE: %v", err)
+	}
+	_ = readPacket(t, sub)
+
+	pub, _ := net.Dial("tcp", addr)
+	defer pub.Close()
+	mqttConnect(t, pub, "exp-pub")
+
+	// QoS-1 PUBLISH with 1-second Message Expiry.
+	if _, err := pub.Write(buildPublishQoS1_Expiry(t, 1, "msg/one", []byte("stale"), 1)); err != nil {
+		t.Fatalf("PUBLISH: %v", err)
+	}
+	// First delivery arrives at sub; we deliberately do NOT PUBACK
+	// so the entry stays inflight.
+	first := readPacket(t, sub)
+	if first.Type != mqtt.PacketPublish {
+		t.Fatalf("first delivery: got %v, want PUBLISH", first.Type)
+	}
+
+	// Act — drop sub conn, wait past expiry, reconnect.
+	_ = sub.Close()
+	time.Sleep(1500 * time.Millisecond)
+	resub, _ := net.Dial("tcp", addr)
+	defer resub.Close()
+	if _, err := resub.Write(encodeConnectNoCleanStart(t, "exp-client", 3600)); err != nil {
+		t.Fatalf("CONNECT resub: %v", err)
+	}
+	connack := readPacket(t, resub)
+	if connack.Type != mqtt.PacketConnack {
+		t.Fatalf("resub CONNACK: got %v", connack.Type)
+	}
+
+	// Assert — no replay PUBLISH follows the CONNACK; the server
+	// dropped the stale inflight entry.
+	_ = resub.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
+	buf := make([]byte, 1)
+	n, err := resub.Read(buf)
+	if err == nil && n > 0 {
+		t.Errorf("expired inflight still replayed; got byte 0x%02x", buf[0])
+	}
+}

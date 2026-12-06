@@ -31,6 +31,12 @@ type Publish struct {
 	// encoding of the id.
 	SubscriptionIdentifier *uint32
 
+	// MessageExpiryInterval (Section 3.3.2.3.3) bounds how long
+	// the server will hold the message for a disconnected QoS 1
+	// subscriber before giving up. Nil omits the property; a
+	// value of 0 means "no expiry" per the spec.
+	MessageExpiryInterval *uint32
+
 	// Payload (Section 3.3.3) — raw bytes, caller-owned.
 	Payload []byte
 }
@@ -163,7 +169,15 @@ func skipPublishProperty(id byte, body *[]byte, p *Publish) (int, error) {
 		}
 		*body = (*body)[1:]
 		return 1, nil
-	case 0x02, 0x11: // uint32: Message Expiry Interval, Session Expiry Interval
+	case 0x02: // Message Expiry Interval — uint32 (slice 28)
+		if len(*body) < 4 {
+			return 0, fmt.Errorf("%w: short uint32 property 0x%02x", ErrMalformedPacket, id)
+		}
+		v := uint32((*body)[0])<<24 | uint32((*body)[1])<<16 | uint32((*body)[2])<<8 | uint32((*body)[3])
+		p.MessageExpiryInterval = &v
+		*body = (*body)[4:]
+		return 4, nil
+	case 0x11: // Session Expiry Interval — uint32 (length-skipped)
 		if len(*body) < 4 {
 			return 0, fmt.Errorf("%w: short uint32 property 0x%02x", ErrMalformedPacket, id)
 		}
