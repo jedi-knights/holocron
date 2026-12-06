@@ -1846,3 +1846,56 @@ func TestListener_Subscribe_RetainHandling2_SuppressesReplay(t *testing.T) {
 		t.Errorf("RH=2 subscriber received an unexpected frame 0x%02x", buf[0])
 	}
 }
+
+// TestListener_Subscribe_RetainHandling1_SkipsOnResubscribe is the
+// slice-22 acceptance: RetainHandling=1 replays retained on the
+// first subscribe to a filter but suppresses on a subsequent
+// subscribe to the same filter on the same conn (Section
+// 3.8.3.1).
+func TestListener_Subscribe_RetainHandling1_SkipsOnResubscribe(t *testing.T) {
+	// Arrange — publish a retained message.
+	addr, _, _, cleanup := newTestListenerWithRouter(t)
+	defer cleanup()
+	pub, _ := net.Dial("tcp", addr)
+	defer pub.Close()
+	mqttConnect(t, pub, "rh1-pub")
+	retained := buildPublishQoS0(t, "status/x", []byte("v"))
+	retained[0] |= 0x01 // Retain bit
+	if _, err := pub.Write(retained); err != nil {
+		t.Fatalf("retained PUBLISH: %v", err)
+	}
+
+	sub, _ := net.Dial("tcp", addr)
+	defer sub.Close()
+	mqttConnect(t, sub, "rh1-sub")
+
+	// Act 1 — first SUBSCRIBE with RetainHandling=1.
+	if _, err := sub.Write(buildSubscribeRetainHandling(t, 1, "status/#", 1)); err != nil {
+		t.Fatalf("SUBSCRIBE first: %v", err)
+	}
+	first := readPacket(t, sub)
+	if first.Type != mqtt.PacketPublish {
+		t.Fatalf("first SUBSCRIBE: got %v, want PUBLISH (first-time replay)", first.Type)
+	}
+	if ack := readPacket(t, sub); ack.Type != mqtt.PacketSuback {
+		t.Fatalf("first SUBACK: got %v", ack.Type)
+	}
+
+	// Act 2 — second SUBSCRIBE with same filter + RH=1.
+	if _, err := sub.Write(buildSubscribeRetainHandling(t, 2, "status/#", 1)); err != nil {
+		t.Fatalf("SUBSCRIBE second: %v", err)
+	}
+	// SUBACK first — no retained replay this time.
+	ack2 := readPacket(t, sub)
+	if ack2.Type != mqtt.PacketSuback {
+		t.Fatalf("second: got %v, want SUBACK immediately (no retained replay)", ack2.Type)
+	}
+
+	// Assert — no PUBLISH follows within the deadline.
+	_ = sub.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
+	buf := make([]byte, 1)
+	n, err := sub.Read(buf)
+	if err == nil && n > 0 {
+		t.Errorf("RH=1 on re-subscribe replayed retained; got byte 0x%02x", buf[0])
+	}
+}
