@@ -33,15 +33,16 @@ NATS JetStream is the alternative Holocron is positioned against most directly. 
 | Native stream-processing library | None | Yes (DSL, stateful ops, windows, joins) | **Holocron win** |
 | Source/sink connector framework | None | Yes (`connect/` module + reference connectors) | **Holocron win** |
 | Schema registry | None native | Yes (Confluent-shape HTTP API, broker-backed) | **Holocron win** |
-| KV store layered on the log | Yes | No | **Gap** |
-| Object store layered on the log | Yes | No | **Gap** |
+| KV store layered on the log | Yes | Yes (compacted topic, in-process + network) | Parity |
+| Object store layered on the log | Yes | Yes (chunked across log records, in-process + network) | Parity |
 | Authentication (JWT / NKey / accounts) | Yes | Yes (Ed25519-signed JWT) | Parity |
 | Per-topic authorization (ACLs) | Yes (claims + accounts) | Yes (JWT scope claims) | Parity |
-| Multi-tenancy / account isolation | Yes | No | **Gap** |
-| Mirror / source streams (cross-stream replication) | Yes | No | **Gap** |
+| Multi-tenancy / account isolation | Yes | Yes (account-scoped topics, quotas, caps, retention bytes) | Parity |
+| Mirror / source streams (cross-stream replication) | Yes | Yes (pull + push via `connect` pair, `holocronctl mirror`) | Parity |
+| MQTT 5.0 wire adapter | Yes | Yes (QoS 0/1/2, retained, shared subs, Will + delay, properties, `$SYS/broker/*`) | Parity |
 | Leaf nodes (edge / IoT connectivity) | Yes | No | **Gap** |
 | Cross-region / super-cluster geo-replication | Yes | No | **Gap** |
-| SDKs beyond Go | Many (TS, Python, Rust, Java, .NET, …) | Go only | **Gap** |
+| SDKs beyond Go | Many (TS, Python, Rust, Java, .NET, …) | Go + Python ([`holocron-python`](https://github.com/jedi-knights/holocron-python)) | **Partial — TS next** |
 
 The gaps drive the [Roadmap](roadmap.md). The wins drive the positioning.
 

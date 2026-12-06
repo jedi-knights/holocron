@@ -163,36 +163,58 @@ queue broker. Still native-wire-only.
 **Goal**: any MQTT 5.0 client works against Holocron for pub/sub
 (primary) + shared subscriptions for queue-like semantics (secondary).
 
-**Shipped (slices 1–22)**:
+**Shipped (slices 1–43)** — grouped by compliance surface:
+
+*Transport + handshake*
 - ✅ MQTT 5.0 TCP listener on a configurable port (slice 2, embed/holocrond wiring in slice 6). Default conventional values 1883/8883.
 - ✅ TLS wrapping on the MQTT port (slice 9, `--mqtt-tls-*` daemon flags).
+- ✅ Server-assigned ClientIDs (slice 11).
+- ✅ Keep-alive timeout at 1.5× KeepAlive (slice 12).
+- ✅ CONNECT `UserName`/`Password` auth hook (slice 33); file-backed credentials via `--mqtt-credentials-file` (slice 34).
+
+*Delivery*
 - ✅ Full MQTT 5.0 compliance for QoS 0 + QoS 1 (slices 3, 4). QoS 2 accepted on wire and down-graded to QoS-1 internally per ADR-0002 (slice 8).
 - ✅ QoS-1 inflight state survives disconnect via the session store — `CleanStart=0` reconnect replays DUP=1 (slice 5).
 - ✅ Session takeover: second CONNECT with the same ClientID closes the prior conn (slice 13).
 - ✅ Shared subscriptions `$share/{group}/{filter}` with round-robin fan-out (slice 7).
 - ✅ Retained messages (slices 3, 21, 22 — RetainHandling 0/1/2 all honored).
-- ✅ Will messages with clean/ungraceful disconnect semantics + `Disconnect-With-Will-Message` reason code (slices 10, 16).
-- ✅ Server-assigned ClientIDs (slice 11).
-- ✅ Keep-alive timeout at 1.5× KeepAlive (slice 12).
+- ✅ Will messages with clean/ungraceful disconnect semantics + `Disconnect-With-Will-Message` reason code (slices 10, 16). Will Delay Interval honored with reconnect cancellation per Section 3.1.3.2.2 (slice 25).
+- ✅ `NoLocal` + `RetainAsPublished` subscription options honored at delivery (slice 24).
+- ✅ Session Expiry Interval on DISCONNECT (slice 27).
+
+*Properties*
 - ✅ Topic Alias both directions (slices 14, 15).
 - ✅ Subscription Identifier echo on outbound PUBLISH (slice 17).
+- ✅ Message Expiry Interval: decode, store on the router, decrement on each delivery (slices 28, 32).
+- ✅ Payload Format Indicator pass-through (slice 29).
+- ✅ Response Topic + Correlation Data pass-through for request/reply flows (slice 30).
+- ✅ User Property pass-through on PUBLISH (slice 31).
+
+*Capability advertisement + safety*
 - ✅ CONNACK capability advertisement: Wildcard, Subscription Identifier, Shared Subscription, Maximum Packet Size, Receive Maximum (slices 18, 19, 20).
 - ✅ Maximum Packet Size enforcement + inbound DoS guard (slice 19).
 - ✅ Receive Maximum: concurrent-QoS-2 cap (slice 20).
+- ✅ Server-initiated DISCONNECT with Reason Codes (slice 26).
+
+*Observability (`$SYS/broker/*` per Section 4.7.2)*
+- ✅ `$SYS/broker/version` — broker identity (slice 35).
+- ✅ `$SYS/broker/uptime` — whole seconds since Listen (slice 37).
+- ✅ `$SYS/broker/clients/{connected,total,maximum}` — gauge, monotonic cumulative CONNECTs, peak-concurrent watermark (slices 36, 38, 39).
+- ✅ `$SYS/broker/messages/{received,sent}` — cumulative PUBLISH ingress + egress counters (slices 40, 41).
+- ✅ `$SYS/broker/subscriptions/count` — active subscription records across all conns (slice 42).
+- ✅ `$SYS/broker/retained/count` — current retained-store size via `pubsub.Router.RetainedCount()` (slice 43).
 
 **Still deferred**:
 - ⏳ WebSocket listener (RFC 6455 wrap of the MQTT TCP tier). Browser clients need this; low priority for the native MQTT use case.
 - ⏳ Enhanced authentication via the `AUTH` frame (Section 3.15 / 3.1.2.11.9). The existing JWT/mTLS native-wire path is already reachable from MQTT clients using `UserName`/`Password` CONNECT fields; enhanced auth is a later addition for clients that specifically negotiate it.
-- ⏳ Paho conformance gate in CI. The in-tree test suite shadows the Paho "Required" set and passes `-race` across 20+ scenarios; the external Python gate adds coverage for edge cases the in-tree harness does not generate.
-- ⏳ `NoLocal` + `RetainAsPublished` subscription options. Decoded but not honored at delivery. Needs a `Handler` signature change in `broker/internal/pubsub` to thread publisher identity + retained flag.
-- ⏳ Will Delay Interval honoring. Decoded but publish fires immediately on disconnect.
+- ⏳ Paho conformance gate in CI. The in-tree test suite shadows the Paho "Required" set and passes `-race` across 40+ scenarios; the external Python gate adds coverage for edge cases the in-tree harness does not generate.
 - ⏳ `mosquitto_pub` / `mosquitto_sub` external smoke test in CI.
 
 **Testing gate (current state)**:
-- `go test -race ./broker/internal/mqtt/...` — all slices covered by end-to-end acceptance tests that drive real TCP sockets against `embed.NewMemory().ListenMQTT`.
-- 20+ scenarios covering CONNECT variants, QoS 0/1/2, session takeover, Will delivery, Topic Alias, retained + RetainHandling, keep-alive, max packet size, Receive Maximum.
+- `go test -race ./broker/internal/mqtt/...` — every slice covered by end-to-end acceptance tests that drive real TCP sockets against `embed.NewMemory().ListenMQTT`.
+- 40+ scenarios covering CONNECT variants + auth, QoS 0/1/2, session takeover + expiry, Will delivery + delay, Topic Alias, retained + RetainHandling, PFI + Response Topic + Correlation Data + User Property, Message Expiry decrement, Server-DISCONNECT reason codes, keep-alive, max packet size, Receive Maximum, and every `$SYS/broker/*` retained publish.
 
-**Deliverable (current state)**: Holocron is a drop-in MQTT 5.0 broker for the QoS 0/1/2 + shared-subscription use cases over TCP + TLS. The remaining scope above is additive — a client that stays inside the shipped features works end-to-end today.
+**Deliverable (current state)**: Holocron is a drop-in MQTT 5.0 broker for the QoS 0/1/2 + shared-subscription use cases over TCP + TLS, with full property pass-through, Section 4.7.2 `$SYS/broker/*` observability, and operator-facing auth via `UserName`/`Password` plus a credentials file. The remaining scope above is additive — a client that stays inside the shipped features works end-to-end today.
 
 **Scope out**:
 - STOMP / AMQP. (Milestone 5+.)

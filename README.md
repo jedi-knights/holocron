@@ -54,18 +54,23 @@ What's shipped today:
 
 - Topics, partitions, per-partition strict ordering, replayable consumers
 - Disk-backed segmented log with sparse offset index, atomic recovery, time + size retention
-- Network wire protocol (TCP, length-prefixed binary framing) with full `produce` / `fetch` / `metadata` / `commit` / `create-topic` opcodes
+- Network wire protocol (TCP, length-prefixed binary framing) with full `produce` / `fetch` / `metadata` / `commit` / `create-topic` opcodes; stable [wire v1 contract](docs/wire-v1.md)
 - Consumer groups with range-assignment rebalancing
 - Multi-node clusters with Raft leader election and replication (`--cluster`)
-- TLS — server, optional or required mTLS for clients, mandatory mTLS for inter-node Raft
+- TLS — server, optional or required mTLS for clients, mandatory mTLS for inter-node Raft; cert hot-reload on `SIGHUP`
+- **Auth + ACLs** — Ed25519-signed JWT credentials, scoped per-topic authorization (produce / consume / admin), denylist with SIGHUP reload, `holocronctl auth issue` / `inspect`
+- **Multi-tenancy** — account-scoped topics, per-account produce/fetch quotas, per-account topic + partition caps, per-account on-disk bytes cap
 - Idempotent producer with persistent broker-side dedup
 - Connect-style source/sink connector framework with reference connectors
+- **Mirror streams** — cross-cluster pull + push replication via `connect` pair, `holocronctl mirror start|push|status`, end-to-end TLS + JWT
+- **KV store + Object store** — layered on compacted / chunked topics with the same get/put/watch shape JetStream users expect (in-process + network)
 - Optional schema registry (Confluent-shape HTTP API)
 - Stream-processing DSL with stateful operators, windows, joins
 - `holocronctl` operator CLI with full inspection + management surface, `--json` everywhere
-- MQTT 5.0 wire adapter (`holocrond --mqtt-listen :1883`): QoS 0/1/2, retained messages, shared subscriptions, session takeover, Will messages, topic alias, TLS — compliant client libraries (Paho, mosquitto's clients) connect without translation. See [docs/multimodel/roadmap.md](docs/multimodel/roadmap.md#milestone-4--mqtt-50-wire-adapter) for the slice-by-slice compliance surface.
+- MQTT 5.0 wire adapter (`holocrond --mqtt-listen :1883`): QoS 0/1/2, retained messages, shared subscriptions, session takeover, Will messages (with delay), topic alias, property pass-through, `$SYS/broker/*` observability per Section 4.7.2, TLS, `UserName`/`Password` auth via `--mqtt-credentials-file` — compliant client libraries (Paho, mosquitto's clients, HiveMQ) connect without translation. See [docs/multimodel/roadmap.md](docs/multimodel/roadmap.md#milestone-4--mqtt-50-wire-adapter) for the slice-by-slice compliance surface.
+- Python SDK via the sibling [holocron-python](https://github.com/jedi-knights/holocron-python) repo
 
-For what's coming next (auth, KV/Object store, non-Go SDKs, geo-replication), see the [Roadmap](docs/roadmap.md).
+For what's coming next (TypeScript SDK, leaf nodes, geo-replication, per-partition Raft), see the [Roadmap](docs/roadmap.md).
 
 ## Requirements
 
@@ -137,7 +142,7 @@ func main() {
 
 For producer + consumer connecting over the network, consumer groups, stream processing, TLS, and the bundled `examples/` walkthroughs, see [**Integrating Holocron in Go**](docs/integration-go.md).
 
-For non-Go projects: only Go is supported today; see [**Integrating from non-Go projects**](docs/integration-other-languages.md) for the roadmap and current options.
+For non-Go projects: Python is supported via the sibling [**holocron-python**](https://github.com/jedi-knights/holocron-python) SDK, and MQTT 5.0 clients work out of the box. See [**Integrating from non-Go projects**](docs/integration-other-languages.md) for the full matrix and roadmap.
 
 ## Configuration
 

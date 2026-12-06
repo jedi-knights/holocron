@@ -168,6 +168,6 @@ The reload is atomic — no in-flight handshake observes a half-loaded set. A re
 ## Limitations and roadmap
 
 - **No mTLS-CN-as-Principal mapping** — the design includes `--auth-mtls-cn-mapping` so a verified client cert's CN can serve as the Principal without a separate JWT. Carved out to a smaller follow-on PR.
-- **Per-account quotas not enforced yet.** The `holocron.account` claim is parsed and threaded through the audit log but does not gate any operation in v1. Multi-tenancy (per-account quotas + topic visibility) is the next Wave-1 item after this one.
+- **Per-account quotas and multi-tenancy — shipped.** The `holocron.account` claim now gates topic visibility, name namespacing (`<account>.*`), per-account produce/fetch quotas, per-account topic + partition caps, and per-account on-disk bytes caps. See [`roadmap.md`](roadmap.md#wave-1--production-readiness-shipped) and the `embed.WithAccount*` options.
 - **Single signing key.** Multi-key trust ("accept tokens signed by either the old or new key during rollover") is a planned follow-on. Today, rotating the operator key is a planned restart.
 - **Operator key sits on disk.** A KMS adapter (AWS KMS / Vault Transit) is on the radar — the `Signer` interface is shaped for it — but file-on-disk is the v1 default.
