@@ -2157,17 +2157,26 @@ func DecodePubSubPublishResponse(b []byte) (PubSubPublishResponse, error) {
 // is a poll continuation, not a re-registration. MaxWaitMs holds the
 // response open for up to that many milliseconds collecting matched
 // messages; 0 returns immediately with whatever is already buffered.
-// v12 (extended in M2 slice 4).
+//
+// SessionID, when non-empty, promotes the subscription to QoS 1:
+// the broker attaches the subscription to the named session so the
+// subscription's buffer survives disconnect + reconnect. Reconnecting
+// with the same SessionID + SubscriptionID resumes the same buffer
+// (M3 slice 3). Empty SessionID keeps QoS 0 (ephemeral) semantics.
+//
+// v12 (extended in M2 slice 4 + M3 slice 3).
 type PubSubSubscribeRequest struct {
 	SubscriptionID uint64
 	MaxWaitMs      uint32
 	Filter         string
+	SessionID      string
 }
 
 func (r PubSubSubscribeRequest) Encode() []byte {
 	b := binary.BigEndian.AppendUint64(nil, r.SubscriptionID)
 	b = binary.BigEndian.AppendUint32(b, r.MaxWaitMs)
-	return encodeString(b, r.Filter)
+	b = encodeString(b, r.Filter)
+	return encodeString(b, r.SessionID)
 }
 
 func DecodePubSubSubscribeRequest(b []byte) (PubSubSubscribeRequest, error) {
@@ -2176,11 +2185,21 @@ func DecodePubSubSubscribeRequest(b []byte) (PubSubSubscribeRequest, error) {
 	}
 	id := binary.BigEndian.Uint64(b[:8])
 	wait := binary.BigEndian.Uint32(b[8:12])
-	filter, _, err := decodeString(b[12:])
+	filter, consumed, err := decodeString(b[12:])
 	if err != nil {
 		return PubSubSubscribeRequest{}, fmt.Errorf("proto: PubSubSubscribeRequest filter: %w", err)
 	}
-	return PubSubSubscribeRequest{SubscriptionID: id, MaxWaitMs: wait, Filter: filter}, nil
+	b = b[12+consumed:]
+	// SessionID is a v12-slice-3 addition. Older clients will send
+	// nothing past the filter; treat absence as QoS 0.
+	var sessionID string
+	if len(b) >= 4 {
+		sessionID, _, err = decodeString(b)
+		if err != nil {
+			return PubSubSubscribeRequest{}, fmt.Errorf("proto: PubSubSubscribeRequest session: %w", err)
+		}
+	}
+	return PubSubSubscribeRequest{SubscriptionID: id, MaxWaitMs: wait, Filter: filter, SessionID: sessionID}, nil
 }
 
 // PubSubMessage is one delivered message carried on a PubSubSubscribe
@@ -2230,20 +2249,37 @@ func DecodePubSubSubscribeResponse(b []byte) (PubSubSubscribeResponse, error) {
 	return PubSubSubscribeResponse{Messages: msgs}, nil
 }
 
-// PubSubUnsubscribeRequest cancels a prior Subscribe. v12.
+// PubSubUnsubscribeRequest cancels a prior Subscribe. SessionID
+// mirrors the field on PubSubSubscribeRequest: non-empty cancels a
+// QoS 1 durable subscription keyed by (sessionID, SubscriptionID);
+// empty cancels the per-connection QoS 0 subscription. v12 (SessionID
+// added in M3 slice 3).
 type PubSubUnsubscribeRequest struct {
 	SubscriptionID uint64
+	SessionID      string
 }
 
 func (r PubSubUnsubscribeRequest) Encode() []byte {
-	return binary.BigEndian.AppendUint64(nil, r.SubscriptionID)
+	b := binary.BigEndian.AppendUint64(nil, r.SubscriptionID)
+	return encodeString(b, r.SessionID)
 }
 
 func DecodePubSubUnsubscribeRequest(b []byte) (PubSubUnsubscribeRequest, error) {
 	if len(b) < 8 {
 		return PubSubUnsubscribeRequest{}, errors.New("proto: short PubSubUnsubscribeRequest")
 	}
-	return PubSubUnsubscribeRequest{SubscriptionID: binary.BigEndian.Uint64(b[:8])}, nil
+	req := PubSubUnsubscribeRequest{SubscriptionID: binary.BigEndian.Uint64(b[:8])}
+	b = b[8:]
+	// SessionID is a v12-slice-3 addition. Older clients send
+	// nothing past the ID; treat absence as empty (QoS 0 unsub).
+	if len(b) >= 4 {
+		sid, _, err := decodeString(b)
+		if err != nil {
+			return PubSubUnsubscribeRequest{}, fmt.Errorf("proto: PubSubUnsubscribeRequest session: %w", err)
+		}
+		req.SessionID = sid
+	}
+	return req, nil
 }
 
 // PubSubUnsubscribeResponse is empty on success.
