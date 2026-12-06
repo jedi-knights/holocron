@@ -50,7 +50,7 @@ Record sizes swept: 100 B, 1 KiB, 10 KiB, 100 KiB.
   near-zero allocs; network paths allocate the frame + any
   serialization buffers.
 
-## Snapshot (2026-12-05, Apple M2 Ultra, darwin/arm64)
+## Snapshot (2026-12-06, Apple M2 Ultra, darwin/arm64)
 
 Representative numbers from `make bench` on a developer laptop.
 **Not** a canonical baseline — do not cite these for comparisons.
@@ -66,20 +66,20 @@ BenchmarkProduce_Inproc/1024B-24         164.7 ns/op    6215.78 MB/s
 BenchmarkProduce_Inproc/10240B-24        175.5 ns/op   58348.64 MB/s
 BenchmarkProduce_Inproc/102400B-24       158.7 ns/op  645277.16 MB/s
 
-BenchmarkProduce_Network/100B-24          32579 ns/op       3.07 MB/s
-BenchmarkProduce_Network/1024B-24         35901 ns/op      28.52 MB/s
-BenchmarkProduce_Network/10240B-24        41099 ns/op     249.15 MB/s
-BenchmarkProduce_Network/102400B-24       81785 ns/op    1252.06 MB/s
+BenchmarkProduce_Network/100B-24          25793 ns/op       3.88 MB/s
+BenchmarkProduce_Network/1024B-24         26864 ns/op      38.12 MB/s
+BenchmarkProduce_Network/10240B-24        31197 ns/op     328.23 MB/s
+BenchmarkProduce_Network/102400B-24       58235 ns/op    1758.40 MB/s
 
-BenchmarkProduceBatch_Network/100B-24      73680 ns/op    135.72 MB/s
-BenchmarkProduceBatch_Network/1024B-24    119563 ns/op    856.45 MB/s
-BenchmarkProduceBatch_Network/10240B-24   399639 ns/op   2562.32 MB/s
-BenchmarkProduceBatch_Network/102400B-24 4367197 ns/op   2344.75 MB/s
+BenchmarkProduceBatch_Network/100B-24      57952 ns/op    172.56 MB/s
+BenchmarkProduceBatch_Network/1024B-24     91649 ns/op   1117.31 MB/s
+BenchmarkProduceBatch_Network/10240B-24   316988 ns/op   3230.41 MB/s
+BenchmarkProduceBatch_Network/102400B-24 3470615 ns/op   2950.49 MB/s
 
-BenchmarkProduceLinger_Network/100B-24          342.8 ns/op     291.73 MB/s
-BenchmarkProduceLinger_Network/1024B-24         493.6 ns/op    2074.73 MB/s
-BenchmarkProduceLinger_Network/10240B-24       4253   ns/op    2407.72 MB/s
-BenchmarkProduceLinger_Network/102400B-24     58309   ns/op    1756.16 MB/s
+BenchmarkProduceLinger_Network/100B-24          249.1 ns/op      401.42 MB/s
+BenchmarkProduceLinger_Network/1024B-24         343.6 ns/op     2980.20 MB/s
+BenchmarkProduceLinger_Network/10240B-24       1861   ns/op     5501.93 MB/s
+BenchmarkProduceLinger_Network/102400B-24     18479   ns/op     5541.29 MB/s
 
 BenchmarkFetch_Inproc/100B-24             651.2 ns/op     153.56 MB/s
 BenchmarkFetch_Inproc/1024B-24            654.5 ns/op    1564.47 MB/s
@@ -111,17 +111,17 @@ BenchmarkConsumerGroup_JoinLatency_Network-24    563599 ns/op
 
 **Observations worth noting** (not publishable without replication):
 
-- **Produce single-record sync** is RTT-dominated below 10 KiB — 33 µs
-  per call at 100 B on loopback, growing to 82 µs at 100 KiB where
+- **Produce single-record sync** is RTT-dominated below 10 KiB — 26 µs
+  per call at 100 B on loopback, growing to 58 µs at 100 KiB where
   bytes start to dominate.
 - **Produce batching** (`PublishBatch`, 100 records/call) hits
-  **~2.5 GB/s** at 10 KiB records and holds ~2.3 GB/s at 100 KiB —
+  **~3.2 GB/s** at 10 KiB records and holds ~3.0 GB/s at 100 KiB —
   the throughput ceiling for a single producer on a single
   connection.
 - **Linger-driven produce** (SDK producer's auto-batching path) hits
-  **~2.4 GB/s** at 10 KiB with 5-record in-flight pipelining —
-  near-parity with explicit batch calls while being ergonomic for
-  single-record producers.
+  **~5.5 GB/s** at 10 KiB with 5-record in-flight pipelining —
+  now exceeds explicit batch calls because the zero-copy decode
+  (#102) eliminated the per-record memcpy on the server side.
 - **Fetch batching** scales from 119 MB/s at 100 B records (per-call
   overhead dominates) to **1.6 GB/s at 100 KiB × 100 records** —
   now allocation-proportional after the FetchResponse encode-presize

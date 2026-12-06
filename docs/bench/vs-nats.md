@@ -87,14 +87,14 @@ primitives:
 To keep the comparison honest, we compare **payload throughput
 (MB/s)** rather than per-call latency.
 
-Snapshot 2026-12-05 (post #86 encode pre-size):
+Snapshot 2026-12-06 (post #99 Poll pool + #101 inline server dispatch + #102 zero-copy decode):
 
 | Record size | Holocron (100-rec batch) | NATS (async) | Ratio |
 |---|---:|---:|---:|
-| 100 B   |  141 MB/s   |  34.6 MB/s   | **4.1×** |
-| 1 KiB   |  796 MB/s   | 295.6 MB/s   | **2.7×** |
-| 10 KiB  | 2612 MB/s   | (stalled\*)  | Holocron viable |
-| 100 KiB | 2387 MB/s   | 919.3 MB/s   | **2.6×** |
+| 100 B   |  173 MB/s   |  34.6 MB/s   | **5.0×** |
+| 1 KiB   | 1117 MB/s   | 295.6 MB/s   | **3.8×** |
+| 10 KiB  | 3230 MB/s   | (stalled\*)  | Holocron viable |
+| 100 KiB | 2950 MB/s   | 919.3 MB/s   | **3.2×** |
 
 (\*) NATS's `PublishAsync` default has a 4000-outstanding window;
 with Holocron running faster on this hardware, the comparative
@@ -102,12 +102,14 @@ bench pushes NATS past that window at 10 KiB and the client stalls.
 Tuning the window up would re-enable the measurement but changes
 the comparison semantics (tuned-NATS vs default-Holocron).
 
-Prior snapshot (2026-12-04) had the Holocron side at 69.7 / 498.3
-/ 1354.7 / 1528.1 MB/s. The encode-buffer pre-size change in #86
-removes a `growslice` chain that the per-record encode loop
-walked on every `ProduceBatchRequest.Encode`; the lift is most
-visible at 10 KiB (1.9×) and 100 KiB (1.6×) where the pre-size
-avoids the most grow-and-copy steps.
+Prior snapshot (2026-12-05 post #86) had the Holocron side at
+141 / 796 / 2612 / 2387 MB/s. The three-PR stack that landed
+between (#99 / #101 / #102) added #102's zero-copy `decodeBytes`
+(saves a per-record memcpy on the server-side Produce handler)
+plus #101's inline reader-loop dispatch (saves a goroutine spawn
+per non-long-poll request). The lift is biggest at 1 KiB (1.4×:
+796 → 1117) and 100 KiB (1.24×: 2387 → 2950) where the batch
+decode cost dominated.
 
 ### Synchronous publish — percentile latency
 

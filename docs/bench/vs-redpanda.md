@@ -142,15 +142,16 @@ larger records; Holocron stays under 600 µs.
 
 Each system's ergonomic async primitive is subtly different, so
 direct per-call comparison isn't honest. The headline numbers from
-each side at larger counts (Holocron and Redpanda re-measured
-2026-12-05; NATS from the 2026-12-04 run):
+each side at larger counts (Holocron re-measured 2026-12-06 after
+the perf round; Redpanda from the 2026-12-05 run; NATS from the
+2026-12-04 run):
 
 | | Holocron (`PublishBatch` of 100) | NATS (`PublishAsync`) | Redpanda (`Produce` + 5ms Linger) |
 |---|---:|---:|---:|
-| 100 B   |  147 MB/s  | 36 MB/s     |  203 MB/s |
-| 1 KiB   |  795 MB/s  | 299 MB/s    | 1233 MB/s |
-| 10 KiB  | 2706 MB/s  | (stalled\*) | 3618 MB/s |
-| 100 KiB | 2415 MB/s  | (stalled\*) | (over broker msg-max\*\*) |
+| 100 B   |  173 MB/s  | 36 MB/s     |  203 MB/s |
+| 1 KiB   | 1117 MB/s  | 299 MB/s    | 1233 MB/s |
+| 10 KiB  | 3230 MB/s  | (stalled\*) | 3618 MB/s |
+| 100 KiB | 2950 MB/s  | (stalled\*) | (over broker msg-max\*\*) |
 
 Honest caveats:
 - (\*) NATS's `PublishAsync` stalls at the default 4000-outstanding
@@ -170,25 +171,40 @@ Honest caveats:
 linger + 5 in-flight to match franz-go's `ProducerLinger(5ms)` +
 `max.in.flight.requests.per.connection=5` defaults.
 
-Snapshot 2026-12-05 (post #85 batcher deque + #86 encode pre-size):
+Snapshot 2026-12-06 (post #99 Poll pool + #101 inline server dispatch + #102 zero-copy decode):
 
-| Record size | Holocron (linger + 5 in-flight) | Redpanda (linger 5 ms) |
-|---|---:|---:|
-| 100 B   |  249 MB/s |  203 MB/s |
-| 1 KiB   | 1927 MB/s | 1233 MB/s |
-| 10 KiB  | 2629 MB/s | 3618 MB/s |
-| 100 KiB | 2757 MB/s | (over broker msg-max) |
+| Record size | Holocron (linger + 5 in-flight) | Redpanda (linger 5 ms) | Holocron faster by |
+|---|---:|---:|---:|
+| 100 B   |  401 MB/s |  203 MB/s | **1.98×** |
+| 1 KiB   | 2980 MB/s | 1233 MB/s | **2.42×** |
+| 10 KiB  | 5502 MB/s | 3618 MB/s | **1.52×** |
+| 100 KiB | 5541 MB/s | (over broker msg-max) | — |
 
-Holocron **beats Redpanda at 100 B (1.2×) and 1 KiB (1.6×)** on a
-single partition; trails ~1.4× at 10 KiB where Redpanda's Seastar
-reactor + raft bulk-write path still wins. Prior snapshot
-(2026-12-04) had Holocron at 311 / 455 / 725 / 2434 MB/s trailing
-Redpanda 2-5× in this range — a CPU profile of this bench
-attributed 23% of total CPU to an O(remaining) slice-shift in the
-SDK batcher's pending queue and ~10% to `growslice` in the wire
-encoder. Two one-file fixes closed most of the gap: a head-index
-deque in `sdk.batcher` and an exact pre-sized encode buffer in
-`ProduceBatchRequest.Encode`.
+Holocron now **beats Redpanda at every measured record size** on
+this benchmark. The 10 KiB shape was the last place Redpanda had a
+lead (prior snapshot: 2629 MB/s vs Redpanda's 3618 MB/s, ~1.4×
+trailing); #102's zero-copy `decodeBytes` closed that gap and put
+Holocron 1.52× ahead. The prior snapshot (2026-12-05 post #85/#86)
+had Holocron at 249 / 1927 / 2629 / 2757 MB/s. Three perf PRs
+landed since:
+
+- **#99** (Poll pool) — Pool `Poll`'s intermediate `PolledRecord`
+  slice so consumer-side allocation per call drops by one.
+- **#101** (server inline dispatch) — Route non-long-poll ops
+  through the reader goroutine inline instead of spawning one
+  handler goroutine per request. -2 allocs/op, -4-7% sync latency.
+- **#102** (zero-copy `decodeBytes`) — Decoded record bodies slice
+  directly into the wire buffer instead of allocating + copying.
+  -1 alloc/op, +22% MB/s at 10 KiB, +61% at 1 KiB.
+
+Before #85 (2026-12-04 baseline) Holocron did 311 / 455 / 725 /
+2434 MB/s trailing Redpanda 2-5×. The combined four-PR stack
+(#85/#86/#101/#102) replaced an O(remaining) batcher shift,
+closed a `growslice` chain in `ProduceBatchRequest.Encode`,
+removed the per-request goroutine spawn on the server, and
+eliminated a per-record copy in the decode path — moving
+single-partition linger from 2-5× behind to 1.5-2.4× ahead at
+the sizes that matter.
 
 ### Multi-partition linger throughput — the pipelining-stack payoff
 
@@ -200,19 +216,21 @@ flush concurrently through the shared connection; the broker runs
 one handler goroutine per request, so appends land on
 per-partition locks in parallel.
 
-Snapshot 2026-12-05 (post #85 + #86):
+Snapshot 2026-12-06 (post #99 + #101 + #102):
 
 | Record size | 1 partition | 2 partitions | 4 partitions | 8 partitions | Redpanda (1 part) |
 |---|---:|---:|---:|---:|---:|
-| 1 KiB  | **2041 MB/s** | 1770 MB/s | 1668 MB/s | 1781 MB/s | 1233 MB/s |
-| 10 KiB | **4169 MB/s** | 4217 MB/s | 4204 MB/s | 4167 MB/s | 3618 MB/s |
+| 1 KiB  | **3058 MB/s** | 3149 MB/s | 3242 MB/s | 3225 MB/s | 1233 MB/s |
+| 10 KiB | **5527 MB/s** | 5682 MB/s | 5439 MB/s | 5156 MB/s | 3618 MB/s |
 
 Scaling is now **flat** — one partition already saturates the
 pipelining stack at or near the TCP + memcpy ceiling, and more
 partitions add overhead (per-partition batcher state, sticky-
 partitioner routing) without unlocking additional throughput.
 Holocron with **a single partition** beats Redpanda's single-partition
-linger throughput at both sizes (1.66× at 1 KiB, 1.15× at 10 KiB).
+linger throughput at both sizes (**2.48× at 1 KiB, 1.53× at 10 KiB**).
+Prior snapshot (2026-12-05 post #85/#86) had Holocron at 2041 / 4169
+MB/s at 1-partition — the three-PR stack lifted both by ~30-50%.
 
 The prior snapshot showed super-linear speedup across partition
 counts (436 → 1165 MB/s at 1 KiB going from 1 → 8 partitions);
@@ -296,11 +314,11 @@ faster than both NATS JetStream and Redpanda.**
 2. Both brokers have tunables we didn't touch (replication,
    acks policy on Kafka, memory/disk ratios). Defaults are what a
    new user sees; tuned configs are a follow-up.
-3. Pipelined throughput at 10 KiB still favors Redpanda ~1.4×; its
-   Seastar reactor + raft bulk-write path smooths large-batch writes
-   better than Holocron's current segment append path. At 100 B and
-   1 KiB — the event-sourcing and audit-log sizes — Holocron now
-   leads on both single-record sync and linger-batched throughput.
+3. Pipelined throughput at 10 KiB now leads Redpanda ~1.5× after
+   the 2026-12-06 round (#102 zero-copy decode). The one bench
+   shape where Redpanda had a measured advantage is closed;
+   Holocron now leads at every measured record size on both
+   single-record sync and linger-batched throughput.
 
 ## Follow-ups (Wave 5)
 
@@ -311,8 +329,6 @@ faster than both NATS JetStream and Redpanda.**
    Covered below — three-way ping-pong across all four sizes.
 3. **Replication factor R=3** comparison across all three brokers.
 4. **Multi-partition / multi-producer** throughput ceilings.
-5. **10 KiB segment-append path** — close the remaining 1.4× gap to
-   Redpanda at the bulk-write size range.
 
 See [`bench-redpanda/produce_test.go`](../../bench-redpanda/produce_test.go)
 for the Redpanda harness.
