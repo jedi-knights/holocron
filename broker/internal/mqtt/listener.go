@@ -100,6 +100,13 @@ type Listener struct {
 	// two concurrent CONNECTs cannot race the watermark down.
 	maxConnected atomic.Int64
 
+	// messagesReceived is a monotonic counter of PUBLISH frames
+	// arriving from clients, backing the $SYS/broker/messages/
+	// received observability topic (slice 40). Incremented at
+	// the state-machine dispatch site before decode so operators
+	// see ingress rate independent of validity.
+	messagesReceived atomic.Int64
+
 	// startedAt is the wall-clock timestamp Listen bound a socket,
 	// used by the $SYS/broker/uptime observability topic (slice 37)
 	// to publish elapsed seconds on each sysStatsLoop tick. Zero
@@ -298,6 +305,18 @@ func (l *Listener) publishMaxConnected() {
 	_, _ = l.router.PublishRetained(sysClientsMaximumTopic, []byte(strconv.FormatInt(n, 10)))
 }
 
+// publishMessagesReceived re-publishes $SYS/broker/messages/received
+// with the cumulative ingress PUBLISH count as a retained ASCII-
+// decimal payload. Tick-only — the hot path only bumps the counter
+// so a high PUBLISH rate does not fan out stats-publishes.
+func (l *Listener) publishMessagesReceived() {
+	if l.router == nil {
+		return
+	}
+	n := l.messagesReceived.Load()
+	_, _ = l.router.PublishRetained(sysMessagesReceivedTopic, []byte(strconv.FormatInt(n, 10)))
+}
+
 // publishUptime re-publishes $SYS/broker/uptime with elapsed
 // whole seconds since Listen as a retained ASCII decimal payload.
 // Safe to call from any goroutine; routes through the router when
@@ -324,6 +343,7 @@ func (l *Listener) sysStatsLoop() {
 	l.publishConnectedCount()
 	l.publishTotalConnects()
 	l.publishMaxConnected()
+	l.publishMessagesReceived()
 	l.publishUptime()
 	t := time.NewTicker(sysStatsTickInterval)
 	defer t.Stop()
@@ -335,6 +355,7 @@ func (l *Listener) sysStatsLoop() {
 			l.publishConnectedCount()
 			l.publishTotalConnects()
 			l.publishMaxConnected()
+			l.publishMessagesReceived()
 			l.publishUptime()
 		}
 	}
@@ -521,6 +542,12 @@ const sysClientsTotalTopic = "$SYS/broker/clients/total"
 // clients/connected for sizing capacity against observed peaks.
 const sysClientsMaximumTopic = "$SYS/broker/clients/maximum"
 
+// sysMessagesReceivedTopic carries the cumulative count of PUBLISH
+// frames arriving from clients since the broker started (slice
+// 40). Monotonic — operator-facing throughput signal. Delta
+// across a tick window is the ingress rate.
+const sysMessagesReceivedTopic = "$SYS/broker/messages/received"
+
 // sysStatsTickInterval is how often the listener republishes the
 // $SYS stats topics (clients/connected, uptime). mosquitto's
 // default is 10 s and matches operator expectations; a smaller
@@ -542,6 +569,10 @@ func SysClientsTotalTopic() string { return sysClientsTotalTopic }
 // SysClientsMaximumTopic returns the topic the broker publishes
 // its peak-concurrent-clients watermark on.
 func SysClientsMaximumTopic() string { return sysClientsMaximumTopic }
+
+// SysMessagesReceivedTopic returns the topic the broker publishes
+// its cumulative PUBLISH-received counter on.
+func SysMessagesReceivedTopic() string { return sysMessagesReceivedTopic }
 
 // BrokerVersionString is the value emitted at $SYS/broker/version.
 // Exported so deployment-level code can override at link time if
@@ -787,6 +818,11 @@ func (l *Listener) handleConn(conn net.Conn) {
 				return
 			}
 		case PacketPublish:
+			// Observability (slice 40): count ingress PUBLISH frames
+			// before decode. mosquitto's $SYS/broker/messages/received
+			// measures "PUBLISH arrived" rate, independent of whether
+			// the frame validates.
+			l.messagesReceived.Add(1)
 			if err := l.handlePublish(state, f.Flags, f.Body); err != nil {
 				_ = state.send(EncodeDisconnect(reasonOf(err), err.Error()))
 				return
