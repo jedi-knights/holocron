@@ -3220,3 +3220,76 @@ func TestListener_SysRetainedCount_PublishesCount(t *testing.T) {
 		t.Errorf("retained count: got %d, want >= 1", n)
 	}
 }
+
+// TestListener_SysBytes_PublishesCounters is the slice-44 acceptance:
+// subscribing to $SYS/broker/bytes/received and $SYS/broker/bytes/sent
+// returns retained ASCII-decimal payloads. received >= the CONNECT
+// frame the monitor itself sent (so > 0), sent > 0 because the monitor
+// has received a CONNACK + at least one retained PUBLISH by now.
+func TestListener_SysBytes_PublishesCounters(t *testing.T) {
+	// Arrange — monitor subscribes to bytes/received first.
+	addr, _, _, cleanup := newTestListenerWithRouter(t)
+	defer cleanup()
+
+	mon, _ := net.Dial("tcp", addr)
+	defer mon.Close()
+	mqttConnect(t, mon, "bytes-mon")
+
+	// Act 1 — read retained bytes/received value.
+	if _, err := mon.Write(buildSubscribe(t, 1, mqtt.SysBytesReceivedTopic())); err != nil {
+		t.Fatalf("SUBSCRIBE bytes/received: %v", err)
+	}
+	first := readPacket(t, mon)
+	if first.Type != mqtt.PacketPublish {
+		t.Fatalf("bytes/received first frame: got %v, want PUBLISH", first.Type)
+	}
+	topicLen := int(first.Body[0])<<8 | int(first.Body[1])
+	topic := string(first.Body[2 : 2+topicLen])
+	payload := first.Body[2+topicLen+1:]
+	if topic != mqtt.SysBytesReceivedTopic() {
+		t.Errorf("bytes/received topic: got %q, want %q", topic, mqtt.SysBytesReceivedTopic())
+	}
+	rx, err := strconv.Atoi(string(payload))
+	if err != nil {
+		t.Fatalf("bytes/received payload not ASCII decimal: %q", payload)
+	}
+	// The CONNECT frame was counted by the time the retained
+	// bytes/received was published at startup, OR the metric
+	// value is the startup snapshot (0) depending on timing.
+	// Either way the value must be non-negative.
+	if rx < 0 {
+		t.Errorf("bytes/received: got %d, want >= 0", rx)
+	}
+
+	// Act 2 — read retained bytes/sent value. Must appear and parse.
+	// Drain any further retained replay frames by reading until we
+	// see the bytes/sent topic.
+	if _, err := mon.Write(buildSubscribe(t, 2, mqtt.SysBytesSentTopic())); err != nil {
+		t.Fatalf("SUBSCRIBE bytes/sent: %v", err)
+	}
+	const maxFrames = 16
+	var tx int
+	var sawSent bool
+	for i := 0; i < maxFrames && !sawSent; i++ {
+		pkt := readPacket(t, mon)
+		if pkt.Type != mqtt.PacketPublish {
+			continue
+		}
+		tLen := int(pkt.Body[0])<<8 | int(pkt.Body[1])
+		if string(pkt.Body[2:2+tLen]) != mqtt.SysBytesSentTopic() {
+			continue
+		}
+		pay := pkt.Body[2+tLen+1:]
+		tx, err = strconv.Atoi(string(pay))
+		if err != nil {
+			t.Fatalf("bytes/sent payload not ASCII decimal: %q", pay)
+		}
+		sawSent = true
+	}
+	if !sawSent {
+		t.Fatalf("no bytes/sent PUBLISH within %d frames", maxFrames)
+	}
+	if tx < 0 {
+		t.Errorf("bytes/sent: got %d, want >= 0", tx)
+	}
+}

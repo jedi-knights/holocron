@@ -123,6 +123,18 @@ type Listener struct {
 	// filter is net-zero.
 	subscriptionCount atomic.Int64
 
+	// bytesReceived / bytesSent are the byte-level counterparts
+	// to messages/{received,sent}, backing $SYS/broker/bytes/*
+	// (slice 44). Counts every MQTT packet's on-wire bytes
+	// (fixed header + variable header + payload), so a reader's
+	// delta across a tick window is the total MQTT ingress /
+	// egress rate, not just PUBLISH payload. bytesReceived is
+	// bumped per-frame in handleConn's read loop; bytesSent is
+	// bumped inside connState.send so every write site
+	// participates without threading.
+	bytesReceived atomic.Int64
+	bytesSent     atomic.Int64
+
 	// startedAt is the wall-clock timestamp Listen bound a socket,
 	// used by the $SYS/broker/uptime observability topic (slice 37)
 	// to publish elapsed seconds on each sysStatsLoop tick. Zero
@@ -372,6 +384,29 @@ func (l *Listener) publishRetainedCount() {
 	_, _ = l.router.PublishRetained(sysRetainedCountTopic, []byte(strconv.FormatInt(int64(n), 10)))
 }
 
+// publishBytesReceived re-publishes $SYS/broker/bytes/received with
+// the cumulative on-wire ingress byte count as a retained ASCII-
+// decimal payload. Tick-only — the read loop only bumps the
+// counter so a high packet rate does not fan out stats-publishes.
+func (l *Listener) publishBytesReceived() {
+	if l.router == nil {
+		return
+	}
+	n := l.bytesReceived.Load()
+	_, _ = l.router.PublishRetained(sysBytesReceivedTopic, []byte(strconv.FormatInt(n, 10)))
+}
+
+// publishBytesSent re-publishes $SYS/broker/bytes/sent with the
+// cumulative on-wire egress byte count as a retained ASCII-decimal
+// payload. Tick-only, same reasoning as publishBytesReceived.
+func (l *Listener) publishBytesSent() {
+	if l.router == nil {
+		return
+	}
+	n := l.bytesSent.Load()
+	_, _ = l.router.PublishRetained(sysBytesSentTopic, []byte(strconv.FormatInt(n, 10)))
+}
+
 // publishUptime re-publishes $SYS/broker/uptime with elapsed
 // whole seconds since Listen as a retained ASCII decimal payload.
 // Safe to call from any goroutine; routes through the router when
@@ -400,6 +435,8 @@ func (l *Listener) sysStatsLoop() {
 	l.publishMaxConnected()
 	l.publishMessagesReceived()
 	l.publishMessagesSent()
+	l.publishBytesReceived()
+	l.publishBytesSent()
 	l.publishSubscriptionCount()
 	l.publishRetainedCount()
 	l.publishUptime()
@@ -415,6 +452,8 @@ func (l *Listener) sysStatsLoop() {
 			l.publishMaxConnected()
 			l.publishMessagesReceived()
 			l.publishMessagesSent()
+			l.publishBytesReceived()
+			l.publishBytesSent()
 			l.publishSubscriptionCount()
 			l.publishRetainedCount()
 			l.publishUptime()
@@ -505,6 +544,13 @@ type connState struct {
 	subsMu     sync.Mutex
 	clientID   string
 	cleanStart bool
+
+	// bytesSentCounter points at the Listener's bytesSent atomic
+	// so every write site (there are 15+ state.send call sites
+	// across handleConn and its helpers) participates in the
+	// $SYS/broker/bytes/sent metric without plumbing a Listener
+	// reference through every method. Nil-safe inside send.
+	bytesSentCounter *atomic.Int64
 
 	// Will message state (slice 10). Populated during handshake
 	// from the CONNECT frame; publishWill on teardown fires it
@@ -626,6 +672,16 @@ const sysSubscriptionsCountTopic = "$SYS/broker/subscriptions/count"
 // retained topics the broker itself emits — mosquitto parity.
 const sysRetainedCountTopic = "$SYS/broker/retained/count"
 
+// sysBytesReceivedTopic and sysBytesSentTopic carry the cumulative
+// on-wire byte counters across every MQTT packet type (not just
+// PUBLISH), backing the $SYS/broker/bytes/* observability topics
+// (slice 44). Delta across a tick window is the ingress / egress
+// bandwidth. Counts fixed header + remaining-length bytes + payload.
+const (
+	sysBytesReceivedTopic = "$SYS/broker/bytes/received"
+	sysBytesSentTopic     = "$SYS/broker/bytes/sent"
+)
+
 // sysStatsTickInterval is how often the listener republishes the
 // $SYS stats topics (clients/connected, uptime). mosquitto's
 // default is 10 s and matches operator expectations; a smaller
@@ -664,16 +720,48 @@ func SysSubscriptionsCountTopic() string { return sysSubscriptionsCountTopic }
 // its retained-messages count on.
 func SysRetainedCountTopic() string { return sysRetainedCountTopic }
 
+// SysBytesReceivedTopic returns the topic the broker publishes
+// its cumulative on-wire ingress-byte counter on.
+func SysBytesReceivedTopic() string { return sysBytesReceivedTopic }
+
+// SysBytesSentTopic returns the topic the broker publishes its
+// cumulative on-wire egress-byte counter on.
+func SysBytesSentTopic() string { return sysBytesSentTopic }
+
 // BrokerVersionString is the value emitted at $SYS/broker/version.
 // Exported so deployment-level code can override at link time if
 // needed; defaults to "holocron" so a basic smoke test does not
 // need to track release numbers.
 var BrokerVersionString = "holocron"
 
+// varintSize returns the number of bytes the MQTT Variable Byte
+// Integer encoding uses for n per Section 1.5.5. Used by the
+// $SYS/broker/bytes/received counter to compute a frame's on-wire
+// size as `1 + varintSize(len(Body)) + len(Body)`.
+func varintSize(n int) int {
+	switch {
+	case n < 128:
+		return 1
+	case n < 16384:
+		return 2
+	case n < 2097152:
+		return 3
+	default:
+		return 4
+	}
+}
+
 func (c *connState) send(b []byte) error {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
-	_, err := c.conn.Write(b)
+	n, err := c.conn.Write(b)
+	// Observability (slice 44): count bytes actually written, so
+	// a short write on error shows up as "n bytes went out"
+	// rather than "the whole frame counted." Nil-safe for direct-
+	// wired listeners (no router, no stats loop).
+	if n > 0 && c.bytesSentCounter != nil {
+		c.bytesSentCounter.Add(int64(n))
+	}
 	return err
 }
 
@@ -779,6 +867,7 @@ func (l *Listener) handleConn(conn net.Conn) {
 	}
 	state := &connState{
 		conn:                conn,
+		bytesSentCounter:    &l.bytesSent,
 		subs:                make(map[string]*pubsub.Subscription),
 		subQoS:              make(map[string]uint8),
 		outboundInflight:    make(map[uint16]pendingDelivery),
@@ -881,6 +970,11 @@ func (l *Listener) handleConn(conn net.Conn) {
 			}
 			return
 		}
+		// Observability (slice 44): count ingress bytes for
+		// $SYS/broker/bytes/received. Fixed header is 1 byte +
+		// the varint-encoded remaining length (varintSize); Body
+		// carries the remaining-length bytes exactly.
+		l.bytesReceived.Add(int64(1 + varintSize(len(f.Body)) + len(f.Body)))
 		switch f.Type {
 		case PacketDisconnect:
 			// Section 3.14.4: a clean DISCONNECT suppresses the
@@ -1500,6 +1594,10 @@ func (l *Listener) doHandshake(conn net.Conn, r *bufio.Reader) (handshakeResult,
 	if err != nil {
 		return handshakeResult{}, false
 	}
+	// Observability (slice 44): count the CONNECT frame's on-wire
+	// size against bytes/received. Fixed header is 1 byte plus the
+	// varint-encoded remaining length; Body holds the remainder.
+	l.bytesReceived.Add(int64(1 + varintSize(len(f.Body)) + len(f.Body)))
 	if f.Type != PacketConnect {
 		return handshakeResult{}, false
 	}
