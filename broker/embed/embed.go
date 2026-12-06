@@ -34,13 +34,34 @@ import (
 	"github.com/jedi-knights/holocron/sdk"
 )
 
+// MQTTOption configures a ListenMQTT call.
+type MQTTOption func(*mqttOpts)
+
+type mqttOpts struct {
+	tlsConfig *tls.Config
+}
+
+// WithMQTTTLS wraps the MQTT listener in TLS using the supplied
+// config. Mirror of WithTLS for the native wire — operators can
+// reuse the same *tls.Config across both listeners or hold a
+// separate cert chain for the MQTT port.
+func WithMQTTTLS(cfg *tls.Config) MQTTOption {
+	return func(o *mqttOpts) { o.tlsConfig = cfg }
+}
+
 // ListenMQTT starts an MQTT 5.0 TCP listener on addr. Clients that
 // speak MQTT 5.0 can connect, authenticate with a Client ID, and
 // publish / subscribe through the same pubsub.Router the native
 // wire uses (ADR-0004: one namespace across wire adapters). The
 // listener runs until Close; returns the bound address so a caller
 // that passed "127.0.0.1:0" can discover the chosen port.
-func (b *Broker) ListenMQTT(addr string) (string, error) {
+//
+// Options: WithMQTTTLS(cfg) wraps the listener in TLS.
+func (b *Broker) ListenMQTT(addr string, opts ...MQTTOption) (string, error) {
+	cfg := mqttOpts{}
+	for _, o := range opts {
+		o(&cfg)
+	}
 	b.mu.Lock()
 	if b.closed {
 		b.mu.Unlock()
@@ -54,7 +75,11 @@ func (b *Broker) ListenMQTT(addr string) (string, error) {
 	l.SetRouter(b.pubsub)
 	b.mqttListener = l
 	b.mu.Unlock()
-	a, err := l.Listen(addr)
+	var listenOpts []mqtt.ListenOption
+	if cfg.tlsConfig != nil {
+		listenOpts = append(listenOpts, mqtt.WithTLS(cfg.tlsConfig))
+	}
+	a, err := l.Listen(addr, listenOpts...)
 	if err != nil {
 		b.mu.Lock()
 		b.mqttListener = nil

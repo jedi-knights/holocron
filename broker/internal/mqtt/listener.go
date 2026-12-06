@@ -3,6 +3,7 @@ package mqtt
 import (
 	"bufio"
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -13,6 +14,21 @@ import (
 	"github.com/jedi-knights/holocron/broker/internal/pubsub"
 	"github.com/jedi-knights/holocron/broker/internal/session"
 )
+
+// ListenOption configures a Listener.Listen call.
+type ListenOption func(*listenOpts)
+
+type listenOpts struct {
+	tlsConfig *tls.Config
+}
+
+// WithTLS wraps the listener in TLS using the supplied config. A nil
+// cfg is a no-op. Mirrors the native wire's server.WithTLS so the
+// same *tls.Config built for the native listener can serve MQTT on
+// a different port (conventional 8883 / 1883+1).
+func WithTLS(cfg *tls.Config) ListenOption {
+	return func(o *listenOpts) { o.tlsConfig = cfg }
+}
 
 // Listener is the MQTT 5.0 TCP front door. It accepts connections,
 // enforces the CONNECT → CONNACK handshake, and dispatches PUBLISH /
@@ -73,13 +89,27 @@ func NewListener(sessions *session.Store) *Listener {
 // actual listening net.Addr so tests can pick :0 and observe the
 // allocated port. Safe to call once per Listener; subsequent calls
 // error.
-func (l *Listener) Listen(addr string) (net.Addr, error) {
+//
+// Options: WithTLS(cfg) wraps the listener in TLS with cfg.
+func (l *Listener) Listen(addr string, opts ...ListenOption) (net.Addr, error) {
+	cfg := listenOpts{}
+	for _, o := range opts {
+		o(&cfg)
+	}
 	l.mu.Lock()
 	if l.listener != nil {
 		l.mu.Unlock()
 		return nil, errors.New("mqtt: listener already started")
 	}
-	nl, err := net.Listen("tcp", addr)
+	var (
+		nl  net.Listener
+		err error
+	)
+	if cfg.tlsConfig != nil {
+		nl, err = tls.Listen("tcp", addr, cfg.tlsConfig)
+	} else {
+		nl, err = net.Listen("tcp", addr)
+	}
 	if err != nil {
 		l.mu.Unlock()
 		return nil, fmt.Errorf("mqtt: listen %s: %w", addr, err)
