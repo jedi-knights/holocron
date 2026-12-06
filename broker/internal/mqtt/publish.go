@@ -2,9 +2,8 @@ package mqtt
 
 import "fmt"
 
-// Publish carries every field of an MQTT 5.0 PUBLISH packet
-// (Section 3.3). Slice 3 handles QoS 0 only; later slices extend
-// Properties (payload format, correlation data, topic alias, etc.).
+// Publish carries every level of an MQTT 5.0 PUBLISH packet
+// (Section 3.3).
 type Publish struct {
 	// Fixed-header flags (Section 3.3.1).
 	DUP    bool
@@ -16,6 +15,14 @@ type Publish struct {
 	// PacketIdentifier is only valid when QoS > 0 (Section
 	// 3.3.2.2). The encode/decode pair enforces that.
 	PacketIdentifier uint16
+
+	// TopicAlias (Section 3.3.2.3.4) is a client-to-server
+	// bandwidth optimization: a non-zero alias refers back to a
+	// topic name previously registered with the same alias on
+	// this connection. The listener's handlePublish resolves /
+	// registers aliases; the decoder just surfaces the property.
+	// Nil means the publish does not carry a Topic Alias.
+	TopicAlias *uint16
 
 	// Payload (Section 3.3.3) — raw bytes, caller-owned.
 	Payload []byte
@@ -90,9 +97,98 @@ func DecodePublish(flags byte, b []byte) (Publish, error) {
 	if uint32(len(b)) < propLen {
 		return Publish{}, fmt.Errorf("%w: properties body short", ErrMalformedPacket)
 	}
-	// Slice 3 does not materialise any publish-side property; the
-	// decoder walks past the block to keep the alignment correct.
+	propBody := b[:propLen]
 	b = b[propLen:]
+	// Walk the property block for the subset we materialise.
+	// Other identifiers are consumed-and-discarded so alignment
+	// holds for Payload. The MQTT 5.0 spec permits every property
+	// here (Payload Format Indicator, Content Type, Response
+	// Topic, Correlation Data, User Property, Subscription
+	// Identifier, Message Expiry Interval, Topic Alias) — slice 14
+	// surfaces Topic Alias; others get a byte-counted skip.
+	for len(propBody) > 0 {
+		pid, pn, err := decodeVarint(propBody)
+		if err != nil {
+			return Publish{}, fmt.Errorf("%w: publish property id: %v", ErrMalformedPacket, err)
+		}
+		propBody = propBody[pn:]
+		skipped, err := skipPublishProperty(byte(pid), &propBody, &p)
+		if err != nil {
+			return Publish{}, err
+		}
+		_ = skipped
+	}
 	p.Payload = append([]byte(nil), b...)
 	return p, nil
+}
+
+// skipPublishProperty consumes one typed property from *body.
+// Materialises Topic Alias (0x23) on p; all other properties are
+// length-skipped so the Payload offset stays correct. Returns the
+// number of bytes consumed from *body (updated in place) and an
+// error on malformed length-prefixed strings/binary/varints.
+func skipPublishProperty(id byte, body *[]byte, p *Publish) (int, error) {
+	switch id {
+	case 0x23: // Topic Alias — uint16
+		v, n, err := decodeUint16(*body)
+		if err != nil {
+			return 0, fmt.Errorf("%w: topic alias: %v", ErrMalformedPacket, err)
+		}
+		p.TopicAlias = &v
+		*body = (*body)[n:]
+		return n, nil
+	case 0x01, 0x17, 0x19, 0x24, 0x25, 0x28, 0x29, 0x2A: // single-byte props
+		if len(*body) < 1 {
+			return 0, fmt.Errorf("%w: short byte property 0x%02x", ErrMalformedPacket, id)
+		}
+		*body = (*body)[1:]
+		return 1, nil
+	case 0x02, 0x11: // uint32: Message Expiry Interval, Session Expiry Interval
+		if len(*body) < 4 {
+			return 0, fmt.Errorf("%w: short uint32 property 0x%02x", ErrMalformedPacket, id)
+		}
+		*body = (*body)[4:]
+		return 4, nil
+	case 0x13, 0x21, 0x22: // uint16: Server Keep Alive, Receive Maximum, Topic Alias Maximum
+		if len(*body) < 2 {
+			return 0, fmt.Errorf("%w: short uint16 property 0x%02x", ErrMalformedPacket, id)
+		}
+		*body = (*body)[2:]
+		return 2, nil
+	case 0x03, 0x08, 0x12, 0x15, 0x1A, 0x1C, 0x1F: // UTF-8 string props
+		_, n, err := decodeUTF8(*body)
+		if err != nil {
+			return 0, fmt.Errorf("%w: string property 0x%02x: %v", ErrMalformedPacket, id, err)
+		}
+		*body = (*body)[n:]
+		return n, nil
+	case 0x09, 0x16: // Binary Data props: Correlation Data, Authentication Data
+		_, n, err := decodeBinary(*body)
+		if err != nil {
+			return 0, fmt.Errorf("%w: binary property 0x%02x: %v", ErrMalformedPacket, id, err)
+		}
+		*body = (*body)[n:]
+		return n, nil
+	case 0x26: // User Property — UTF-8 pair
+		_, n, err := decodeUTF8(*body)
+		if err != nil {
+			return 0, fmt.Errorf("%w: user property key: %v", ErrMalformedPacket, err)
+		}
+		*body = (*body)[n:]
+		_, m, err := decodeUTF8(*body)
+		if err != nil {
+			return 0, fmt.Errorf("%w: user property value: %v", ErrMalformedPacket, err)
+		}
+		*body = (*body)[m:]
+		return n + m, nil
+	case 0x0B: // Subscription Identifier — Variable Byte Integer
+		_, n, err := decodeVarint(*body)
+		if err != nil {
+			return 0, fmt.Errorf("%w: subscription id: %v", ErrMalformedPacket, err)
+		}
+		*body = (*body)[n:]
+		return n, nil
+	default:
+		return 0, fmt.Errorf("%w: unknown publish property 0x%02x", ErrMalformedPacket, id)
+	}
 }

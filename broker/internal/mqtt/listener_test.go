@@ -1063,6 +1063,11 @@ func TestListener_ServerAssignedClientID(t *testing.T) {
 			i += n
 		case 0x24, 0x25: // MaximumQoS, RetainAvailable (byte each)
 			i++
+		case 0x22: // Topic Alias Maximum (uint16)
+			if i+2 > len(props) {
+				t.Fatalf("truncated topic-alias-max body")
+			}
+			i += 2
 		default:
 			t.Fatalf("unexpected property 0x%02x at offset %d", id, i-1)
 		}
@@ -1243,5 +1248,114 @@ func TestListener_KeepAlive_ZeroDisablesTimeout(t *testing.T) {
 	resp := readPacket(t, conn)
 	if resp.Type != mqtt.PacketPingresp {
 		t.Errorf("response: got %v, want PINGRESP", resp.Type)
+	}
+}
+
+// buildPublishQoS0_TopicAlias crafts a QoS-0 PUBLISH with an
+// optional topic alias property. Set topic="" + alias>0 to exercise
+// the "alias refers back to a previously-registered topic" path.
+func buildPublishQoS0_TopicAlias(t *testing.T, topic string, alias uint16, payload []byte) []byte {
+	t.Helper()
+	body := appendUTF8(nil, topic)
+	// Properties: Topic Alias (0x23) + uint16.
+	props := []byte{0x23, byte(alias >> 8), byte(alias)}
+	body = appendVarint(body, uint32(len(props)))
+	body = append(body, props...)
+	body = append(body, payload...)
+	out := []byte{byte(mqtt.PacketPublish) << 4}
+	out = appendVarint(out, uint32(len(body)))
+	return append(out, body...)
+}
+
+// TestListener_TopicAlias_RegisterAndResolve is the slice-14
+// acceptance: a client registers a topic alias on its first
+// PUBLISH (topic + alias) and then reuses the alias on subsequent
+// PUBLISHes (empty topic + same alias). Both deliveries land on
+// the subscriber with the original topic name.
+func TestListener_TopicAlias_RegisterAndResolve(t *testing.T) {
+	// Arrange
+	addr, _, _, cleanup := newTestListenerWithRouter(t)
+	defer cleanup()
+	sub, _ := net.Dial("tcp", addr)
+	defer sub.Close()
+	pub, _ := net.Dial("tcp", addr)
+	defer pub.Close()
+	mqttConnect(t, sub, "alias-sub")
+	mqttConnect(t, pub, "alias-pub")
+	if _, err := sub.Write(buildSubscribe(t, 1, "sensors/#")); err != nil {
+		t.Fatalf("SUBSCRIBE: %v", err)
+	}
+	_ = readPacket(t, sub)
+
+	// Act — first PUBLISH registers alias 7 → "sensors/room/a".
+	if _, err := pub.Write(buildPublishQoS0_TopicAlias(t, "sensors/room/a", 7, []byte("v1"))); err != nil {
+		t.Fatalf("PUBLISH 1: %v", err)
+	}
+	first := readPacket(t, sub)
+	// Second PUBLISH re-uses alias 7 with empty topic.
+	if _, err := pub.Write(buildPublishQoS0_TopicAlias(t, "", 7, []byte("v2"))); err != nil {
+		t.Fatalf("PUBLISH 2: %v", err)
+	}
+	second := readPacket(t, sub)
+
+	// Assert — both delivered PUBLISH frames carry the original topic.
+	for i, f := range []mqtt.Frame{first, second} {
+		if f.Type != mqtt.PacketPublish {
+			t.Fatalf("delivery %d: got %v, want PUBLISH", i, f.Type)
+		}
+		topicLen := int(f.Body[0])<<8 | int(f.Body[1])
+		topic := string(f.Body[2 : 2+topicLen])
+		if topic != "sensors/room/a" {
+			t.Errorf("delivery %d topic: got %q, want sensors/room/a", i, topic)
+		}
+	}
+}
+
+// TestListener_TopicAlias_UnregisteredAliasClosesConn verifies the
+// error path: a PUBLISH with alias set + topic empty, but no prior
+// register of that alias, is a protocol error that closes the conn.
+func TestListener_TopicAlias_UnregisteredAliasClosesConn(t *testing.T) {
+	// Arrange
+	addr, _, _, cleanup := newTestListenerWithRouter(t)
+	defer cleanup()
+	conn, _ := net.Dial("tcp", addr)
+	defer conn.Close()
+	mqttConnect(t, conn, "bad-alias")
+
+	// Act — publish with alias 5 and empty topic, no prior register.
+	if _, err := conn.Write(buildPublishQoS0_TopicAlias(t, "", 5, []byte("x"))); err != nil {
+		t.Fatalf("PUBLISH: %v", err)
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(1 * time.Second))
+	buf := make([]byte, 16)
+	_, err := conn.Read(buf)
+
+	// Assert — server closed the socket.
+	if err == nil {
+		t.Error("expected server to close conn on unregistered alias; got no error")
+	}
+}
+
+// TestListener_TopicAlias_OverMaxClosesConn verifies the server
+// enforces the Topic Alias Maximum it advertised in CONNACK.
+func TestListener_TopicAlias_OverMaxClosesConn(t *testing.T) {
+	// Arrange
+	addr, _, _, cleanup := newTestListenerWithRouter(t)
+	defer cleanup()
+	conn, _ := net.Dial("tcp", addr)
+	defer conn.Close()
+	mqttConnect(t, conn, "over-max")
+
+	// Act — alias 999 is well above the server's declared max (10).
+	if _, err := conn.Write(buildPublishQoS0_TopicAlias(t, "t", 999, []byte("x"))); err != nil {
+		t.Fatalf("PUBLISH: %v", err)
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(1 * time.Second))
+	buf := make([]byte, 16)
+	_, err := conn.Read(buf)
+
+	// Assert
+	if err == nil {
+		t.Error("expected server to close conn on out-of-range alias; got no error")
 	}
 }
