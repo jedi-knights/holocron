@@ -923,6 +923,18 @@ type pendingCall struct {
 	result chan responseResult
 }
 
+// pendingCallPool recycles pendingCall + its result channel so the
+// synchronous-RPC hot path (Publish, Fetch, Commit, etc.) does not
+// pay for a chan allocation per call. Safe because by the time a call
+// returns, its pendingCall is already removed from connection.pending
+// — the reader cannot deliver to a pooled entry that another caller
+// has checked back out.
+var pendingCallPool = sync.Pool{
+	New: func() any {
+		return &pendingCall{result: make(chan responseResult, 1)}
+	},
+}
+
 // responseResult is what the reader delivers per pending call.
 type responseResult struct {
 	body []byte
@@ -1029,7 +1041,8 @@ func (c *connection) call(op proto.OpCode, payload []byte) ([]byte, error) {
 	if p := c.readerErr.Load(); p != nil {
 		return nil, *p
 	}
-	call := &pendingCall{op: op, result: make(chan responseResult, 1)}
+	call := pendingCallPool.Get().(*pendingCall)
+	call.op = op
 
 	c.writeMu.Lock()
 	c.nextReqID++
@@ -1052,10 +1065,15 @@ func (c *connection) call(op proto.OpCode, payload []byte) ([]byte, error) {
 		c.pendingMu.Lock()
 		delete(c.pending, reqID)
 		c.pendingMu.Unlock()
+		// Error path: the reader may have already taken ownership of
+		// this reqID before our delete, in which case it will deliver
+		// to call.result after we return. Letting the call be GC'd
+		// avoids a race where a pooled entry receives a stale value.
 		return nil, err
 	}
 
 	res := <-call.result
+	pendingCallPool.Put(call)
 	return res.body, res.err
 }
 
