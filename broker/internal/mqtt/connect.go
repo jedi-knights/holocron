@@ -75,11 +75,15 @@ type Connect struct {
 	// WillTopic + WillPayload are the message the broker publishes
 	// when the client disconnects ungracefully (socket drop, keep-
 	// alive expired). A clean DISCONNECT drops the Will. Will
-	// Properties — Will Delay Interval, Message Expiry Interval,
-	// etc. — are decoded to keep decoder alignment correct but
-	// slice 10 does not act on them (immediate publish, no expiry).
-	WillTopic   string
-	WillPayload []byte
+	// Properties — Message Expiry Interval, Payload Format
+	// Indicator, Content Type, etc. — are decoded to keep
+	// decoder alignment correct but not materialised unless a
+	// slice needs them. Slice 25 materialises Will Delay
+	// Interval (Section 3.1.3.2.2) which delays publish after
+	// disconnect so a reconnect inside the window can cancel it.
+	WillTopic         string
+	WillPayload       []byte
+	WillDelayInterval uint32
 }
 
 // Connack carries every field of an MQTT 5.0 CONNACK packet
@@ -215,7 +219,38 @@ func DecodeConnect(b []byte) (Connect, error) {
 		if uint32(len(b)) < willPropLen {
 			return Connect{}, fmt.Errorf("%w: will properties short", ErrMalformedPacket)
 		}
+		// Walk the Will Properties block looking for Will Delay
+		// Interval (0x18, uint32). Every other property is
+		// length-skipped to keep alignment. Unknown property ids
+		// are tolerated here — the Will Properties catalogue is
+		// stable enough that a client sending an unknown property
+		// should not kill the handshake; the decoder in slice-14's
+		// skipPublishProperty catches the universe of identifiers
+		// but Will Properties use a slightly different set, so we
+		// just scan for 0x18 and otherwise trust the length.
+		willProps := b[:willPropLen]
 		b = b[willPropLen:]
+		for i := 0; i < len(willProps); {
+			id := willProps[i]
+			i++
+			if id == 0x18 && i+4 <= len(willProps) {
+				c.WillDelayInterval = uint32(willProps[i])<<24 |
+					uint32(willProps[i+1])<<16 |
+					uint32(willProps[i+2])<<8 |
+					uint32(willProps[i+3])
+				i += 4
+				continue
+			}
+			// Length-skip any other property via the shared
+			// publish-property walker; it handles the common
+			// typed shapes and returns the byte count consumed.
+			var dummy Publish
+			rest := willProps[i:]
+			if _, err := skipPublishProperty(id, &rest, &dummy); err != nil {
+				return Connect{}, fmt.Errorf("%w: will property 0x%02x: %v", ErrMalformedPacket, id, err)
+			}
+			i = len(willProps) - len(rest)
+		}
 		willTopic, n, err := decodeUTF8(b)
 		if err != nil {
 			return Connect{}, fmt.Errorf("%w: will topic: %v", ErrMalformedPacket, err)
