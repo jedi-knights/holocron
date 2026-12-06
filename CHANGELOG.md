@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.101.0 (2026-12-06)
+
+### Features
+
+- **broker/mqtt:** WebSocket listener for MQTT-over-WS — slice 46 of M4 (#172) (bbe2019)
+
 ## 0.100.0 (2026-12-06)
 
 ### Features
