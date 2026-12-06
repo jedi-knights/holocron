@@ -37,6 +37,13 @@ type Publish struct {
 	// value of 0 means "no expiry" per the spec.
 	MessageExpiryInterval *uint32
 
+	// PayloadFormatIndicator (Section 3.3.2.3.2): 0 = unspecified
+	// bytes (default), 1 = UTF-8 string. The broker passes this
+	// property through to subscribers unchanged so UTF-8-aware
+	// clients can skip decoding when the publisher asserts
+	// non-UTF-8 payloads.
+	PayloadFormatIndicator *uint8
+
 	// Payload (Section 3.3.3) — raw bytes, caller-owned.
 	Payload []byte
 }
@@ -59,6 +66,9 @@ func EncodePublish(p Publish) []byte {
 		variable = encodeUint16(variable, p.PacketIdentifier)
 	}
 	var props []byte
+	if p.PayloadFormatIndicator != nil {
+		props = append(props, 0x01, *p.PayloadFormatIndicator)
+	}
 	if p.TopicAlias != nil {
 		props = append(props, 0x23)
 		props = encodeUint16(props, *p.TopicAlias)
@@ -163,7 +173,15 @@ func skipPublishProperty(id byte, body *[]byte, p *Publish) (int, error) {
 		p.TopicAlias = &v
 		*body = (*body)[n:]
 		return n, nil
-	case 0x01, 0x17, 0x19, 0x24, 0x25, 0x28, 0x29, 0x2A: // single-byte props
+	case 0x01: // Payload Format Indicator — byte (slice 29)
+		if len(*body) < 1 {
+			return 0, fmt.Errorf("%w: short byte property 0x%02x", ErrMalformedPacket, id)
+		}
+		v := (*body)[0]
+		p.PayloadFormatIndicator = &v
+		*body = (*body)[1:]
+		return 1, nil
+	case 0x17, 0x19, 0x24, 0x25, 0x28, 0x29, 0x2A: // single-byte props
 		if len(*body) < 1 {
 			return 0, fmt.Errorf("%w: short byte property 0x%02x", ErrMalformedPacket, id)
 		}

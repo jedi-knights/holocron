@@ -34,6 +34,13 @@ type PublishMeta struct {
 	// (Section 3.3.2.3.3 Message Expiry Interval). Zero-value
 	// means "no expiry". Non-MQTT callers leave this zero.
 	ExpiresAt time.Time
+
+	// PayloadFormatIndicator (MQTT 5.0 Section 3.3.2.3.2):
+	// publisher's hint about the payload shape. 0=unspecified,
+	// 1=UTF-8 string. Non-nil values are echoed to subscribers so
+	// UTF-8-aware clients can skip decoding when the publisher
+	// asserts a non-text payload.
+	PayloadFormatIndicator *uint8
 }
 
 // Handler is called for every published message that matches a
@@ -377,7 +384,7 @@ func removeSub(subs *[]*Subscription, id uint64) bool {
 // against subscribers specifically — per MQTT 5.0 Section 4.7.2, root-
 // level '+' and '#' wildcards do NOT match topics that start with '$'.
 func (r *Router) Publish(topic string, payload []byte) (int, error) {
-	return r.publish(topic, payload, false, nil, time.Time{})
+	return r.publish(topic, payload, PublishMeta{})
 }
 
 // PublishRetained publishes and simultaneously stores payload as the
@@ -387,7 +394,7 @@ func (r *Router) Publish(topic string, payload []byte) (int, error) {
 // clears the retained message for the topic — the "delete retained"
 // convention from MQTT.
 func (r *Router) PublishRetained(topic string, payload []byte) (int, error) {
-	return r.publish(topic, payload, true, nil, time.Time{})
+	return r.publish(topic, payload, PublishMeta{Retained: true})
 }
 
 // PublishWithOrigin publishes with a caller-supplied opaque identity
@@ -395,27 +402,28 @@ func (r *Router) PublishRetained(topic string, payload []byte) (int, error) {
 // subscription option (Section 3.8.3.1 bit 2) uses this to suppress
 // delivery back to the publishing conn.
 func (r *Router) PublishWithOrigin(topic string, payload []byte, origin any, retained bool) (int, error) {
-	return r.publish(topic, payload, retained, origin, time.Time{})
+	return r.publish(topic, payload, PublishMeta{Origin: origin, Retained: retained})
 }
 
 // PublishWithMeta is the general-purpose entry for callers that
-// need to set every field of PublishMeta on the delivery. MQTT's
-// Message Expiry Interval wires through here.
-func (r *Router) PublishWithMeta(topic string, payload []byte, origin any, retained bool, expiresAt time.Time) (int, error) {
-	return r.publish(topic, payload, retained, origin, expiresAt)
+// need to set arbitrary PublishMeta fields on the delivery. MQTT's
+// Message Expiry Interval + Payload Format Indicator wire through
+// here.
+func (r *Router) PublishWithMeta(topic string, payload []byte, meta PublishMeta) (int, error) {
+	return r.publish(topic, payload, meta)
 }
 
-// publish is the internal entry both Publish and PublishRetained
-// route through. retain=true updates the retained store under the
+// publish is the internal entry every public publish variant routes
+// through. meta.Retained=true updates the retained store under the
 // write lock so Subscribe's replay sees the new state coherently.
-func (r *Router) publish(topic string, payload []byte, retain bool, origin any, expiresAt time.Time) (int, error) {
+func (r *Router) publish(topic string, payload []byte, meta PublishMeta) (int, error) {
 	if err := validateTopic(topic); err != nil {
 		return 0, err
 	}
 	levels := strings.Split(topic, "/")
 	// Take the write lock when we need to mutate retained; read lock
 	// otherwise. Keeps concurrent non-retain publishes parallel.
-	if retain {
+	if meta.Retained {
 		r.mu.Lock()
 		defer r.mu.Unlock()
 		if len(payload) == 0 {
@@ -431,7 +439,6 @@ func (r *Router) publish(topic string, payload []byte, retain bool, origin any, 
 		r.mu.RLock()
 		defer r.mu.RUnlock()
 	}
-	meta := PublishMeta{Retained: retain, Origin: origin, ExpiresAt: expiresAt}
 	var count int
 	r.walkLocked(r.root, levels, 0, topic, payload, meta, &count, startsWithDollar(topic))
 	// Shared subscriptions sit outside the main trie: iterate each
