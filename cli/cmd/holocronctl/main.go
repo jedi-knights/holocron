@@ -37,6 +37,9 @@ Commands:
   mirror start      Mirror a topic FROM a remote broker (pull)
   mirror push       Mirror a topic TO a remote broker (push)
   mirror status     Enumerate running push mirrors and their lag
+  queue create      Create a queue with optional visibility timeout / DLQ
+  queue publish     Publish one record to a queue
+  queue consume     Consume one message from a queue (ack by default)
 
   --version         Print build version and Go runtime info
 
@@ -105,6 +108,7 @@ func run(args []string) error {
 		{"ping", runPing},
 		{"auth", runAuth},
 		{"mirror", runMirror},
+		{"queue", runQueue},
 	}
 	for _, c := range commands {
 		if c.name == args[0] {
