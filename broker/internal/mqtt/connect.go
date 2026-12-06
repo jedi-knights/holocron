@@ -70,6 +70,16 @@ type Connect struct {
 	AuthenticationMethod       *string
 	AuthenticationData         []byte
 	UserProperties             []UserProperty
+
+	// Will-message fields populated when WillFlag is set (slice 10).
+	// WillTopic + WillPayload are the message the broker publishes
+	// when the client disconnects ungracefully (socket drop, keep-
+	// alive expired). A clean DISCONNECT drops the Will. Will
+	// Properties — Will Delay Interval, Message Expiry Interval,
+	// etc. — are decoded to keep decoder alignment correct but
+	// slice 10 does not act on them (immediate publish, no expiry).
+	WillTopic   string
+	WillPayload []byte
 }
 
 // Connack carries every field of an MQTT 5.0 CONNACK packet
@@ -192,10 +202,10 @@ func DecodeConnect(b []byte) (Connect, error) {
 	c.ClientID = clientID
 	b = b[n:]
 
-	// Slice 1 decodes but does not interpret Will fields; a Will-
-	// carrying CONNECT is still accepted so basic clients work.
-	// The Will payload is skipped so the UserName/Password fields
-	// stay aligned.
+	// Will-message decoding (slice 10). Property block is walked
+	// but not materialised; slice 10 publishes the Will
+	// immediately on ungraceful disconnect without honoring Delay
+	// Interval or Message Expiry.
 	if c.WillFlag {
 		willPropLen, n, err := decodeVarint(b)
 		if err != nil {
@@ -206,16 +216,17 @@ func DecodeConnect(b []byte) (Connect, error) {
 			return Connect{}, fmt.Errorf("%w: will properties short", ErrMalformedPacket)
 		}
 		b = b[willPropLen:]
-		// Will Topic + Will Payload.
-		_, n, err = decodeUTF8(b)
+		willTopic, n, err := decodeUTF8(b)
 		if err != nil {
 			return Connect{}, fmt.Errorf("%w: will topic: %v", ErrMalformedPacket, err)
 		}
+		c.WillTopic = willTopic
 		b = b[n:]
-		_, n, err = decodeBinary(b)
+		willPayload, n, err := decodeBinary(b)
 		if err != nil {
 			return Connect{}, fmt.Errorf("%w: will payload: %v", ErrMalformedPacket, err)
 		}
+		c.WillPayload = willPayload
 		b = b[n:]
 	}
 

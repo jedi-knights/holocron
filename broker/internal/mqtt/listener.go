@@ -198,6 +198,15 @@ type connState struct {
 	clientID   string
 	cleanStart bool
 
+	// Will message state (slice 10). Populated during handshake
+	// from the CONNECT frame; publishWill on teardown fires it
+	// unless clearedWill is true (a clean DISCONNECT arrived).
+	willTopic   string
+	willPayload []byte
+	willRetain  bool
+	clearedWill bool
+	willMu      sync.Mutex
+
 	inflightMu       sync.Mutex
 	outboundInflight map[uint16]pendingDelivery
 	nextPktID        uint16
@@ -296,6 +305,9 @@ func (l *Listener) handleConn(conn net.Conn) {
 		qos2Received:     make(map[uint16]struct{}),
 		clientID:         hs.clientID,
 		cleanStart:       hs.cleanStart,
+		willTopic:        hs.willTopic,
+		willPayload:      hs.willPayload,
+		willRetain:       hs.willRetain,
 	}
 	// Non-CleanStart reconnect that resumed a prior attachment:
 	// redeliver every stashed inflight message with DUP=1 so the
@@ -335,6 +347,14 @@ func (l *Listener) handleConn(conn net.Conn) {
 		}
 		switch f.Type {
 		case PacketDisconnect:
+			// Clean disconnect per Section 3.14.4: the server
+			// MUST NOT publish the Will. Slice 10 does not
+			// yet honor the Reason Code 0x04 "Disconnect with
+			// Will Message" escape hatch — that lands in a
+			// later slice.
+			state.willMu.Lock()
+			state.clearedWill = true
+			state.willMu.Unlock()
 			return
 		case PacketPingreq:
 			if err := state.send([]byte{byte(PacketPingresp) << 4, 0x00}); err != nil {
@@ -404,6 +424,23 @@ func (l *Listener) teardownConn(state *connState) {
 	// which case the attachment is moot.
 	_ = l.sessions.SetAttachment(state.clientID, attach)
 	_ = l.sessions.Release(state.clientID)
+
+	// Will delivery (slice 10): publish exactly when the conn
+	// dropped without a clean DISCONNECT frame. A client that
+	// said goodbye cleanly has clearedWill=true.
+	state.willMu.Lock()
+	cleared := state.clearedWill
+	topic := state.willTopic
+	payload := state.willPayload
+	retain := state.willRetain
+	state.willMu.Unlock()
+	if !cleared && topic != "" && l.router != nil {
+		if retain {
+			_, _ = l.router.PublishRetained(topic, payload)
+		} else {
+			_, _ = l.router.Publish(topic, payload)
+		}
+	}
 }
 
 // handlePublish fans one MQTT PUBLISH out through the pub/sub
@@ -626,6 +663,9 @@ type handshakeResult struct {
 	clientID        string
 	cleanStart      bool
 	priorAttachment *mqttSessionAttachment
+	willTopic       string
+	willPayload     []byte
+	willRetain      bool
 }
 
 // doHandshake reads the first frame on a new conn, expects it to be
@@ -707,6 +747,9 @@ func (l *Listener) doHandshake(conn net.Conn, r *bufio.Reader) (handshakeResult,
 		clientID:        connect.ClientID,
 		cleanStart:      connect.CleanStart,
 		priorAttachment: attachment,
+		willTopic:       connect.WillTopic,
+		willPayload:     connect.WillPayload,
+		willRetain:      connect.WillRetain,
 	}, true
 }
 
