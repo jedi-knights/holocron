@@ -619,22 +619,14 @@ func (l *Listener) handlePublish(state *connState, flags byte, body []byte) erro
 		}
 		state.qos2ReceivedMu.Unlock()
 		if !dup {
-			if pub.Retain {
-				_, err = l.router.PublishRetained(pub.TopicName, pub.Payload)
-			} else {
-				_, err = l.router.Publish(pub.TopicName, pub.Payload)
-			}
+			_, err = l.router.PublishWithOrigin(pub.TopicName, pub.Payload, state.clientID, pub.Retain)
 			if err != nil {
 				return err
 			}
 		}
 		return state.send(EncodePubrec(pub.PacketIdentifier, ReasonSuccess))
 	}
-	if pub.Retain {
-		_, err = l.router.PublishRetained(pub.TopicName, pub.Payload)
-	} else {
-		_, err = l.router.Publish(pub.TopicName, pub.Payload)
-	}
+	_, err = l.router.PublishWithOrigin(pub.TopicName, pub.Payload, state.clientID, pub.Retain)
 	if err != nil {
 		return err
 	}
@@ -721,12 +713,32 @@ func (l *Listener) handleSubscribe(state *connState, flags byte, body []byte) er
 			v := *sub.SubscriptionIdentifier
 			subID = &v
 		}
-		handler := func(topic string, payload []byte) {
+		// Capture subscription-options bits the handler needs at
+		// delivery time (NoLocal + RetainAsPublished). Freezing
+		// them into locals avoids re-reading the per-conn sub map
+		// on every delivery.
+		noLocal := f.NoLocal
+		retainAsPub := f.RetainAsPublished
+		handler := func(topic string, payload []byte, meta pubsub.PublishMeta) {
+			// NoLocal (Section 3.8.3.1 bit 2): suppress the
+			// delivery when the publisher's Origin matches the
+			// subscribing conn's identity.
+			if noLocal && meta.Origin != nil {
+				if cid, ok := meta.Origin.(string); ok && cid == state.clientID {
+					return
+				}
+			}
 			p := Publish{
 				TopicName:              topic,
 				Payload:                payload,
 				QoS:                    grantedQoS,
 				SubscriptionIdentifier: subID,
+			}
+			// RetainAsPublished (bit 3): preserve the publisher's
+			// Retain flag on delivery when set; rewrite to 0 (the
+			// default MQTT behavior) when clear.
+			if retainAsPub {
+				p.Retain = meta.Retained
 			}
 			if grantedQoS == 1 {
 				id := state.allocPacketID()

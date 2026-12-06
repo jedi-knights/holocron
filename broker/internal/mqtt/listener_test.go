@@ -1899,3 +1899,123 @@ func TestListener_Subscribe_RetainHandling1_SkipsOnResubscribe(t *testing.T) {
 		t.Errorf("RH=1 on re-subscribe replayed retained; got byte 0x%02x", buf[0])
 	}
 }
+
+// buildSubscribeOptions crafts a SUBSCRIBE with the Subscription
+// Options byte configured. QoS 0, NoLocal bit 2, RetainAsPublished
+// bit 3, RetainHandling bits 4-5.
+func buildSubscribeOptions(t *testing.T, packetID uint16, filter string, noLocal, retainAsPub bool, retainHandling uint8) []byte {
+	t.Helper()
+	body := appendUint16(nil, packetID)
+	body = appendVarint(body, 0) // no properties
+	body = appendUTF8(body, filter)
+	var opts byte
+	if noLocal {
+		opts |= 0x04
+	}
+	if retainAsPub {
+		opts |= 0x08
+	}
+	opts |= (retainHandling & 0x03) << 4
+	body = append(body, opts)
+	out := []byte{byte(mqtt.PacketSubscribe)<<4 | 0x02}
+	out = appendVarint(out, uint32(len(body)))
+	return append(out, body...)
+}
+
+// TestListener_Subscribe_NoLocal_SuppressesSelfEcho is the
+// slice-24 acceptance for NoLocal: a client that subscribes with
+// NoLocal=1 does not receive its own PUBLISH echoed back, while
+// a separate subscriber still does.
+func TestListener_Subscribe_NoLocal_SuppressesSelfEcho(t *testing.T) {
+	// Arrange
+	addr, _, _, cleanup := newTestListenerWithRouter(t)
+	defer cleanup()
+	selfSub, _ := net.Dial("tcp", addr)
+	defer selfSub.Close()
+	otherSub, _ := net.Dial("tcp", addr)
+	defer otherSub.Close()
+	mqttConnect(t, selfSub, "self-id")
+	mqttConnect(t, otherSub, "other-id")
+
+	// selfSub subscribes with NoLocal=1; otherSub without.
+	if _, err := selfSub.Write(buildSubscribeOptions(t, 1, "evt/#", true, false, 0)); err != nil {
+		t.Fatalf("SUBSCRIBE self: %v", err)
+	}
+	_ = readPacket(t, selfSub) // SUBACK
+	if _, err := otherSub.Write(buildSubscribe(t, 1, "evt/#")); err != nil {
+		t.Fatalf("SUBSCRIBE other: %v", err)
+	}
+	_ = readPacket(t, otherSub)
+
+	// Act — selfSub publishes.
+	if _, err := selfSub.Write(buildPublishQoS0(t, "evt/one", []byte("hi"))); err != nil {
+		t.Fatalf("PUBLISH: %v", err)
+	}
+
+	// Assert — otherSub receives, selfSub does not.
+	frame := readPacket(t, otherSub)
+	if frame.Type != mqtt.PacketPublish {
+		t.Fatalf("other sub: got %v, want PUBLISH", frame.Type)
+	}
+	_ = selfSub.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
+	buf := make([]byte, 1)
+	n, err := selfSub.Read(buf)
+	if err == nil && n > 0 {
+		t.Errorf("NoLocal subscriber received its own publish; got byte 0x%02x", buf[0])
+	}
+}
+
+// TestListener_Subscribe_RetainAsPublished_PreservesFlag is the
+// slice-24 acceptance for RetainAsPublished: a subscriber with
+// RAP=1 receives PUBLISH frames with the publisher's original
+// Retain bit preserved; a subscriber with RAP=0 (default) sees
+// the Retain bit rewritten to 0.
+func TestListener_Subscribe_RetainAsPublished_PreservesFlag(t *testing.T) {
+	// Arrange
+	addr, _, _, cleanup := newTestListenerWithRouter(t)
+	defer cleanup()
+	subRAP, _ := net.Dial("tcp", addr)
+	defer subRAP.Close()
+	subDefault, _ := net.Dial("tcp", addr)
+	defer subDefault.Close()
+	pub, _ := net.Dial("tcp", addr)
+	defer pub.Close()
+	mqttConnect(t, subRAP, "rap-on")
+	mqttConnect(t, subDefault, "rap-off")
+	mqttConnect(t, pub, "rap-pub")
+
+	// subRAP with NoLocal=0, RAP=1, RetainHandling=2 (so the
+	// retained-replay side effect does not mix with the delivery
+	// we're measuring).
+	if _, err := subRAP.Write(buildSubscribeOptions(t, 1, "evt/#", false, true, 2)); err != nil {
+		t.Fatalf("SUBSCRIBE rap: %v", err)
+	}
+	_ = readPacket(t, subRAP) // SUBACK
+	if _, err := subDefault.Write(buildSubscribeOptions(t, 1, "evt/#", false, false, 2)); err != nil {
+		t.Fatalf("SUBSCRIBE default: %v", err)
+	}
+	_ = readPacket(t, subDefault) // SUBACK
+
+	// Act — publisher sends a retained PUBLISH.
+	retained := buildPublishQoS0(t, "evt/one", []byte("v"))
+	retained[0] |= 0x01 // Retain bit
+	if _, err := pub.Write(retained); err != nil {
+		t.Fatalf("PUBLISH: %v", err)
+	}
+
+	// Assert — subRAP delivery has Retain=1, subDefault has Retain=0.
+	frameRAP := readPacket(t, subRAP)
+	if frameRAP.Type != mqtt.PacketPublish {
+		t.Fatalf("rap: got %v, want PUBLISH", frameRAP.Type)
+	}
+	if frameRAP.Flags&0x01 != 1 {
+		t.Errorf("RAP=1 delivery: Retain flag got %d, want 1", frameRAP.Flags&0x01)
+	}
+	frameDefault := readPacket(t, subDefault)
+	if frameDefault.Type != mqtt.PacketPublish {
+		t.Fatalf("default: got %v, want PUBLISH", frameDefault.Type)
+	}
+	if frameDefault.Flags&0x01 != 0 {
+		t.Errorf("RAP=0 delivery: Retain flag got %d, want 0", frameDefault.Flags&0x01)
+	}
+}

@@ -16,7 +16,7 @@ func TestRouter_ExactMatch(t *testing.T) {
 	r := pubsub.NewRouter()
 	var got [][]byte
 	var mu sync.Mutex
-	_, err := r.Subscribe("a/b/c", func(topic string, payload []byte) {
+	_, err := r.Subscribe("a/b/c", func(topic string, payload []byte, _ pubsub.PublishMeta) {
 		mu.Lock()
 		got = append(got, append([]byte(nil), payload...))
 		mu.Unlock()
@@ -48,7 +48,7 @@ func TestRouter_PlusSingleLevelWildcard(t *testing.T) {
 	// Arrange
 	r := pubsub.NewRouter()
 	var count atomic.Int32
-	_, err := r.Subscribe("a/+/c", func(string, []byte) { count.Add(1) })
+	_, err := r.Subscribe("a/+/c", func(string, []byte, pubsub.PublishMeta) { count.Add(1) })
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
@@ -85,7 +85,7 @@ func TestRouter_HashMultiLevelWildcard(t *testing.T) {
 	// Arrange
 	r := pubsub.NewRouter()
 	var count atomic.Int32
-	_, err := r.Subscribe("a/#", func(string, []byte) { count.Add(1) })
+	_, err := r.Subscribe("a/#", func(string, []byte, pubsub.PublishMeta) { count.Add(1) })
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
@@ -120,7 +120,7 @@ func TestRouter_HashMatchesZeroLevels(t *testing.T) {
 	// Arrange
 	r := pubsub.NewRouter()
 	var count atomic.Int32
-	_, err := r.Subscribe("a/#", func(string, []byte) { count.Add(1) })
+	_, err := r.Subscribe("a/#", func(string, []byte, pubsub.PublishMeta) { count.Add(1) })
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
@@ -141,7 +141,7 @@ func TestRouter_HashOnlyMatchesEverything(t *testing.T) {
 	// Arrange
 	r := pubsub.NewRouter()
 	var count atomic.Int32
-	_, err := r.Subscribe("#", func(string, []byte) { count.Add(1) })
+	_, err := r.Subscribe("#", func(string, []byte, pubsub.PublishMeta) { count.Add(1) })
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
@@ -166,10 +166,10 @@ func TestRouter_DollarTopicsExcludedFromRootWildcard(t *testing.T) {
 	// subscriber.
 	r := pubsub.NewRouter()
 	var hashHits, dollarHits atomic.Int32
-	if _, err := r.Subscribe("#", func(string, []byte) { hashHits.Add(1) }); err != nil {
+	if _, err := r.Subscribe("#", func(string, []byte, pubsub.PublishMeta) { hashHits.Add(1) }); err != nil {
 		t.Fatalf("Subscribe #: %v", err)
 	}
-	if _, err := r.Subscribe("$SYS/count", func(string, []byte) { dollarHits.Add(1) }); err != nil {
+	if _, err := r.Subscribe("$SYS/count", func(string, []byte, pubsub.PublishMeta) { dollarHits.Add(1) }); err != nil {
 		t.Fatalf("Subscribe $SYS: %v", err)
 	}
 
@@ -196,7 +196,7 @@ func TestRouter_MultipleSubscribersEachGetMessage(t *testing.T) {
 	const n = 50
 	var hits atomic.Int32
 	for i := 0; i < n; i++ {
-		if _, err := r.Subscribe("fan/out", func(string, []byte) { hits.Add(1) }); err != nil {
+		if _, err := r.Subscribe("fan/out", func(string, []byte, pubsub.PublishMeta) { hits.Add(1) }); err != nil {
 			t.Fatalf("Subscribe %d: %v", i, err)
 		}
 	}
@@ -221,7 +221,7 @@ func TestRouter_Unsubscribe_RemovesHandler(t *testing.T) {
 	// Arrange
 	r := pubsub.NewRouter()
 	var hits atomic.Int32
-	sub, err := r.Subscribe("t", func(string, []byte) { hits.Add(1) })
+	sub, err := r.Subscribe("t", func(string, []byte, pubsub.PublishMeta) { hits.Add(1) })
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
@@ -251,7 +251,7 @@ func TestRouter_Unsubscribe_RemovesHandler(t *testing.T) {
 func TestRouter_Unsubscribe_UnknownReturnsError(t *testing.T) {
 	// Arrange
 	r := pubsub.NewRouter()
-	sub, err := r.Subscribe("t", func(string, []byte) {})
+	sub, err := r.Subscribe("t", func(string, []byte, pubsub.PublishMeta) {})
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
@@ -281,7 +281,7 @@ func TestRouter_InvalidFilter_Rejected(t *testing.T) {
 		"a+/b",      // + mixed with chars
 		"a/b/#more", // # mixed with chars
 	} {
-		_, err := r.Subscribe(bad, func(string, []byte) {})
+		_, err := r.Subscribe(bad, func(string, []byte, pubsub.PublishMeta) {})
 		if !errors.Is(err, pubsub.ErrInvalidFilter) {
 			t.Errorf("Subscribe %q: got %v, want wrapping ErrInvalidFilter", bad, err)
 		}
@@ -317,7 +317,7 @@ func TestRouter_Concurrent_PublishSubscribe(t *testing.T) {
 	var hits atomic.Int64
 	var subs []*pubsub.Subscription
 	for i := 0; i < subCount; i++ {
-		s, err := r.Subscribe("race/topic", func(string, []byte) { hits.Add(1) })
+		s, err := r.Subscribe("race/topic", func(string, []byte, pubsub.PublishMeta) { hits.Add(1) })
 		if err != nil {
 			t.Fatalf("Subscribe %d: %v", i, err)
 		}
@@ -367,9 +367,9 @@ func TestRouter_Size_TracksSubscribers(t *testing.T) {
 	}
 
 	// Act
-	s1, _ := r.Subscribe("a/b", func(string, []byte) {})
-	s2, _ := r.Subscribe("a/+", func(string, []byte) {})
-	_, _ = r.Subscribe("a/#", func(string, []byte) {})
+	s1, _ := r.Subscribe("a/b", func(string, []byte, pubsub.PublishMeta) {})
+	s2, _ := r.Subscribe("a/+", func(string, []byte, pubsub.PublishMeta) {})
+	_, _ = r.Subscribe("a/#", func(string, []byte, pubsub.PublishMeta) {})
 
 	// Assert
 	if got := r.Size(); got != 3 {
@@ -398,7 +398,7 @@ func TestRouter_PublishRetained_DeliveredToLateSubscriber(t *testing.T) {
 	var mu sync.Mutex
 
 	// Act — subscribe after the retained publish.
-	_, err := r.Subscribe("status/+", func(topic string, payload []byte) {
+	_, err := r.Subscribe("status/+", func(topic string, payload []byte, _ pubsub.PublishMeta) {
 		mu.Lock()
 		received = append(received, append([]byte(nil), payload...))
 		mu.Unlock()
@@ -433,7 +433,7 @@ func TestRouter_PublishRetained_OverwritesPrior(t *testing.T) {
 	// Act
 	var got [][]byte
 	var mu sync.Mutex
-	_, err := r.Subscribe("t", func(_ string, payload []byte) {
+	_, err := r.Subscribe("t", func(_ string, payload []byte, _ pubsub.PublishMeta) {
 		mu.Lock()
 		got = append(got, append([]byte(nil), payload...))
 		mu.Unlock()
@@ -469,7 +469,7 @@ func TestRouter_PublishRetained_EmptyPayloadClears(t *testing.T) {
 
 	// Act
 	var count atomic.Int32
-	_, err := r.Subscribe("t", func(string, []byte) { count.Add(1) })
+	_, err := r.Subscribe("t", func(string, []byte, pubsub.PublishMeta) { count.Add(1) })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -487,7 +487,7 @@ func TestRouter_PublishRetained_FanoutAlsoFires(t *testing.T) {
 	// Arrange — subscribe first, then publish with retain.
 	r := pubsub.NewRouter()
 	var count atomic.Int32
-	_, err := r.Subscribe("t", func(string, []byte) { count.Add(1) })
+	_, err := r.Subscribe("t", func(string, []byte, pubsub.PublishMeta) { count.Add(1) })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -521,7 +521,7 @@ func TestRouter_PublishRetained_WildcardMatch(t *testing.T) {
 	var mu sync.Mutex
 
 	// Act
-	_, err := r.Subscribe("sensors/+/temp", func(topic string, _ []byte) {
+	_, err := r.Subscribe("sensors/+/temp", func(topic string, _ []byte, _ pubsub.PublishMeta) {
 		mu.Lock()
 		got = append(got, topic)
 		mu.Unlock()
@@ -562,7 +562,7 @@ func TestRouter_PublishRetained_DollarTopicsExcludedFromWildcard(t *testing.T) {
 	var mu sync.Mutex
 
 	// Act — universal '#' subscriber.
-	_, err := r.Subscribe("#", func(topic string, _ []byte) {
+	_, err := r.Subscribe("#", func(topic string, _ []byte, _ pubsub.PublishMeta) {
 		mu.Lock()
 		got = append(got, topic)
 		mu.Unlock()
@@ -587,13 +587,13 @@ func TestRouter_SharedSubscription_RoundRobin(t *testing.T) {
 	// Arrange
 	r := pubsub.NewRouter()
 	var aCount, bCount int32
-	_, err := r.Subscribe("$share/g1/orders/#", func(topic string, payload []byte) {
+	_, err := r.Subscribe("$share/g1/orders/#", func(topic string, payload []byte, _ pubsub.PublishMeta) {
 		atomic.AddInt32(&aCount, 1)
 	})
 	if err != nil {
 		t.Fatalf("Subscribe A: %v", err)
 	}
-	_, err = r.Subscribe("$share/g1/orders/#", func(topic string, payload []byte) {
+	_, err = r.Subscribe("$share/g1/orders/#", func(topic string, payload []byte, _ pubsub.PublishMeta) {
 		atomic.AddInt32(&bCount, 1)
 	})
 	if err != nil {
@@ -625,8 +625,8 @@ func TestRouter_SharedSubscription_SeparateGroupsEachReceive(t *testing.T) {
 	// Arrange
 	r := pubsub.NewRouter()
 	var g1, g2 int32
-	_, _ = r.Subscribe("$share/g1/t", func(string, []byte) { atomic.AddInt32(&g1, 1) })
-	_, _ = r.Subscribe("$share/g2/t", func(string, []byte) { atomic.AddInt32(&g2, 1) })
+	_, _ = r.Subscribe("$share/g1/t", func(string, []byte, pubsub.PublishMeta) { atomic.AddInt32(&g1, 1) })
+	_, _ = r.Subscribe("$share/g2/t", func(string, []byte, pubsub.PublishMeta) { atomic.AddInt32(&g2, 1) })
 
 	// Act
 	_, _ = r.Publish("t", []byte("x"))
@@ -649,8 +649,8 @@ func TestRouter_SharedAndRegular_CoexistOnSameTopic(t *testing.T) {
 	// Arrange
 	r := pubsub.NewRouter()
 	var reg, sh int32
-	_, _ = r.Subscribe("orders/#", func(string, []byte) { atomic.AddInt32(&reg, 1) })
-	_, _ = r.Subscribe("$share/g/orders/#", func(string, []byte) { atomic.AddInt32(&sh, 1) })
+	_, _ = r.Subscribe("orders/#", func(string, []byte, pubsub.PublishMeta) { atomic.AddInt32(&reg, 1) })
+	_, _ = r.Subscribe("$share/g/orders/#", func(string, []byte, pubsub.PublishMeta) { atomic.AddInt32(&sh, 1) })
 
 	// Act
 	_, _ = r.Publish("orders/42", []byte("x"))
@@ -672,8 +672,8 @@ func TestRouter_SharedSubscription_Unsubscribe_StopsDelivery(t *testing.T) {
 	// Arrange
 	r := pubsub.NewRouter()
 	var aCount, bCount int32
-	subA, _ := r.Subscribe("$share/g/x", func(string, []byte) { atomic.AddInt32(&aCount, 1) })
-	_, _ = r.Subscribe("$share/g/x", func(string, []byte) { atomic.AddInt32(&bCount, 1) })
+	subA, _ := r.Subscribe("$share/g/x", func(string, []byte, pubsub.PublishMeta) { atomic.AddInt32(&aCount, 1) })
+	_, _ = r.Subscribe("$share/g/x", func(string, []byte, pubsub.PublishMeta) { atomic.AddInt32(&bCount, 1) })
 
 	// Act — unsubscribe A, then publish twice.
 	if err := r.Unsubscribe(subA); err != nil {
@@ -704,7 +704,7 @@ func TestRouter_SharedSubscription_MalformedFilter_Rejected(t *testing.T) {
 		"$share/#/filter",     // wildcard in group
 	}
 	for _, f := range cases {
-		if _, err := r.Subscribe(f, func(string, []byte) {}); err == nil {
+		if _, err := r.Subscribe(f, func(string, []byte, pubsub.PublishMeta) {}); err == nil {
 			t.Errorf("Subscribe(%q): got nil, want error", f)
 		}
 	}
