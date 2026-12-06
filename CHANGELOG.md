@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.50.0 (2026-12-06)
+
+### Features
+
+- **sdk,inproc:** PubSubSubscriber + PubSubPublish — slice 5 of M2 (#118) (acb379d)
+
 ## 0.49.0 (2026-12-06)
 
 ### Features
