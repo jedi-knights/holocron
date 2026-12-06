@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.67.0 (2026-12-06)
+
+### Features
+
+- **broker/mqtt:** Will Message delivery — slice 10 of M4 (#135) (dd1da3a)
+
 ## 0.66.0 (2026-12-06)
 
 ### Features
