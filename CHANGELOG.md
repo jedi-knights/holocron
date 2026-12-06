@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.45.0 (2026-12-06)
+
+### Features
+
+- **cli:** holocronctl queue create (c730def)
+
 ## 0.44.0 (2026-12-06)
 
 ### Features
