@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.64.0 (2026-12-06)
+
+### Features
+
+- **broker/pubsub,mqtt:** shared subscriptions — slice 7 of M4 (#132) (5b8c4a8)
+
 ## 0.63.0 (2026-12-06)
 
 ### Features
