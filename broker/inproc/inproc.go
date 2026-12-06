@@ -7,9 +7,11 @@ package inproc
 import (
 	"context"
 	"errors"
+	"sync"
 	"time"
 
 	"github.com/jedi-knights/holocron/broker/internal/broker"
+	"github.com/jedi-knights/holocron/broker/internal/pubsub"
 	brokerqueue "github.com/jedi-knights/holocron/broker/internal/queue"
 	"github.com/jedi-knights/holocron/broker/internal/topic"
 	"github.com/jedi-knights/holocron/proto"
@@ -18,10 +20,16 @@ import (
 
 // Transport is an in-process implementation of sdk.Transport. An
 // optional queue.Manager wired via SetQueueManager unlocks the
-// sdk.QueueTransport surface for M1 queue ops.
+// sdk.QueueTransport surface for M1 queue ops. An optional
+// pubsub.Router wired via SetPubSubRouter unlocks
+// sdk.PubSubTransport for M2 ops.
 type Transport struct {
 	b      *broker.Broker
 	queues *brokerqueue.Manager
+
+	pubsub     *pubsub.Router
+	pubsubMu   sync.Mutex
+	pubsubSubs map[uint64]*inprocSubscription
 }
 
 // New returns a Transport wired to the given Broker.
