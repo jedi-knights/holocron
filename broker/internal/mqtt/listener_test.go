@@ -603,3 +603,152 @@ func TestListener_DeliveryAtGrantedQoS1(t *testing.T) {
 		t.Fatalf("second delivered: got %v, want PUBLISH", second.Type)
 	}
 }
+
+// encodeConnectNoCleanStart builds a CONNECT with CleanStart=0 so
+// slice-5 resume tests can target the same session on reconnect.
+// Includes a SessionExpiryInterval property so the Store keeps the
+// session around between conn drops.
+func encodeConnectNoCleanStart(t *testing.T, clientID string, expiry uint32) []byte {
+	t.Helper()
+	body := appendUTF8(nil, "MQTT")
+	body = append(body, 5)
+	body = append(body, 0) // CleanStart=0
+	body = appendUint16(body, 30)
+	// Properties: Session Expiry Interval (0x11 + uint32).
+	props := []byte{0x11}
+	props = append(props, byte(expiry>>24), byte(expiry>>16), byte(expiry>>8), byte(expiry))
+	body = appendVarint(body, uint32(len(props)))
+	body = append(body, props...)
+	body = appendUTF8(body, clientID)
+	packet := []byte{byte(mqtt.PacketConnect) << 4}
+	packet = appendVarint(packet, uint32(len(body)))
+	return append(packet, body...)
+}
+
+// TestListener_QoS1_InflightSurvivesDisconnect is the slice-5
+// acceptance: a QoS-1 subscriber that disconnects mid-delivery
+// (never PUBACKed) finds its inflight PUBLISH replayed with DUP=1
+// on the next non-CleanStart reconnect.
+func TestListener_QoS1_InflightSurvivesDisconnect(t *testing.T) {
+	// Arrange
+	addr, _, _, cleanup := newTestListenerWithRouter(t)
+	defer cleanup()
+
+	// Subscriber connects with CleanStart=0, subscribes at QoS 1.
+	sub, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatalf("dial sub: %v", err)
+	}
+	if _, err := sub.Write(encodeConnectNoCleanStart(t, "resumer", 3600)); err != nil {
+		t.Fatalf("CONNECT: %v", err)
+	}
+	_ = readPacket(t, sub) // CONNACK
+	if _, err := sub.Write(buildSubscribeQoS(t, 1, "evt/#", 1)); err != nil {
+		t.Fatalf("SUBSCRIBE: %v", err)
+	}
+	_ = readPacket(t, sub) // SUBACK
+
+	// Publisher sends a QoS 0 PUBLISH; subscriber receives at QoS 1
+	// (server upgrades to grantedQoS).
+	pub, _ := net.Dial("tcp", addr)
+	defer pub.Close()
+	mqttConnect(t, pub, "pub-res")
+	if _, err := pub.Write(buildPublishQoS0(t, "evt/one", []byte("m1"))); err != nil {
+		t.Fatalf("PUBLISH: %v", err)
+	}
+	first := readPacket(t, sub)
+	if first.Type != mqtt.PacketPublish {
+		t.Fatalf("first delivery type: got %v, want PUBLISH", first.Type)
+	}
+	if (first.Flags>>1)&0x03 != 1 {
+		t.Fatalf("first delivery QoS: got %d, want 1", (first.Flags>>1)&0x03)
+	}
+	if first.Flags&0x08 != 0 {
+		t.Error("first delivery: unexpected DUP flag on initial send")
+	}
+	topicLen := int(first.Body[0])<<8 | int(first.Body[1])
+	firstID := uint16(first.Body[2+topicLen])<<8 | uint16(first.Body[2+topicLen+1])
+
+	// Act — subscriber drops the socket WITHOUT PUBACKing.
+	_ = sub.Close()
+	// Give the server a moment to run teardownConn and persist the
+	// inflight into the session attachment.
+	time.Sleep(100 * time.Millisecond)
+
+	// Subscriber reconnects with CleanStart=0.
+	resub, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatalf("dial resub: %v", err)
+	}
+	defer resub.Close()
+	if _, err := resub.Write(encodeConnectNoCleanStart(t, "resumer", 3600)); err != nil {
+		t.Fatalf("resume CONNECT: %v", err)
+	}
+	connack := readPacket(t, resub)
+	if connack.Type != mqtt.PacketConnack {
+		t.Fatalf("resume CONNACK type: got %v", connack.Type)
+	}
+	// SessionPresent should be 1 since CleanStart=0 and session existed.
+	if connack.Body[0] != 0x01 {
+		t.Errorf("resume SessionPresent: got 0x%02x, want 0x01", connack.Body[0])
+	}
+
+	// Assert — the inflight PUBLISH replays with DUP=1 + same packet id.
+	replay := readPacket(t, resub)
+	if replay.Type != mqtt.PacketPublish {
+		t.Fatalf("replay type: got %v, want PUBLISH", replay.Type)
+	}
+	if replay.Flags&0x08 == 0 {
+		t.Error("replay: DUP flag not set")
+	}
+	replayTopicLen := int(replay.Body[0])<<8 | int(replay.Body[1])
+	replayID := uint16(replay.Body[2+replayTopicLen])<<8 | uint16(replay.Body[2+replayTopicLen+1])
+	if replayID != firstID {
+		t.Errorf("replay packet id: got %d, want %d (same as original)", replayID, firstID)
+	}
+	topic := string(replay.Body[2 : 2+replayTopicLen])
+	if topic != "evt/one" {
+		t.Errorf("replay topic: got %q, want evt/one", topic)
+	}
+}
+
+// TestListener_QoS1_CleanStartWipesInflight verifies the opposite
+// path: a CleanStart=1 reconnect does NOT see the prior session's
+// unacked deliveries — Section 3.1.2.4's "discard any existing
+// Session" rule.
+func TestListener_QoS1_CleanStartWipesInflight(t *testing.T) {
+	// Arrange — same setup as the resume test up to the disconnect.
+	addr, _, _, cleanup := newTestListenerWithRouter(t)
+	defer cleanup()
+	sub, _ := net.Dial("tcp", addr)
+	_, _ = sub.Write(encodeConnectNoCleanStart(t, "wiper", 3600))
+	_ = readPacket(t, sub)
+	_, _ = sub.Write(buildSubscribeQoS(t, 1, "wipe/#", 1))
+	_ = readPacket(t, sub)
+	pub, _ := net.Dial("tcp", addr)
+	defer pub.Close()
+	mqttConnect(t, pub, "wipe-pub")
+	_, _ = pub.Write(buildPublishQoS0(t, "wipe/x", []byte("drop")))
+	_ = readPacket(t, sub) // the unacked PUBLISH
+	_ = sub.Close()
+	time.Sleep(100 * time.Millisecond)
+
+	// Act — reconnect with CleanStart=1.
+	resub, _ := net.Dial("tcp", addr)
+	defer resub.Close()
+	if _, err := resub.Write(encodeConnectWire(t, "wiper", true)); err != nil {
+		t.Fatalf("CONNECT: %v", err)
+	}
+	connack := readPacket(t, resub)
+	if connack.Body[0] != 0x00 {
+		t.Errorf("SessionPresent: got 0x%02x, want 0x00 (CleanStart wipes)", connack.Body[0])
+	}
+
+	// Assert — no replay frame arrives within the deadline.
+	_ = resub.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
+	buf := make([]byte, 1)
+	n, err := resub.Read(buf)
+	if err == nil && n > 0 {
+		t.Errorf("expected no replay on CleanStart=1; got 0x%02x", buf[0])
+	}
+}
