@@ -83,4 +83,12 @@ var (
 	// option is meaningless at <= 0 — a zero bound means "deliver
 	// zero times," which no caller intends.
 	ErrInvalidMaxDeliveryCount = errors.New("queue: max delivery count must be positive")
+
+	// ErrNameConflict is returned by CreateQueue when the supplied
+	// name is already taken by another model kind (log topic,
+	// pub/sub subject). Enforces the one-namespace-per-account rule
+	// from ADR-0004. Only fires when the Manager was constructed
+	// with WithNameExistsChecker; otherwise cross-model collisions
+	// are not detected at this layer.
+	ErrNameConflict = errors.New("queue: name already in use by another model kind")
 )

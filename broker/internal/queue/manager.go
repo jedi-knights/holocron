@@ -44,6 +44,13 @@ type Manager struct {
 	// files. Empty means the Manager runs purely in-memory; every
 	// queue gets a nullWAL. Set via WithStorageDir.
 	storageDir string
+	// nameTaken is the optional cross-model namespace guard. When
+	// set and the function returns true for the proposed queue
+	// name, CreateQueue returns ErrNameConflict. Called with the
+	// name only; the broker is expected to resolve the account.
+	// Nil skips the check — matches the no-cross-check path for
+	// unit tests that drive the Manager directly.
+	nameTaken func(name string) bool
 }
 
 // ManagerOption configures a Manager at construction. Options are
@@ -68,6 +75,20 @@ func WithClock(now func() time.Time) ManagerOption {
 // replayed by Recover (if the caller chooses to call it).
 func WithStorageDir(dir string) ManagerOption {
 	return func(m *Manager) { m.storageDir = dir }
+}
+
+// WithNameExistsChecker enables the ADR-0004 one-namespace-per-account
+// guard on CreateQueue: when fn returns true for the proposed queue
+// name, CreateQueue returns ErrNameConflict rather than registering
+// a second entry under that name. The caller is expected to consult
+// its log-topic registry (and future pub/sub persistent registry)
+// inside fn.
+//
+// Nil (the default) disables the check — callers driving the Manager
+// directly in tests or in a single-model deployment get the pre-slice-2
+// behavior.
+func WithNameExistsChecker(fn func(name string) bool) ManagerOption {
+	return func(m *Manager) { m.nameTaken = fn }
 }
 
 // QueueOption configures a queue at CreateQueue time. Options are
@@ -155,6 +176,16 @@ func NewManager(opts ...ManagerOption) *Manager {
 	return m
 }
 
+// HasQueue reports whether a queue of the given name is registered.
+// Pair with WithNameExistsChecker on a sibling log-topic registry to
+// enforce the ADR-0004 one-namespace-per-account rule from both sides.
+func (m *Manager) HasQueue(name string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	_, ok := m.queues[name]
+	return ok
+}
+
 // CreateQueue registers a new queue by name. Returns ErrQueueExists if
 // the name is already taken and ErrInvalidQueueName if the name is
 // empty or carries a reserved prefix (ADR-0006).
@@ -177,6 +208,15 @@ func (m *Manager) CreateQueue(name string, opts ...QueueOption) error {
 	}
 	if cfg.maxDeliveryCount < 0 {
 		return fmt.Errorf("%w: got %d", ErrInvalidMaxDeliveryCount, cfg.maxDeliveryCount)
+	}
+	// ADR-0004: cross-model namespace check. Done before the mutex
+	// so a long-running checker (e.g. registry walk) does not pin
+	// the Manager. The checker is expected to be cheap but we pay
+	// the small race window where a log topic could appear after
+	// the check and before we register — the mirror check in the
+	// log-topic create path closes that side.
+	if m.nameTaken != nil && m.nameTaken(name) {
+		return fmt.Errorf("%w: %q", ErrNameConflict, name)
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()

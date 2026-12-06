@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -98,7 +99,9 @@ func NewMemory() *Broker {
 	gm := groups.NewManager(groups.NewMemoryOffsetStore(), registry.PartitionsFor)
 	m := metrics.New()
 	core := broker.New(store, registry, broker.WithGroupManager(gm), broker.WithMetrics(m))
-	queues := brokerqueue.NewManager()
+	queues := brokerqueue.NewManager(
+		brokerqueue.WithNameExistsChecker(topicNameExistsIn(registry)),
+	)
 	tr := inproc.New(core)
 	tr.SetQueueManager(queues)
 	return &Broker{
@@ -108,6 +111,16 @@ func NewMemory() *Broker {
 		transport: tr,
 		metrics:   m,
 		queues:    queues,
+	}
+}
+
+// topicNameExistsIn returns a checker closure for queue.Manager's
+// WithNameExistsChecker option — true iff registry already knows a
+// log topic by that name (ADR-0004 cross-model namespace guard).
+func topicNameExistsIn(registry *topic.Registry) func(string) bool {
+	return func(name string) bool {
+		_, err := registry.Get(name)
+		return err == nil
 	}
 }
 
@@ -280,7 +293,10 @@ func NewDisk(dir string, opts ...DiskOption) (*Broker, error) {
 	if err := hydrateDedupFromTopic(store, core); err != nil {
 		return nil, fmt.Errorf("hydrate dedup: %w", err)
 	}
-	queues := brokerqueue.NewManager(brokerqueue.WithStorageDir(filepath.Join(dir, "queues")))
+	queues := brokerqueue.NewManager(
+		brokerqueue.WithStorageDir(filepath.Join(dir, "queues")),
+		brokerqueue.WithNameExistsChecker(topicNameExistsIn(registry)),
+	)
 	if _, err := queues.Recover(); err != nil {
 		return nil, fmt.Errorf("queue recover: %w", err)
 	}
@@ -340,8 +356,31 @@ func (b *Broker) UpdateTopicConfig(name string, retentionMs, segmentBytes int64)
 	return b.core.UpdateTopicConfig(name, retentionMs, segmentBytes)
 }
 
+// CreateTopic registers a new log topic. Rejects the create when the
+// supplied name is already in use as a queue (ADR-0004: one namespace
+// per account across log / queue / pub-sub). Internal metadata topics
+// that carry the reserved underscore prefix bypass this check — they
+// are not user-facing and cannot collide with queue names.
 func (b *Broker) CreateTopic(spec TopicSpec) error {
+	if b.queues != nil && !isReservedInternalName(spec.Name) && b.queues.HasQueue(spec.Name) {
+		return fmt.Errorf("%w: %q already registered as a queue", ErrNameConflict, spec.Name)
+	}
 	return b.registry.Create(spec)
+}
+
+// ErrNameConflict is returned by CreateTopic when the supplied name is
+// already registered as a queue. Re-exported from a Broker-level
+// sentinel (distinct from the queue package's internal one) so SDK
+// callers can detect the case without importing broker/internal.
+var ErrNameConflict = errors.New("embed: name already in use by another model kind")
+
+// isReservedInternalName matches the double-underscore convention
+// Holocron uses for broker-internal metadata topics
+// (__holocron_offsets, __holocron_dedup). These are not user-facing
+// and must bypass the cross-model namespace guard so NewDisk's own
+// bootstrap creates still succeed.
+func isReservedInternalName(name string) bool {
+	return strings.HasPrefix(name, "__holocron")
 }
 
 // Topics returns a snapshot of registered topics.
