@@ -1944,6 +1944,21 @@ func encodeBytes(buf, b []byte) []byte {
 	return append(buf, b...)
 }
 
+// decodeBytes returns a []byte header that slices directly into b
+// rather than allocating a fresh backing array and copying.
+//
+// Safety: callers of ReadFrame own a fresh []byte per frame and never
+// mutate the backing array after handing it to a decoder, so the
+// returned slice is stable for the lifetime of the frame. The
+// three-index slice form caps capacity to length so an accidental
+// append on the returned slice cannot overwrite the next field in b.
+//
+// Memory: the Record retains a reference to b until it is released,
+// which can pin the whole frame alive. For MemoryStore this means the
+// stored record's bytes live where ReadFrame put them — equivalent
+// footprint to the previous copy-into-fresh-buffer version. For
+// DiskStore the record is re-encoded into segment files on append and
+// the frame is released when the handler returns.
 func decodeBytes(b []byte) ([]byte, int, error) {
 	if len(b) < 4 {
 		return nil, 0, io.ErrUnexpectedEOF
@@ -1955,7 +1970,6 @@ func decodeBytes(b []byte) ([]byte, int, error) {
 	if n == 0 {
 		return nil, 4, nil
 	}
-	out := make([]byte, n)
-	copy(out, b[4:4+n])
-	return out, 4 + int(n), nil
+	end := 4 + int(n)
+	return b[4:end:end], end, nil
 }
