@@ -689,11 +689,21 @@ func (l *Listener) handleSubscribe(state *connState, flags byte, body []byte) er
 		// The handler closure captures state + grantedQoS so a
 		// late PUBLISH finds the live conn's write mutex + socket
 		// and picks the right delivery shape.
+		// Section 3.8.2.1.2: a SUBSCRIBE's Subscription Identifier
+		// (if present) MUST be echoed on every PUBLISH this
+		// subscription causes. Capture it once; the closure
+		// below stamps each delivery.
+		var subID *uint32
+		if sub.SubscriptionIdentifier != nil {
+			v := *sub.SubscriptionIdentifier
+			subID = &v
+		}
 		handler := func(topic string, payload []byte) {
 			p := Publish{
-				TopicName: topic,
-				Payload:   payload,
-				QoS:       grantedQoS,
+				TopicName:              topic,
+				Payload:                payload,
+				QoS:                    grantedQoS,
+				SubscriptionIdentifier: subID,
 			}
 			if grantedQoS == 1 {
 				id := state.allocPacketID()
