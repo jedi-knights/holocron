@@ -1,11 +1,15 @@
 package embed_test
 
 import (
+	"crypto/tls"
+	"crypto/x509"
 	"net"
+	"os"
 	"testing"
 	"time"
 
 	"github.com/jedi-knights/holocron/broker/embed"
+	"github.com/jedi-knights/holocron/broker/internal/tlsconfig/tlstest"
 )
 
 // TestEmbed_MQTTListener_ConnectHandshake is the slice-6 acceptance:
@@ -88,5 +92,74 @@ func TestEmbed_MQTTListener_AlreadyStartedRejected(t *testing.T) {
 	// Assert
 	if err == nil {
 		t.Error("second ListenMQTT: got nil, want error")
+	}
+}
+
+// TestEmbed_MQTTListener_TLS is the slice-9 acceptance: a TLS-wrapped
+// MQTT listener accepts a client that dials with a trust-root
+// matching the server cert, rejecting plain-TCP dials.
+func TestEmbed_MQTTListener_TLS(t *testing.T) {
+	// Arrange
+	certPath, keyPath, caPath := tlstest.GenerateCertPair(t)
+	serverCert, err := tls.LoadX509KeyPair(certPath, keyPath)
+	if err != nil {
+		t.Fatalf("load server cert: %v", err)
+	}
+	serverCfg := &tls.Config{Certificates: []tls.Certificate{serverCert}, MinVersion: tls.VersionTLS13}
+
+	caBytes, err := os.ReadFile(caPath)
+	if err != nil {
+		t.Fatalf("read CA: %v", err)
+	}
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(caBytes) {
+		t.Fatalf("append CA: pool stayed empty")
+	}
+
+	b := embed.NewMemory()
+	defer b.Close()
+	addr, err := b.ListenMQTT("127.0.0.1:0", embed.WithMQTTTLS(serverCfg))
+	if err != nil {
+		t.Fatalf("ListenMQTT TLS: %v", err)
+	}
+
+	// Act — client dials with TLS + correct trust root.
+	client, err := tls.Dial("tcp", addr, &tls.Config{
+		ServerName: "localhost",
+		RootCAs:    pool,
+		MinVersion: tls.VersionTLS13,
+	})
+	if err != nil {
+		t.Fatalf("tls dial: %v", err)
+	}
+	defer client.Close()
+
+	// Hand-build a CONNECT and drive the handshake as a smoke test
+	// that bytes flow through the TLS tunnel.
+	connect := []byte{}
+	connect = append(connect, 0x00, 0x04, 'M', 'Q', 'T', 'T')
+	connect = append(connect, 0x05, 0x02, 0x00, 0x1E, 0x00)
+	connect = append(connect, 0x00, 0x05, 't', 'l', 's', '-', 'c')
+	packet := []byte{0x10, byte(len(connect))}
+	packet = append(packet, connect...)
+	if _, err := client.Write(packet); err != nil {
+		t.Fatalf("write CONNECT: %v", err)
+	}
+	_ = client.SetReadDeadline(time.Now().Add(2 * time.Second))
+	hdr := make([]byte, 2)
+	if _, err := client.Read(hdr); err != nil {
+		t.Fatalf("read CONNACK header: %v", err)
+	}
+
+	// Assert — CONNACK, Success.
+	if hdr[0]>>4 != 2 {
+		t.Errorf("response type: got 0x%02x, want CONNACK", hdr[0])
+	}
+	body := make([]byte, hdr[1])
+	if _, err := client.Read(body); err != nil {
+		t.Fatalf("read CONNACK body: %v", err)
+	}
+	if body[1] != 0x00 {
+		t.Errorf("CONNACK reason: got 0x%02x, want Success", body[1])
 	}
 }

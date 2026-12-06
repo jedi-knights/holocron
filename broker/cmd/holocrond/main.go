@@ -60,6 +60,11 @@ func run(args []string) error {
 	authIssuerKey := fs.String("auth-issuer-key", envOrDefault("HOLOCRON_AUTH_ISSUER_KEY", ""), "PEM-encoded Ed25519 public key (PKIX) — presence enables JWT-required auth on the wire listener")
 	authDenylist := fs.String("auth-denylist", envOrDefault("HOLOCRON_AUTH_DENYLIST", ""), "path to a denylist file (one subject per line); reloaded on SIGHUP")
 	mqttListen := fs.String("mqtt-listen", envOrDefault("HOLOCRON_MQTT_LISTEN", ""), "TCP address for the MQTT 5.0 listener (empty disables MQTT; conventional value is :1883)")
+	mqttTLSCert := fs.String("mqtt-tls-cert", envOrDefault("HOLOCRON_MQTT_TLS_CERT", ""), "PEM cert chain for the MQTT listener (presence enables TLS — conventional MQTT TLS port is :8883)")
+	mqttTLSKey := fs.String("mqtt-tls-key", envOrDefault("HOLOCRON_MQTT_TLS_KEY", ""), "PEM private key matching --mqtt-tls-cert")
+	mqttTLSClientCA := fs.String("mqtt-tls-client-ca", envOrDefault("HOLOCRON_MQTT_TLS_CLIENT_CA", ""), "PEM CA bundle for MQTT client-cert verification (optional mTLS unless --mqtt-tls-require-client-cert)")
+	mqttTLSRequireClient := fs.Bool("mqtt-tls-require-client-cert", boolEnvOrDefault("HOLOCRON_MQTT_TLS_REQUIRE_CLIENT_CERT", false), "reject MQTT clients that do not present a cert verified by --mqtt-tls-client-ca")
+	mqttTLSMinVer := fs.String("mqtt-tls-min-version", envOrDefault("HOLOCRON_MQTT_TLS_MIN_VERSION", "1.3"), "minimum TLS version for the MQTT listener: 1.2 or 1.3 (default 1.3)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -160,12 +165,25 @@ func run(args []string) error {
 	}
 
 	if *mqttListen != "" {
-		mqttAddr, err := b.ListenMQTT(*mqttListen)
+		mqttTLSCfg, _, err := loadWireTLS(*mqttTLSCert, *mqttTLSKey, *mqttTLSClientCA, *mqttTLSRequireClient, *mqttTLSMinVer)
+		if err != nil {
+			_ = b.Close()
+			return fmt.Errorf("mqtt tls: %w", err)
+		}
+		var mqttOpts []embed.MQTTOption
+		if mqttTLSCfg != nil {
+			mqttOpts = append(mqttOpts, embed.WithMQTTTLS(mqttTLSCfg))
+		}
+		mqttAddr, err := b.ListenMQTT(*mqttListen, mqttOpts...)
 		if err != nil {
 			_ = b.Close()
 			return fmt.Errorf("mqtt listen: %w", err)
 		}
-		fmt.Printf("mqtt listening on %s\n", mqttAddr)
+		scheme := "tcp"
+		if mqttTLSCfg != nil {
+			scheme = "mqtts"
+		}
+		fmt.Printf("mqtt listening on %s (%s)\n", mqttAddr, scheme)
 	}
 
 	// SIGHUP reloads the denylist file and rotates the wire TLS cert
