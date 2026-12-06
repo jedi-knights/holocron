@@ -454,10 +454,11 @@ func TestListener_Unsubscribe_StopsDelivery(t *testing.T) {
 	}
 }
 
-// TestListener_Publish_UnsupportedQoS_ClosesConn verifies slice-3's
-// QoS-0-only scope: a PUBLISH with QoS=1 (not yet implemented) closes
-// the conn rather than silently dropping or downgrading.
-func TestListener_Publish_UnsupportedQoS_ClosesConn(t *testing.T) {
+// TestListener_Publish_QoS2_ClosesConn — slice 4 adds QoS 1 but
+// still refuses QoS 2 (the downgrade-to-QoS-1 behavior ADR-0002
+// describes lands in a later slice). Verify the conn is closed
+// rather than silently coerced.
+func TestListener_Publish_QoS2_ClosesConn(t *testing.T) {
 	// Arrange
 	addr, _, _, cleanup := newTestListenerWithRouter(t)
 	defer cleanup()
@@ -465,13 +466,12 @@ func TestListener_Publish_UnsupportedQoS_ClosesConn(t *testing.T) {
 	defer conn.Close()
 	mqttConnect(t, conn, "qos-x")
 
-	// Build a PUBLISH with QoS=1 flag set in the fixed-header nibble.
-	// Flags = (QoS 1) << 1 = 0x02.
+	// Build a PUBLISH with QoS=2 flag (bits 1-2 of flag nibble = 0b10).
 	body := appendUTF8(nil, "x")
 	body = appendUint16(body, 1) // packet id
 	body = appendVarint(body, 0) // no properties
 	body = append(body, []byte("hi")...)
-	packet := []byte{byte(mqtt.PacketPublish)<<4 | 0x02}
+	packet := []byte{byte(mqtt.PacketPublish)<<4 | 0x04}
 	packet = appendVarint(packet, uint32(len(body)))
 	packet = append(packet, body...)
 	if _, err := conn.Write(packet); err != nil {
@@ -483,10 +483,123 @@ func TestListener_Publish_UnsupportedQoS_ClosesConn(t *testing.T) {
 	buf := make([]byte, 16)
 	_, err := conn.Read(buf)
 
-	// Assert — any error (EOF, closed, deadline-exceeded) is fine;
-	// we just need the server to not leave the client hanging with
-	// a silent downgrade.
+	// Assert — any error (EOF, closed, deadline-exceeded) is fine.
 	if err == nil {
-		t.Errorf("expected server to close conn on QoS 1 publish; got no error")
+		t.Errorf("expected server to close conn on QoS 2 publish; got no error")
+	}
+}
+
+// buildPublishQoS1 crafts a PUBLISH packet at QoS 1 with a packet
+// identifier in the variable header.
+func buildPublishQoS1(t *testing.T, packetID uint16, topic string, payload []byte) []byte {
+	t.Helper()
+	body := appendUTF8(nil, topic)
+	body = appendUint16(body, packetID)
+	body = appendVarint(body, 0) // no properties
+	body = append(body, payload...)
+	out := []byte{byte(mqtt.PacketPublish)<<4 | 0x02}
+	out = appendVarint(out, uint32(len(body)))
+	return append(out, body...)
+}
+
+// buildSubscribeQoS crafts a SUBSCRIBE packet with a configurable
+// per-filter QoS in the subscription-options byte.
+func buildSubscribeQoS(t *testing.T, packetID uint16, filter string, qos uint8) []byte {
+	t.Helper()
+	body := appendUint16(nil, packetID)
+	body = appendVarint(body, 0) // no properties
+	body = appendUTF8(body, filter)
+	body = append(body, qos&0x03)
+	out := []byte{byte(mqtt.PacketSubscribe)<<4 | 0x02}
+	out = appendVarint(out, uint32(len(body)))
+	return append(out, body...)
+}
+
+// TestListener_PublishQoS1_PubackRoundTrip is the slice-4 acceptance
+// for the publisher side: a PUBLISH at QoS 1 gets a PUBACK carrying
+// the same packet identifier.
+func TestListener_PublishQoS1_PubackRoundTrip(t *testing.T) {
+	// Arrange
+	addr, _, _, cleanup := newTestListenerWithRouter(t)
+	defer cleanup()
+	conn, _ := net.Dial("tcp", addr)
+	defer conn.Close()
+	mqttConnect(t, conn, "pub-q1")
+
+	// Act
+	if _, err := conn.Write(buildPublishQoS1(t, 1234, "orders/new", []byte("ord-42"))); err != nil {
+		t.Fatalf("write PUBLISH: %v", err)
+	}
+	resp := readPacket(t, conn)
+
+	// Assert — PUBACK, same packet id, Success.
+	if resp.Type != mqtt.PacketPuback {
+		t.Fatalf("response type: got %v, want PUBACK", resp.Type)
+	}
+	if len(resp.Body) < 2 {
+		t.Fatalf("PUBACK body short: %x", resp.Body)
+	}
+	gotID := uint16(resp.Body[0])<<8 | uint16(resp.Body[1])
+	if gotID != 1234 {
+		t.Errorf("packet id: got %d, want 1234", gotID)
+	}
+}
+
+// TestListener_DeliveryAtGrantedQoS1 is the slice-4 acceptance for
+// the subscriber side: a SUBSCRIBE granted at QoS 1 receives a
+// QoS-1 PUBLISH carrying a server-chosen packet identifier. The
+// subscriber's PUBACK clears the inflight entry — the server
+// accepts the ack without closing the conn.
+func TestListener_DeliveryAtGrantedQoS1(t *testing.T) {
+	// Arrange
+	addr, _, _, cleanup := newTestListenerWithRouter(t)
+	defer cleanup()
+	sub, _ := net.Dial("tcp", addr)
+	defer sub.Close()
+	pub, _ := net.Dial("tcp", addr)
+	defer pub.Close()
+	mqttConnect(t, sub, "sub-q1")
+	mqttConnect(t, pub, "pub-q1")
+
+	// Subscribe at QoS 1.
+	_, _ = sub.Write(buildSubscribeQoS(t, 1, "orders/#", 1))
+	suback := readPacket(t, sub)
+	if suback.Type != mqtt.PacketSuback {
+		t.Fatalf("response: got %v, want SUBACK", suback.Type)
+	}
+	if suback.Body[len(suback.Body)-1] != 0x01 {
+		t.Errorf("granted QoS reason: got 0x%02x, want 0x01", suback.Body[len(suback.Body)-1])
+	}
+
+	// Act — publish at QoS 0 so the test does not race with the
+	// publisher-side PUBACK (that path is covered separately).
+	_, _ = pub.Write(buildPublishQoS0(t, "orders/new", []byte("ord-9")))
+	frame := readPacket(t, sub)
+
+	// Assert — delivered frame is PUBLISH, QoS bits = 0b10 in flags.
+	if frame.Type != mqtt.PacketPublish {
+		t.Fatalf("delivered: got %v, want PUBLISH", frame.Type)
+	}
+	if (frame.Flags>>1)&0x03 != 1 {
+		t.Errorf("delivered QoS: got %d, want 1", (frame.Flags>>1)&0x03)
+	}
+	// Variable header layout at QoS 1: topic + packet id + property length + payload.
+	topicLen := int(frame.Body[0])<<8 | int(frame.Body[1])
+	assignedID := uint16(frame.Body[2+topicLen])<<8 | uint16(frame.Body[2+topicLen+1])
+	if assignedID == 0 {
+		t.Error("server assigned packet id 0 (reserved)")
+	}
+
+	// Subscriber acks — PUBACK is Packet Identifier (short form).
+	pubackPkt := []byte{byte(mqtt.PacketPuback) << 4, 0x02, byte(assignedID >> 8), byte(assignedID)}
+	if _, err := sub.Write(pubackPkt); err != nil {
+		t.Fatalf("write PUBACK: %v", err)
+	}
+	// Give the server a moment to process; then publish once more
+	// and read — the conn must still be alive and deliver.
+	_, _ = pub.Write(buildPublishQoS0(t, "orders/new", []byte("ord-10")))
+	second := readPacket(t, sub)
+	if second.Type != mqtt.PacketPublish {
+		t.Fatalf("second delivered: got %v, want PUBLISH", second.Type)
 	}
 }

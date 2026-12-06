@@ -153,12 +153,23 @@ func (l *Listener) acceptLoop(nl net.Listener) {
 // SUBSCRIBE/UNSUBSCRIBE mutate. Writes to the socket are serialised
 // through writeMu so handler goroutines (one per registered filter)
 // cannot interleave frame bytes with the main loop's responses.
+//
+// QoS 1 bookkeeping (slice 4): subQoS maps each filter to the QoS
+// level the subscriber was granted so delivery can pick the right
+// packet shape; outboundInflight tracks packet identifiers handed
+// out to this subscriber that are still awaiting PUBACK; nextPktID
+// is the monotonic allocator for those identifiers.
 type connState struct {
 	conn     net.Conn
 	writeMu  sync.Mutex
 	subs     map[string]*pubsub.Subscription
+	subQoS   map[string]uint8
 	subsMu   sync.Mutex
 	clientID string
+
+	inflightMu       sync.Mutex
+	outboundInflight map[uint16]struct{}
+	nextPktID        uint16
 }
 
 func (c *connState) send(b []byte) error {
@@ -166,6 +177,36 @@ func (c *connState) send(b []byte) error {
 	defer c.writeMu.Unlock()
 	_, err := c.conn.Write(b)
 	return err
+}
+
+// allocPacketID hands out the next MQTT packet identifier for
+// QoS-1 server-to-client PUBLISH. Values are 1..65535 (zero is
+// reserved per Section 2.2.1). Wraps around when the inflight set
+// is small enough; if a conflict is detected (the allocator looped
+// back onto a still-inflight id), returns 0 to signal "no id
+// available" — the caller must drop the delivery.
+func (c *connState) allocPacketID() uint16 {
+	c.inflightMu.Lock()
+	defer c.inflightMu.Unlock()
+	// Try up to 65535 steps so a conn with an exhausted window
+	// terminates the search rather than looping forever.
+	for i := 0; i < 0xFFFF; i++ {
+		c.nextPktID++
+		if c.nextPktID == 0 {
+			c.nextPktID = 1
+		}
+		if _, used := c.outboundInflight[c.nextPktID]; !used {
+			c.outboundInflight[c.nextPktID] = struct{}{}
+			return c.nextPktID
+		}
+	}
+	return 0
+}
+
+func (c *connState) ackInflight(id uint16) {
+	c.inflightMu.Lock()
+	defer c.inflightMu.Unlock()
+	delete(c.outboundInflight, id)
 }
 
 // handleConn is the per-connection state machine. CONNECT → CONNACK
@@ -188,9 +229,11 @@ func (l *Listener) handleConn(conn net.Conn) {
 		return
 	}
 	state := &connState{
-		conn:     conn,
-		subs:     make(map[string]*pubsub.Subscription),
-		clientID: clientID,
+		conn:             conn,
+		subs:             make(map[string]*pubsub.Subscription),
+		subQoS:           make(map[string]uint8),
+		outboundInflight: make(map[uint16]struct{}),
+		clientID:         clientID,
 	}
 	// Ensure every router subscription owned by this conn is
 	// unregistered on exit, and the session is Released so the
@@ -224,6 +267,10 @@ func (l *Listener) handleConn(conn net.Conn) {
 			if err := l.handleUnsubscribe(state, f.Flags, f.Body); err != nil {
 				return
 			}
+		case PacketPuback:
+			if err := l.handlePuback(state, f.Body); err != nil {
+				return
+			}
 		default:
 			return
 		}
@@ -251,9 +298,11 @@ func (l *Listener) teardownConn(state *connState) {
 }
 
 // handlePublish fans one MQTT PUBLISH out through the pub/sub
-// router. Slice 3 handles QoS 0 only — any non-zero QoS closes the
-// conn (a later slice adds QoS 1 with PUBACK). Fixed-header flags
-// carry DUP/QoS/Retain per Section 3.3.1.
+// router. QoS 0 is fire-and-forget; QoS 1 fans out then responds
+// with PUBACK so the publisher knows the server accepted the
+// message (Section 4.3.2). QoS 2 is not supported and closes the
+// conn — a later slice may add the downgrade-to-QoS-1 behavior
+// ADR-0002 describes.
 func (l *Listener) handlePublish(state *connState, flags byte, body []byte) error {
 	if l.router == nil {
 		return errors.New("mqtt: pub/sub router not configured")
@@ -262,20 +311,35 @@ func (l *Listener) handlePublish(state *connState, flags byte, body []byte) erro
 	if err != nil {
 		return err
 	}
-	if pub.QoS != 0 {
-		// Slice 3 scope: QoS 0 only. Close the conn so the client
-		// retries with QoS 0 or escalates — silent downgrade would
-		// break conformance.
-		return fmt.Errorf("mqtt: QoS %d not yet supported", pub.QoS)
+	if pub.QoS > 1 {
+		return fmt.Errorf("mqtt: QoS %d not supported", pub.QoS)
 	}
 	if pub.Retain {
 		_, err = l.router.PublishRetained(pub.TopicName, pub.Payload)
 	} else {
 		_, err = l.router.Publish(pub.TopicName, pub.Payload)
 	}
-	// Publish errors on an invalid topic are protocol errors on
-	// the client side — close the conn so the client sees it.
-	return err
+	if err != nil {
+		return err
+	}
+	if pub.QoS == 1 {
+		return state.send(EncodePuback(Puback{PacketIdentifier: pub.PacketIdentifier}))
+	}
+	return nil
+}
+
+// handlePuback clears the inflight entry for a packet identifier
+// the server delivered to this subscriber at QoS 1. Slice 4 does
+// not persist the inflight map; a missing packet id is tolerated
+// (idempotent ack) so a client retrying PUBACKs does not get
+// disconnected.
+func (l *Listener) handlePuback(state *connState, body []byte) error {
+	puback, err := DecodePuback(body)
+	if err != nil {
+		return err
+	}
+	state.ackInflight(puback.PacketIdentifier)
+	return nil
 }
 
 // handleSubscribe registers each requested filter with the router
@@ -298,15 +362,34 @@ func (l *Listener) handleSubscribe(state *connState, flags byte, body []byte) er
 	reasons := make([]ReasonCode, 0, len(sub.Filters))
 	for _, f := range sub.Filters {
 		filter := f.Filter
-		// The handler closure captures state so a late PUBLISH
-		// finds the live conn's write mutex + socket.
+		// Broker caps the granted QoS at 1 (MaximumQoS in CONNACK).
+		// A subscribe that asks for QoS 2 is served at QoS 1 —
+		// MQTT 5.0 §3.9.3 allows "any QoS less than or equal to
+		// the requested QoS" as a legal grant.
+		grantedQoS := f.QoS
+		if grantedQoS > 1 {
+			grantedQoS = 1
+		}
+		// The handler closure captures state + grantedQoS so a
+		// late PUBLISH finds the live conn's write mutex + socket
+		// and picks the right delivery shape.
 		handler := func(topic string, payload []byte) {
-			frame := EncodePublish(Publish{
+			p := Publish{
 				TopicName: topic,
-				QoS:       0, // slice 3: deliver at QoS 0 regardless of sub QoS
 				Payload:   payload,
-			})
-			_ = state.send(frame)
+				QoS:       grantedQoS,
+			}
+			if grantedQoS == 1 {
+				id := state.allocPacketID()
+				if id == 0 {
+					// Packet-id window exhausted — drop. A
+					// later slice adds backpressure + a
+					// bounded pending queue.
+					return
+				}
+				p.PacketIdentifier = id
+			}
+			_ = state.send(EncodePublish(p))
 		}
 		rsub, err := l.router.Subscribe(filter, handler)
 		if err != nil {
@@ -321,8 +404,11 @@ func (l *Listener) handleSubscribe(state *connState, flags byte, body []byte) er
 			_ = l.router.Unsubscribe(prior)
 		}
 		state.subs[filter] = rsub
+		state.subQoS[filter] = grantedQoS
 		state.subsMu.Unlock()
-		reasons = append(reasons, ReasonSuccess)
+		// The reason code the client receives mirrors the granted
+		// QoS: 0x00 for QoS 0, 0x01 for QoS 1 (Section 3.9.3).
+		reasons = append(reasons, ReasonCode(grantedQoS))
 	}
 	return state.send(EncodeSuback(sub.PacketIdentifier, reasons))
 }
@@ -346,6 +432,7 @@ func (l *Listener) handleUnsubscribe(state *connState, flags byte, body []byte) 
 		prior, ok := state.subs[filter]
 		if ok {
 			delete(state.subs, filter)
+			delete(state.subQoS, filter)
 		}
 		state.subsMu.Unlock()
 		if !ok {
