@@ -160,15 +160,16 @@ func (l *Listener) acceptLoop(nl net.Listener) {
 // out to this subscriber that are still awaiting PUBACK; nextPktID
 // is the monotonic allocator for those identifiers.
 type connState struct {
-	conn     net.Conn
-	writeMu  sync.Mutex
-	subs     map[string]*pubsub.Subscription
-	subQoS   map[string]uint8
-	subsMu   sync.Mutex
-	clientID string
+	conn       net.Conn
+	writeMu    sync.Mutex
+	subs       map[string]*pubsub.Subscription
+	subQoS     map[string]uint8
+	subsMu     sync.Mutex
+	clientID   string
+	cleanStart bool
 
 	inflightMu       sync.Mutex
-	outboundInflight map[uint16]struct{}
+	outboundInflight map[uint16]pendingDelivery
 	nextPktID        uint16
 }
 
@@ -177,6 +178,16 @@ func (c *connState) send(b []byte) error {
 	defer c.writeMu.Unlock()
 	_, err := c.conn.Write(b)
 	return err
+}
+
+// recordInflight registers a QoS-1 delivery awaiting PUBACK. The
+// full pendingDelivery is stored (not just the id) so a disconnect
+// mid-flight can persist the body into the session attachment for
+// redelivery (slice 5).
+func (c *connState) recordInflight(id uint16, d pendingDelivery) {
+	c.inflightMu.Lock()
+	defer c.inflightMu.Unlock()
+	c.outboundInflight[id] = d
 }
 
 // allocPacketID hands out the next MQTT packet identifier for
@@ -196,7 +207,6 @@ func (c *connState) allocPacketID() uint16 {
 			c.nextPktID = 1
 		}
 		if _, used := c.outboundInflight[c.nextPktID]; !used {
-			c.outboundInflight[c.nextPktID] = struct{}{}
 			return c.nextPktID
 		}
 	}
@@ -207,6 +217,19 @@ func (c *connState) ackInflight(id uint16) {
 	c.inflightMu.Lock()
 	defer c.inflightMu.Unlock()
 	delete(c.outboundInflight, id)
+}
+
+// snapshotInflight returns a shallow copy of the inflight map plus
+// the next-id cursor. Called by teardownConn when persisting into
+// the session attachment.
+func (c *connState) snapshotInflight() (map[uint16]pendingDelivery, uint16) {
+	c.inflightMu.Lock()
+	defer c.inflightMu.Unlock()
+	out := make(map[uint16]pendingDelivery, len(c.outboundInflight))
+	for k, v := range c.outboundInflight {
+		out[k] = v
+	}
+	return out, c.nextPktID
 }
 
 // handleConn is the per-connection state machine. CONNECT → CONNACK
@@ -224,7 +247,7 @@ func (l *Listener) handleConn(conn net.Conn) {
 	}()
 
 	r := bufio.NewReader(conn)
-	clientID, ok := l.doHandshake(conn, r)
+	hs, ok := l.doHandshake(conn, r)
 	if !ok {
 		return
 	}
@@ -232,8 +255,32 @@ func (l *Listener) handleConn(conn net.Conn) {
 		conn:             conn,
 		subs:             make(map[string]*pubsub.Subscription),
 		subQoS:           make(map[string]uint8),
-		outboundInflight: make(map[uint16]struct{}),
-		clientID:         clientID,
+		outboundInflight: make(map[uint16]pendingDelivery),
+		clientID:         hs.clientID,
+		cleanStart:       hs.cleanStart,
+	}
+	// Non-CleanStart reconnect that resumed a prior attachment:
+	// redeliver every stashed inflight message with DUP=1 so the
+	// subscriber side of the QoS-1 correlation still matches.
+	if hs.priorAttachment != nil {
+		state.inflightMu.Lock()
+		state.nextPktID = hs.priorAttachment.NextPacketID
+		for id, d := range hs.priorAttachment.Inflight {
+			state.outboundInflight[id] = d
+		}
+		state.inflightMu.Unlock()
+		for id, d := range hs.priorAttachment.Inflight {
+			frame := EncodePublish(Publish{
+				TopicName:        d.Topic,
+				Payload:          d.Payload,
+				QoS:              d.QoS,
+				PacketIdentifier: id,
+				DUP:              true,
+			})
+			if err := state.send(frame); err != nil {
+				return
+			}
+		}
 	}
 	// Ensure every router subscription owned by this conn is
 	// unregistered on exit, and the session is Released so the
@@ -281,6 +328,13 @@ func (l *Listener) handleConn(conn net.Conn) {
 // plus the session entry. Called from handleConn's exit defer so
 // both the happy path (DISCONNECT) and the error path (socket drop)
 // run the same cleanup.
+//
+// Slice 5: when the conn ran with CleanStart=false and had QoS-1
+// deliveries awaiting PUBACK, stash those into the session
+// Attachment so the next CONNECT with the same ClientID resumes
+// them with DUP=1. CleanStart=true wipes the attachment so a
+// client opting into fresh-session semantics does not rediscover
+// old inflight state.
 func (l *Listener) teardownConn(state *connState) {
 	state.subsMu.Lock()
 	subs := make([]*pubsub.Subscription, 0, len(state.subs))
@@ -294,6 +348,14 @@ func (l *Listener) teardownConn(state *connState) {
 			_ = l.router.Unsubscribe(s)
 		}
 	}
+	inflight, next := state.snapshotInflight()
+	var attach *mqttSessionAttachment
+	if !state.cleanStart && len(inflight) > 0 {
+		attach = &mqttSessionAttachment{Inflight: inflight, NextPacketID: next}
+	}
+	// Ignore errors: the session may have been swept already, in
+	// which case the attachment is moot.
+	_ = l.sessions.SetAttachment(state.clientID, attach)
 	_ = l.sessions.Release(state.clientID)
 }
 
@@ -388,6 +450,18 @@ func (l *Listener) handleSubscribe(state *connState, flags byte, body []byte) er
 					return
 				}
 				p.PacketIdentifier = id
+				// Record BEFORE the write so a disconnect
+				// between the two sees the entry and
+				// teardownConn stashes it. The payload is
+				// copied because the router owns the slice
+				// handed to the handler only for the duration
+				// of the call.
+				state.recordInflight(id, pendingDelivery{
+					Topic:    topic,
+					Payload:  append([]byte(nil), payload...),
+					QoS:      grantedQoS,
+					PacketID: id,
+				})
 			}
 			_ = state.send(EncodePublish(p))
 		}
@@ -448,12 +522,23 @@ func (l *Listener) handleUnsubscribe(state *connState, flags byte, body []byte) 
 	return state.send(EncodeUnsuback(unsub.PacketIdentifier, reasons))
 }
 
+// handshakeResult carries everything handleConn needs to seed the
+// per-conn state after a successful CONNECT: the registered client
+// id, the CleanStart flag (teardownConn consults it to decide
+// whether to persist inflight), and any prior session attachment
+// that the new conn should resume.
+type handshakeResult struct {
+	clientID        string
+	cleanStart      bool
+	priorAttachment *mqttSessionAttachment
+}
+
 // doHandshake reads the first frame on a new conn, expects it to be
 // CONNECT, validates the protocol + client-id, and sends the
-// matching CONNACK. Returns the registered client id on success and
-// false (with the conn still open) on any failure — the deferred
-// Close will drop the socket.
-func (l *Listener) doHandshake(conn net.Conn, r *bufio.Reader) (string, bool) {
+// matching CONNACK. Returns a populated handshakeResult on success
+// and ok=false (with the conn still open) on any failure — the
+// deferred Close in the caller drops the socket.
+func (l *Listener) doHandshake(conn net.Conn, r *bufio.Reader) (handshakeResult, bool) {
 	// The spec allows an idle keep-alive-free connect; a short
 	// read deadline here keeps resource usage bounded if a
 	// scanner / port-scanner opens the port without ever sending.
@@ -461,51 +546,43 @@ func (l *Listener) doHandshake(conn net.Conn, r *bufio.Reader) (string, bool) {
 	f, err := ReadFrame(r)
 	_ = conn.SetReadDeadline(time.Time{})
 	if err != nil {
-		return "", false
+		return handshakeResult{}, false
 	}
 	if f.Type != PacketConnect {
-		// Section 3.1 requires CONNECT as the first packet. Any
-		// other type is a protocol violation; close silently.
-		return "", false
+		return handshakeResult{}, false
 	}
 
 	connect, err := DecodeConnect(f.Body)
 	if err != nil {
-		return "", false
+		return handshakeResult{}, false
 	}
 
-	// Protocol validation — any non-5.0 CONNECT is rejected with
-	// the appropriate reason code so compliant clients retry on
-	// a supported version.
 	if connect.ProtocolName != "MQTT" || connect.ProtocolVersion != ProtocolVersion50 {
 		writeConnackFailure(conn, ReasonUnsupportedProtocolVersion, "server requires MQTT 5.0")
-		return "", false
+		return handshakeResult{}, false
 	}
 	if connect.ClientID == "" {
-		// Server-assigned client IDs are legal (Section 3.1.3.1)
-		// but deferred — slice 2 requires the client to pick one.
 		writeConnackFailure(conn, ReasonClientIdentifierNotValid, "client id required")
-		return "", false
+		return handshakeResult{}, false
 	}
 
-	// SessionPresent is true if (a) the Client ID already had a
-	// session AND (b) CleanStart is false (Section 3.2.2.1.1).
-	// A second CONNECT against an already-attached session is a
-	// takeover request — slice 2 does not yet support takeover and
-	// returns SessionTakenOver so the client sees an unambiguous
-	// signal.
 	if l.sessions.IsAttached(connect.ClientID) {
 		writeConnackFailure(conn, ReasonSessionTakenOver, "client id already attached")
-		return "", false
+		return handshakeResult{}, false
 	}
-	_, existed := l.sessions.Get(connect.ClientID)
+	priorSess, existed := l.sessions.Get(connect.ClientID)
 	sessionExisted := existed == nil
+	var attachment *mqttSessionAttachment
+	if sessionExisted && !connect.CleanStart {
+		// Retrieve any slice-5 attachment from the prior session so
+		// handleConn can replay inflight PUBLISHes with DUP=1.
+		if a, ok := priorSess.Attachment.(*mqttSessionAttachment); ok {
+			attachment = a
+		}
+	}
 	if connect.CleanStart && sessionExisted {
-		// Spec requires discarding the prior session. slice 5's
-		// persisted session table makes this consequential —
-		// here we just drop the entry so Acquire builds a fresh
-		// one. Touch the attached flag via Acquire+Release
-		// pattern.
+		// Spec: discard prior session + its attachment.
+		_ = l.sessions.SetAttachment(connect.ClientID, nil)
 		_ = l.sessions.Release(connect.ClientID)
 		sessionExisted = false
 	}
@@ -516,12 +593,9 @@ func (l *Listener) doHandshake(conn net.Conn, r *bufio.Reader) (string, bool) {
 	}
 	if _, err := l.sessions.Acquire(connect.ClientID, expiry); err != nil {
 		writeConnackFailure(conn, ReasonUnspecifiedError, err.Error())
-		return "", false
+		return handshakeResult{}, false
 	}
 
-	// CONNACK: MaximumQoS=1 declares to the client that QoS 2
-	// publishes are not honored at full fidelity (ADR-0002); the
-	// handler layer downgrades them in a later slice.
 	maxQoS := uint8(1)
 	retainAvail := uint8(1)
 	connack := Connack{
@@ -532,9 +606,13 @@ func (l *Listener) doHandshake(conn net.Conn, r *bufio.Reader) (string, bool) {
 	}
 	if _, err := conn.Write(EncodeConnack(connack)); err != nil {
 		_ = l.sessions.Release(connect.ClientID)
-		return "", false
+		return handshakeResult{}, false
 	}
-	return connect.ClientID, true
+	return handshakeResult{
+		clientID:        connect.ClientID,
+		cleanStart:      connect.CleanStart,
+		priorAttachment: attachment,
+	}, true
 }
 
 // writeConnackFailure sends a CONNACK carrying reason + an optional
