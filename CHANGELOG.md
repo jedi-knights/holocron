@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.49.0 (2026-12-06)
+
+### Features
+
+- **broker/pubsub,proto:** server dispatch + long-poll Subscribe + drop metric — slice 4 of M2 (#117) (5decc0c)
+
 ## 0.48.0 (2026-12-06)
 
 ### Features
