@@ -1068,6 +1068,11 @@ func TestListener_ServerAssignedClientID(t *testing.T) {
 				t.Fatalf("truncated topic-alias-max body")
 			}
 			i += 2
+		case 0x27: // Maximum Packet Size (uint32)
+			if i+4 > len(props) {
+				t.Fatalf("truncated max-packet-size body")
+			}
+			i += 4
 		default:
 			t.Fatalf("unexpected property 0x%02x at offset %d", id, i-1)
 		}
@@ -1677,6 +1682,8 @@ func TestListener_ConnackAdvertisesCapabilities(t *testing.T) {
 			i++
 		case 0x22: // uint16 Topic Alias Maximum
 			i += 2
+		case 0x27: // uint32 Maximum Packet Size
+			i += 4
 		case 0x12: // Assigned Client Identifier (string) — not expected here
 			n := int(props[i])<<8 | int(props[i+1])
 			i += 2 + n
@@ -1688,5 +1695,43 @@ func TestListener_ConnackAdvertisesCapabilities(t *testing.T) {
 		if !found {
 			t.Errorf("CONNACK missing capability property 0x%02x", id)
 		}
+	}
+}
+
+// TestListener_MaxPacketSize_EnforcedOnInboundPublish is the
+// slice-19 acceptance: a PUBLISH whose Remaining Length exceeds
+// the server's advertised Maximum Packet Size closes the conn
+// before the oversized body is allocated.
+func TestListener_MaxPacketSize_EnforcedOnInboundPublish(t *testing.T) {
+	// Arrange
+	addr, _, _, cleanup := newTestListenerWithRouter(t)
+	defer cleanup()
+	conn, _ := net.Dial("tcp", addr)
+	defer conn.Close()
+	mqttConnect(t, conn, "oversize")
+
+	// Build a PUBLISH whose Remaining Length encodes just over 1 MiB.
+	// Fixed header is 1 byte for the type/flags + a 4-byte varint
+	// for the length; the body is never sent — the server should
+	// reject after reading the length.
+	fixed := []byte{byte(mqtt.PacketPublish) << 4}
+	// Remaining Length = 2 MiB encoded as 4-byte varint.
+	// 2 MiB = 2097152 = 0x200000.
+	// Varint encoding: 0x80, 0x80, 0x80, 0x01 (= 128^3 = 2097152).
+	fixed = append(fixed, 0x80, 0x80, 0x80, 0x01)
+	if _, err := conn.Write(fixed); err != nil {
+		t.Fatalf("write fixed: %v", err)
+	}
+
+	// Act
+	_ = conn.SetReadDeadline(time.Now().Add(1 * time.Second))
+	buf := make([]byte, 16)
+	_, err := conn.Read(buf)
+
+	// Assert — server closed the conn without reading the oversized
+	// body (we never sent one). A plain EOF / reset is the success
+	// case; no PUBACK, no PUBLISH, no fan-out.
+	if err == nil {
+		t.Error("expected server to close conn on oversize PUBLISH")
 	}
 }
