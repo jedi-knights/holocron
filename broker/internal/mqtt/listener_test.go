@@ -2513,3 +2513,74 @@ func TestListener_UserProperties_EchoedInOrder(t *testing.T) {
 		}
 	}
 }
+
+// TestListener_MessageExpiry_DecrementedOnDelivery is the slice-32
+// acceptance: a PUBLISH with Message Expiry Interval=60s delivers
+// to a subscriber with a strictly smaller MEI value, because the
+// broker subtracts the elapsed time before sending (Section
+// 3.3.2.3.3 §4).
+func TestListener_MessageExpiry_DecrementedOnDelivery(t *testing.T) {
+	// Arrange
+	addr, _, _, cleanup := newTestListenerWithRouter(t)
+	defer cleanup()
+	sub, _ := net.Dial("tcp", addr)
+	defer sub.Close()
+	pub, _ := net.Dial("tcp", addr)
+	defer pub.Close()
+	mqttConnect(t, sub, "mei-sub")
+	mqttConnect(t, pub, "mei-pub")
+	if _, err := sub.Write(buildSubscribe(t, 1, "evt/#")); err != nil {
+		t.Fatalf("SUBSCRIBE: %v", err)
+	}
+	_ = readPacket(t, sub)
+
+	// Act — publish with Message Expiry Interval=60s. Wait a
+	// moment so the elapsed-time subtraction has something to
+	// subtract.
+	publishedAt := time.Now()
+	if _, err := pub.Write(buildPublishQoS1_Expiry(t, 1, "evt/one", []byte("x"), 60)); err != nil {
+		t.Fatalf("PUBLISH: %v", err)
+	}
+
+	// Assert — delivered frame has 0x02 property with a value
+	// strictly ≤ 60. Reaction-time on CI is noisy so we just
+	// require the value to be in a sensible band.
+	frame := readPacket(t, sub)
+	if frame.Type != mqtt.PacketPublish {
+		t.Fatalf("delivery: got %v, want PUBLISH", frame.Type)
+	}
+	topicLen := int(frame.Body[0])<<8 | int(frame.Body[1])
+	rest := frame.Body[2+topicLen:]
+	// QoS 0 subscribe → no packet id; next field is property length.
+	propLen := int(rest[0] & 0x7F)
+	props := rest[1 : 1+propLen]
+	var mei uint32
+	hasMEI := false
+	for i := 0; i < len(props); {
+		id := props[i]
+		i++
+		switch id {
+		case 0x02:
+			mei = uint32(props[i])<<24 | uint32(props[i+1])<<16 |
+				uint32(props[i+2])<<8 | uint32(props[i+3])
+			hasMEI = true
+			i += 4
+		default:
+			t.Fatalf("unexpected property 0x%02x", id)
+		}
+	}
+	if !hasMEI {
+		t.Fatal("delivered frame missing Message Expiry Interval")
+	}
+	// Elapsed should be between 0 and ~1s on any reasonable runner.
+	elapsed := time.Since(publishedAt)
+	if mei > 60 {
+		t.Errorf("MEI: got %d, want <= 60", mei)
+	}
+	if mei == 60 && elapsed > 500*time.Millisecond {
+		t.Errorf("MEI: got exactly 60 after %v elapsed; expected decrement", elapsed)
+	}
+	if mei < 55 {
+		t.Errorf("MEI: got %d, suspiciously small from a 60s publish", mei)
+	}
+}

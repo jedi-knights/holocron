@@ -479,11 +479,12 @@ func (l *Listener) handleConn(conn net.Conn) {
 		state.inflightMu.Unlock()
 		for id, d := range live {
 			frame := EncodePublish(Publish{
-				TopicName:        d.Topic,
-				Payload:          d.Payload,
-				QoS:              d.QoS,
-				PacketIdentifier: id,
-				DUP:              true,
+				TopicName:             d.Topic,
+				Payload:               d.Payload,
+				QoS:                   d.QoS,
+				PacketIdentifier:      id,
+				DUP:                   true,
+				MessageExpiryInterval: remainingExpiry(d.ExpiresAt),
 			})
 			if err := state.send(frame); err != nil {
 				return
@@ -811,6 +812,28 @@ func fromRouterUserProps(in []pubsub.PublishUserProp) []UserProperty {
 	return out
 }
 
+// remainingExpiry converts a ExpiresAt instant to the Message
+// Expiry Interval value to emit on outbound PUBLISH (Section
+// 3.3.2.3.3 §4: subtract elapsed time from the interval before
+// sending). Returns nil for a zero-time deadline (no expiry) or
+// a deadline already in the past (dropped by the caller before
+// delivery). Rounds up to the next whole second so a short window
+// does not collapse to zero (which the spec treats as "no expiry").
+func remainingExpiry(deadline time.Time) *uint32 {
+	if deadline.IsZero() {
+		return nil
+	}
+	remaining := time.Until(deadline)
+	if remaining <= 0 {
+		return nil
+	}
+	secs := uint32((remaining + time.Second - 1) / time.Second)
+	if secs == 0 {
+		secs = 1
+	}
+	return &secs
+}
+
 // publishExpiresAt converts a PUBLISH's Message Expiry Interval
 // property (Section 3.3.2.3.3) to a wall-clock instant. Zero-value
 // time means "no expiry": nil property OR property value 0 both
@@ -928,6 +951,10 @@ func (l *Listener) handleSubscribe(state *connState, flags byte, body []byte) er
 				CorrelationData:        meta.CorrelationData,
 				correlationSet:         meta.CorrelationSet,
 				UserProperties:         fromRouterUserProps(meta.UserProperties),
+				// Section 3.3.2.3.3 §4: the delivered Message
+				// Expiry Interval is the remaining window, not
+				// the publisher's original value.
+				MessageExpiryInterval: remainingExpiry(meta.ExpiresAt),
 			}
 			// RetainAsPublished (bit 3): preserve the publisher's
 			// Retain flag on delivery when set; rewrite to 0 (the

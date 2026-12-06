@@ -90,6 +90,10 @@ func EncodePublish(p Publish) []byte {
 	if p.PayloadFormatIndicator != nil {
 		props = append(props, 0x01, *p.PayloadFormatIndicator)
 	}
+	if p.MessageExpiryInterval != nil {
+		props = append(props, 0x02)
+		props = encodeUint32(props, *p.MessageExpiryInterval)
+	}
 	if p.ContentType != nil {
 		props = append(props, 0x03)
 		props = encodeUTF8(props, *p.ContentType)
