@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.40.0 (2026-12-06)
+
+### Features
+
+- **broker/queue:** in-memory queue overlay — slice 1 of M1 (#105) (bbac61d)
+
 ## 0.39.8 (2026-12-06)
 
 ### Performance Improvements
