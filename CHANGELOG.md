@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.103.0 (2026-12-06)
+
+### Features
+
+- **mqtt,ci,pubsub:** Paho MQTT 5.0 conformance gate + retained-replay fix — slice 48 of M4 (#174) (149d6d4)
+
 ## 0.102.0 (2026-12-06)
 
 ### Features
