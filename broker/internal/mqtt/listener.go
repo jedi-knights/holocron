@@ -238,7 +238,21 @@ type connState struct {
 	// dedup on retry, and removed on PUBREL per ADR-0002.
 	qos2ReceivedMu sync.Mutex
 	qos2Received   map[uint16]struct{}
+
+	// Topic Alias state (slice 14). Clients may register a short
+	// uint16 alias for a topic name on their first PUBLISH; later
+	// PUBLISHes with the same alias + empty topic name resolve to
+	// the stored string. Section 3.3.2.3.4. Zero-value alias is
+	// reserved and must be rejected.
+	topicAliasMu sync.Mutex
+	topicAliases map[uint16]string
 }
+
+// serverTopicAliasMax caps the number of inbound aliases the
+// server advertises to the client via CONNACK's Topic Alias Maximum.
+// Clients must never use an alias above this value (Section
+// 3.3.2.3.4).
+const serverTopicAliasMax = 10
 
 func (c *connState) send(b []byte) error {
 	c.writeMu.Lock()
@@ -324,6 +338,7 @@ func (l *Listener) handleConn(conn net.Conn) {
 		subQoS:           make(map[string]uint8),
 		outboundInflight: make(map[uint16]pendingDelivery),
 		qos2Received:     make(map[uint16]struct{}),
+		topicAliases:     make(map[uint16]string),
 		clientID:         hs.clientID,
 		cleanStart:       hs.cleanStart,
 		willTopic:        hs.willTopic,
@@ -497,6 +512,30 @@ func (l *Listener) handlePublish(state *connState, flags byte, body []byte) erro
 	}
 	if pub.QoS > 2 {
 		return fmt.Errorf("mqtt: invalid QoS %d", pub.QoS)
+	}
+	// Topic Alias resolution (Section 3.3.2.3.4). The client either
+	//   (a) registers a new alias → topic (TopicAlias + TopicName both set),
+	//   (b) re-uses an alias (TopicAlias set, TopicName empty), or
+	//   (c) omits TopicAlias entirely.
+	// A zero alias is reserved; an alias above the server's cap
+	// (serverTopicAliasMax, advertised in CONNACK) is a protocol error.
+	if pub.TopicAlias != nil {
+		alias := *pub.TopicAlias
+		if alias == 0 || alias > serverTopicAliasMax {
+			return fmt.Errorf("mqtt: topic alias %d out of range", alias)
+		}
+		state.topicAliasMu.Lock()
+		if pub.TopicName == "" {
+			topic, ok := state.topicAliases[alias]
+			if !ok {
+				state.topicAliasMu.Unlock()
+				return fmt.Errorf("mqtt: topic alias %d not registered", alias)
+			}
+			pub.TopicName = topic
+		} else {
+			state.topicAliases[alias] = pub.TopicName
+		}
+		state.topicAliasMu.Unlock()
 	}
 	// QoS 2 dedup: a retransmission of the same packet-id (DUP=1 or
 	// not) MUST NOT be re-published to subscribers (Section 4.4 +
@@ -790,11 +829,13 @@ func (l *Listener) doHandshake(conn net.Conn, r *bufio.Reader) (handshakeResult,
 
 	maxQoS := uint8(1)
 	retainAvail := uint8(1)
+	topicAliasMax := uint16(serverTopicAliasMax)
 	connack := Connack{
-		SessionPresent:  sessionExisted && !connect.CleanStart,
-		ReasonCode:      ReasonSuccess,
-		MaximumQoS:      &maxQoS,
-		RetainAvailable: &retainAvail,
+		SessionPresent:    sessionExisted && !connect.CleanStart,
+		ReasonCode:        ReasonSuccess,
+		MaximumQoS:        &maxQoS,
+		RetainAvailable:   &retainAvail,
+		TopicAliasMaximum: &topicAliasMax,
 	}
 	if assignedClientID != "" {
 		// Section 3.1.3.1: a server-assigned ClientID is returned in
