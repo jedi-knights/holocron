@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.89.0 (2026-12-06)
+
+### Features
+
+- **broker/mqtt,embed:** CONNECT UserName/Password auth hook — slice 33 of M4 (#158) (eeed83c)
+
 ## 0.88.0 (2026-12-06)
 
 ### Features
