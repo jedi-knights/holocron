@@ -750,6 +750,10 @@ func (l *Listener) handlePublish(state *connState, flags byte, body []byte) erro
 				Retained:               pub.Retain,
 				ExpiresAt:              publishExpiresAt(pub),
 				PayloadFormatIndicator: pub.PayloadFormatIndicator,
+				ContentType:            pub.ContentType,
+				ResponseTopic:          pub.ResponseTopic,
+				CorrelationData:        pub.CorrelationData,
+				CorrelationSet:         pub.correlationSet,
 			})
 			if err != nil {
 				return err
@@ -762,6 +766,10 @@ func (l *Listener) handlePublish(state *connState, flags byte, body []byte) erro
 		Retained:               pub.Retain,
 		ExpiresAt:              publishExpiresAt(pub),
 		PayloadFormatIndicator: pub.PayloadFormatIndicator,
+		ContentType:            pub.ContentType,
+		ResponseTopic:          pub.ResponseTopic,
+		CorrelationData:        pub.CorrelationData,
+		CorrelationSet:         pub.correlationSet,
 	})
 	if err != nil {
 		return err
@@ -880,10 +888,14 @@ func (l *Listener) handleSubscribe(state *connState, flags byte, body []byte) er
 				Payload:                payload,
 				QoS:                    grantedQoS,
 				SubscriptionIdentifier: subID,
-				// Payload Format Indicator (Section 3.3.2.3.2):
-				// pass the publisher's hint through unchanged so
-				// UTF-8-aware clients can act on it.
+				// User-visible publish properties pass through
+				// unchanged (Sections 3.3.2.3.2–6). Together they
+				// support UTF-8 hints + request/response.
 				PayloadFormatIndicator: meta.PayloadFormatIndicator,
+				ContentType:            meta.ContentType,
+				ResponseTopic:          meta.ResponseTopic,
+				CorrelationData:        meta.CorrelationData,
+				correlationSet:         meta.CorrelationSet,
 			}
 			// RetainAsPublished (bit 3): preserve the publisher's
 			// Retain flag on delivery when set; rewrite to 0 (the

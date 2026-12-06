@@ -2331,3 +2331,97 @@ func TestListener_PayloadFormatIndicator_EchoedOnDelivery(t *testing.T) {
 		t.Errorf("Payload Format Indicator: got %d, want 1", foundPFI)
 	}
 }
+
+// buildPublishQoS0_ReqReply crafts a QoS-0 PUBLISH carrying the
+// slice-30 request/response properties: ContentType,
+// ResponseTopic, CorrelationData.
+func buildPublishQoS0_ReqReply(t *testing.T, topic, contentType, responseTopic string, correlation, payload []byte) []byte {
+	t.Helper()
+	body := appendUTF8(nil, topic)
+	var props []byte
+	props = append(props, 0x03)
+	props = appendUTF8(props, contentType)
+	props = append(props, 0x08)
+	props = appendUTF8(props, responseTopic)
+	props = append(props, 0x09)
+	props = appendUint16(props, uint16(len(correlation)))
+	props = append(props, correlation...)
+	body = appendVarint(body, uint32(len(props)))
+	body = append(body, props...)
+	body = append(body, payload...)
+	out := []byte{byte(mqtt.PacketPublish) << 4}
+	out = appendVarint(out, uint32(len(body)))
+	return append(out, body...)
+}
+
+// TestListener_ReqReplyProps_EchoedOnDelivery is the slice-30
+// acceptance: a PUBLISH that carries ContentType +
+// ResponseTopic + CorrelationData has all three echoed on the
+// outbound PUBLISH to each matching subscriber (Sections
+// 3.3.2.3.4–6).
+func TestListener_ReqReplyProps_EchoedOnDelivery(t *testing.T) {
+	// Arrange
+	addr, _, _, cleanup := newTestListenerWithRouter(t)
+	defer cleanup()
+	sub, _ := net.Dial("tcp", addr)
+	defer sub.Close()
+	pub, _ := net.Dial("tcp", addr)
+	defer pub.Close()
+	mqttConnect(t, sub, "rr-sub")
+	mqttConnect(t, pub, "rr-pub")
+	if _, err := sub.Write(buildSubscribe(t, 1, "rpc/#")); err != nil {
+		t.Fatalf("SUBSCRIBE: %v", err)
+	}
+	_ = readPacket(t, sub)
+
+	// Act
+	correlation := []byte{0xAB, 0xCD}
+	if _, err := pub.Write(buildPublishQoS0_ReqReply(t, "rpc/call", "application/json", "rpc/reply/42", correlation, []byte(`{"q":1}`))); err != nil {
+		t.Fatalf("PUBLISH: %v", err)
+	}
+	frame := readPacket(t, sub)
+	if frame.Type != mqtt.PacketPublish {
+		t.Fatalf("delivery: got %v, want PUBLISH", frame.Type)
+	}
+
+	// Assert — walk properties for 0x03, 0x08, 0x09 and confirm
+	// each matches the publisher's values.
+	topicLen := int(frame.Body[0])<<8 | int(frame.Body[1])
+	rest := frame.Body[2+topicLen:]
+	propLen := int(rest[0] & 0x7F)
+	props := rest[1 : 1+propLen]
+	var foundCT, foundRT string
+	var foundCorr []byte
+	for i := 0; i < len(props); {
+		id := props[i]
+		i++
+		switch id {
+		case 0x03, 0x08:
+			n := int(props[i])<<8 | int(props[i+1])
+			i += 2
+			val := string(props[i : i+n])
+			i += n
+			if id == 0x03 {
+				foundCT = val
+			} else {
+				foundRT = val
+			}
+		case 0x09:
+			n := int(props[i])<<8 | int(props[i+1])
+			i += 2
+			foundCorr = append([]byte(nil), props[i:i+n]...)
+			i += n
+		default:
+			t.Fatalf("unexpected property 0x%02x", id)
+		}
+	}
+	if foundCT != "application/json" {
+		t.Errorf("ContentType: got %q, want application/json", foundCT)
+	}
+	if foundRT != "rpc/reply/42" {
+		t.Errorf("ResponseTopic: got %q, want rpc/reply/42", foundRT)
+	}
+	if string(foundCorr) != string(correlation) {
+		t.Errorf("CorrelationData: got %x, want %x", foundCorr, correlation)
+	}
+}
