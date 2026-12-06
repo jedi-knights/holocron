@@ -159,7 +159,12 @@ func (s *Server) handlePubSubPublish(reqID uint32, body []byte, w io.Writer) err
 	if err != nil {
 		return proto.WriteErrorResponse(w, proto.OpPubSubPublish, reqID, proto.StatusInvalidRequest, err.Error())
 	}
-	delivered, err := s.pubsub.router.Publish(req.Topic, req.Payload)
+	var delivered int
+	if req.Retain {
+		delivered, err = s.pubsub.router.PublishRetained(req.Topic, req.Payload)
+	} else {
+		delivered, err = s.pubsub.router.Publish(req.Topic, req.Payload)
+	}
 	if err != nil {
 		return proto.WriteErrorResponse(w, proto.OpPubSubPublish, reqID, proto.StatusInvalidRequest, err.Error())
 	}

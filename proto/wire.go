@@ -2161,15 +2161,29 @@ func DecodeQueueFlowResponse([]byte) (QueueFlowResponse, error) {
 }
 
 // PubSubPublishRequest fans a payload out to every subscriber whose
-// filter matches topic. v12.
+// filter matches topic.
+//
+// Retain, when true (M3 slice 6), promotes the publish to a retained
+// message: the broker keeps the latest payload per topic and replays
+// it to every new subscriber whose filter matches at Subscribe time.
+// The default (false) is fire-and-forget. Pre-slice-6 clients that
+// encode without the field see QoS 0 publish semantics.
+//
+// v12.
 type PubSubPublishRequest struct {
 	Topic   string
 	Payload []byte
+	Retain  bool
 }
 
 func (r PubSubPublishRequest) Encode() []byte {
 	b := encodeString(nil, r.Topic)
-	return encodeBytes(b, r.Payload)
+	b = encodeBytes(b, r.Payload)
+	var retain byte
+	if r.Retain {
+		retain = 1
+	}
+	return append(b, retain)
 }
 
 func DecodePubSubPublishRequest(b []byte) (PubSubPublishRequest, error) {
@@ -2178,11 +2192,18 @@ func DecodePubSubPublishRequest(b []byte) (PubSubPublishRequest, error) {
 		return PubSubPublishRequest{}, err
 	}
 	b = b[n:]
-	payload, _, err := decodeBytes(b)
+	payload, n, err := decodeBytes(b)
 	if err != nil {
 		return PubSubPublishRequest{}, fmt.Errorf("proto: PubSubPublishRequest payload: %w", err)
 	}
-	return PubSubPublishRequest{Topic: topic, Payload: payload}, nil
+	b = b[n:]
+	// Retain is a v12-slice-6 addition. Older clients send nothing
+	// past the payload; treat absence as Retain=false.
+	req := PubSubPublishRequest{Topic: topic, Payload: payload}
+	if len(b) >= 1 {
+		req.Retain = b[0] == 1
+	}
+	return req, nil
 }
 
 // PubSubPublishResponse carries the fan-out count — how many
