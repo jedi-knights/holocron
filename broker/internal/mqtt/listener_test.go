@@ -3074,3 +3074,106 @@ func TestListener_SysMessagesSent_PublishesCount(t *testing.T) {
 		t.Errorf("messages sent: got %d, want >= 0", n)
 	}
 }
+
+// TestListener_SysSubscriptionsCount_TracksSubAndUnsub is the
+// slice-42 acceptance: $SYS/broker/subscriptions/count follows
+// SUBSCRIBE +1 and UNSUBSCRIBE -1 transitions. The retained value
+// is published on every transition so late $SYS/# subscribers see
+// an accurate snapshot.
+//
+// The transition publisher can queue several frames before a test
+// assertion fires (startup retained replay, monitor's own sub,
+// workload client's sub). We drain each measurement window and
+// assert on the LATEST observed value, which is the current state.
+func TestListener_SysSubscriptionsCount_TracksSubAndUnsub(t *testing.T) {
+	addr, _, _, cleanup := newTestListenerWithRouter(t)
+	defer cleanup()
+
+	mon, _ := net.Dial("tcp", addr)
+	defer mon.Close()
+	mqttConnect(t, mon, "sub-mon")
+	if _, err := mon.Write(buildSubscribe(t, 1, mqtt.SysSubscriptionsCountTopic())); err != nil {
+		t.Fatalf("SUBSCRIBE: %v", err)
+	}
+
+	// latestCount reads all pending subscriptions/count PUBLISH
+	// frames with a short deadline and returns the most recent
+	// value seen. Collapses a queue of intermediate counter
+	// updates to the current state.
+	latestCount := func(label string) int {
+		var last int
+		seen := false
+		deadline := time.Now().Add(500 * time.Millisecond)
+		for time.Now().Before(deadline) {
+			_ = mon.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
+			hdr := make([]byte, 1)
+			if _, err := mon.Read(hdr); err != nil {
+				break
+			}
+			var remaining uint32
+			var mult uint32 = 1
+			for i := 0; i < 4; i++ {
+				b := make([]byte, 1)
+				if _, err := mon.Read(b); err != nil {
+					t.Fatalf("%s: remaining-length read: %v", label, err)
+				}
+				remaining += uint32(b[0]&0x7F) * mult
+				if b[0]&0x80 == 0 {
+					break
+				}
+				mult <<= 7
+			}
+			body := make([]byte, remaining)
+			if remaining > 0 {
+				if _, err := mon.Read(body); err != nil {
+					t.Fatalf("%s: body read: %v", label, err)
+				}
+			}
+			if hdr[0]>>4 != byte(mqtt.PacketPublish) || remaining < 2 {
+				continue
+			}
+			tLen := int(body[0])<<8 | int(body[1])
+			if 2+tLen > int(remaining) || string(body[2:2+tLen]) != mqtt.SysSubscriptionsCountTopic() {
+				continue
+			}
+			pay := body[2+tLen+1:]
+			n, err := strconv.Atoi(string(pay))
+			if err != nil {
+				t.Fatalf("%s: payload not ASCII decimal: %q", label, pay)
+			}
+			last = n
+			seen = true
+		}
+		_ = mon.SetReadDeadline(time.Time{})
+		if !seen {
+			t.Fatalf("%s: no subscriptions/count PUBLISH observed", label)
+		}
+		return last
+	}
+
+	// Baseline — after monitor's own SUBSCRIBE registers.
+	baseline := latestCount("baseline")
+
+	// Act 1 — a second client subscribes to a normal topic.
+	c1, _ := net.Dial("tcp", addr)
+	defer c1.Close()
+	mqttConnect(t, c1, "sub-c1")
+	if _, err := c1.Write(buildSubscribe(t, 1, "workload/foo")); err != nil {
+		t.Fatalf("c1 SUBSCRIBE: %v", err)
+	}
+	afterSub := latestCount("after-sub")
+	if afterSub != baseline+1 {
+		t.Errorf("subscriptions after extra SUBSCRIBE: got %d, want %d",
+			afterSub, baseline+1)
+	}
+
+	// Act 2 — c1 UNSUBSCRIBEs. Counter must return to baseline.
+	if _, err := c1.Write(buildUnsubscribe(t, 2, "workload/foo")); err != nil {
+		t.Fatalf("c1 UNSUBSCRIBE: %v", err)
+	}
+	afterUnsub := latestCount("after-unsub")
+	if afterUnsub != baseline {
+		t.Errorf("subscriptions after UNSUBSCRIBE: got %d, want %d (baseline)",
+			afterUnsub, baseline)
+	}
+}
