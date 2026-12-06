@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.91.0 (2026-12-06)
+
+### Features
+
+- **broker/mqtt:** $SYS/broker/version observability — slice 35 of M4 (#160) (d76de26)
+
 ## 0.90.0 (2026-12-06)
 
 ### Features
