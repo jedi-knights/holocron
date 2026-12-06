@@ -134,6 +134,24 @@ func roundTripForType(name string, raw []byte) ([]byte, error) {
 			return nil, err
 		}
 		return v.Encode(), nil
+	case "FetchResponse":
+		v, err := DecodeFetchResponse(raw)
+		if err != nil {
+			return nil, err
+		}
+		return v.Encode(), nil
+	case "ProduceBatchRequest":
+		v, err := DecodeProduceBatchRequest(raw)
+		if err != nil {
+			return nil, err
+		}
+		return v.Encode(), nil
+	case "ProduceBatchResponse":
+		v, err := DecodeProduceBatchResponse(raw)
+		if err != nil {
+			return nil, err
+		}
+		return v.Encode(), nil
 	}
 	return nil, &unknownFixtureError{name: name}
 }
