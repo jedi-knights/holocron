@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.74.0 (2026-12-06)
+
+### Features
+
+- **broker/mqtt:** subscription identifier echo — slice 17 of M4 (#142) (92b8a49)
+
 ## 0.73.0 (2026-12-06)
 
 ### Features
