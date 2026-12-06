@@ -2692,27 +2692,42 @@ func TestListener_SysVersion_RetainedAtListen(t *testing.T) {
 
 	// Act — subscribe to $SYS/#. Section 4.7.2: $-prefixed
 	// topics do not match root-level wildcards (+ or #), so the
-	// filter has to start with $SYS explicitly.
+	// filter has to start with $SYS explicitly. The broker now
+	// retains several $SYS topics (version, clients/connected,
+	// uptime, ...) so we scan the retained replay for the version
+	// frame rather than assuming it arrives first.
 	if _, err := sub.Write(buildSubscribe(t, 1, "$SYS/#")); err != nil {
 		t.Fatalf("SUBSCRIBE: %v", err)
 	}
-	first := readPacket(t, sub)
 
-	// Assert — retained replay arrives before SUBACK: the frame
-	// is a PUBLISH carrying the version string.
-	if first.Type != mqtt.PacketPublish {
-		t.Fatalf("first frame: got %v, want PUBLISH (retained replay)", first.Type)
+	// Assert — among the retained replays delivered before SUBACK,
+	// one carries $SYS/broker/version with a non-empty payload.
+	const maxRetainedFrames = 16
+	var found bool
+	for i := 0; i < maxRetainedFrames && !found; i++ {
+		pkt := readPacket(t, sub)
+		if pkt.Type == mqtt.PacketSuback {
+			break
+		}
+		if pkt.Type != mqtt.PacketPublish {
+			continue
+		}
+		topicLen := int(pkt.Body[0])<<8 | int(pkt.Body[1])
+		topic := string(pkt.Body[2 : 2+topicLen])
+		if topic != mqtt.SysVersionTopic() {
+			continue
+		}
+		// Payload is past topic + property length (0 for a retained
+		// publish with no extra props).
+		payload := pkt.Body[2+topicLen+1:]
+		if len(payload) == 0 {
+			t.Error("$SYS/broker/version payload is empty")
+		}
+		found = true
 	}
-	topicLen := int(first.Body[0])<<8 | int(first.Body[1])
-	topic := string(first.Body[2 : 2+topicLen])
-	if topic != mqtt.SysVersionTopic() {
-		t.Errorf("topic: got %q, want %q", topic, mqtt.SysVersionTopic())
-	}
-	// Payload is past topic + property length (0 for a retained
-	// publish with no extra props).
-	payload := first.Body[2+topicLen+1:]
-	if len(payload) == 0 {
-		t.Error("$SYS/broker/version payload is empty")
+	if !found {
+		t.Errorf("no retained PUBLISH on %s observed within %d frames",
+			mqtt.SysVersionTopic(), maxRetainedFrames)
 	}
 }
 
@@ -2764,5 +2779,44 @@ func TestListener_SysClientsConnected_ReflectsCount(t *testing.T) {
 	}
 	if n < 1 {
 		t.Errorf("connected count: got %d, want >= 1", n)
+	}
+}
+
+// TestListener_SysUptime_PublishesElapsedSeconds is the slice-37
+// acceptance: subscribing to $SYS/broker/uptime returns a retained
+// ASCII-decimal payload of whole seconds since Listen bound a
+// socket. The value may be 0 on fast-running tests, so the check
+// is "parses as a non-negative integer" rather than a strict bound.
+func TestListener_SysUptime_PublishesElapsedSeconds(t *testing.T) {
+	// Arrange — a monitor conn subscribes to $SYS/broker/uptime.
+	addr, _, _, cleanup := newTestListenerWithRouter(t)
+	defer cleanup()
+
+	mon, _ := net.Dial("tcp", addr)
+	defer mon.Close()
+	mqttConnect(t, mon, "uptime-mon")
+	if _, err := mon.Write(buildSubscribe(t, 1, mqtt.SysUptimeTopic())); err != nil {
+		t.Fatalf("SUBSCRIBE: %v", err)
+	}
+
+	// Act — first frame is the retained PUBLISH for uptime.
+	first := readPacket(t, mon)
+	if first.Type != mqtt.PacketPublish {
+		t.Fatalf("first frame: got %v, want PUBLISH", first.Type)
+	}
+	topicLen := int(first.Body[0])<<8 | int(first.Body[1])
+	topic := string(first.Body[2 : 2+topicLen])
+	payload := first.Body[2+topicLen+1:]
+
+	// Assert — topic matches and payload is a non-negative decimal.
+	if topic != mqtt.SysUptimeTopic() {
+		t.Errorf("topic: got %q, want %q", topic, mqtt.SysUptimeTopic())
+	}
+	n, err := strconv.Atoi(string(payload))
+	if err != nil {
+		t.Fatalf("payload not ASCII decimal: %q", payload)
+	}
+	if n < 0 {
+		t.Errorf("uptime: got %d, want >= 0", n)
 	}
 }
