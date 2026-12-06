@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.63.0 (2026-12-06)
+
+### Features
+
+- **broker/embed,holocrond:** wire MQTT listener into embed + daemon — slice 6 of M4 (#131) (6009236)
+
 ## 0.62.0 (2026-12-06)
 
 ### Features
