@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.69.0 (2026-12-06)
+
+### Features
+
+- **broker/mqtt:** keep-alive timeout enforcement — slice 12 of M4 (#137) (d20b997)
+
 ## 0.68.0 (2026-12-06)
 
 ### Features
