@@ -8,13 +8,33 @@ import (
 	"sync/atomic"
 )
 
+// PublishMeta carries side-band information about a published
+// message that handlers may need beyond topic + payload. Added in
+// M4 slice 24 to support MQTT 5.0's NoLocal (Section 3.8.3.1 bit 2)
+// and RetainAsPublished (bit 3) subscription options.
+type PublishMeta struct {
+	// Retained is true when the publish was made with the retain
+	// flag or when the handler is firing as part of the retained-
+	// replay during Subscribe. MQTT's RetainAsPublished option
+	// preserves this bit on outbound delivery; without the option
+	// the server rewrites it to 0.
+	Retained bool
+
+	// Origin opaquely identifies the publisher. Nil for publishes
+	// that did not pass through PublishWithOrigin — the native-wire
+	// pubsub path does not need identity, so it leaves this zero.
+	// MQTT's NoLocal option suppresses delivery when origin equals
+	// the subscribing conn's own identity.
+	Origin any
+}
+
 // Handler is called for every published message that matches a
 // subscription's filter. The topic is the concrete published name
 // (never a wildcard); payload is the raw byte body. Handlers run
 // synchronously on the publisher's goroutine — a slow handler slows
-// the publisher. Slice 4 adds a bounded-buffer indirection + slow-
-// consumer drop policy per ADR-0011.
-type Handler func(topic string, payload []byte)
+// the publisher. ADR-0011 adds a bounded-buffer indirection + slow-
+// consumer drop policy on top of this synchronous call.
+type Handler func(topic string, payload []byte, meta PublishMeta)
 
 // Subscription is the handle returned by Subscribe. Pass it to
 // Unsubscribe to remove the subscriber from the router.
@@ -266,7 +286,7 @@ func (r *Router) replayRetainedLocked(filter string, handler Handler) {
 	}
 	for topic, payload := range r.retained {
 		if topicMatchesFilter(topic, filter) {
-			handler(topic, payload)
+			handler(topic, payload, PublishMeta{Retained: true})
 		}
 	}
 }
@@ -349,7 +369,7 @@ func removeSub(subs *[]*Subscription, id uint64) bool {
 // against subscribers specifically — per MQTT 5.0 Section 4.7.2, root-
 // level '+' and '#' wildcards do NOT match topics that start with '$'.
 func (r *Router) Publish(topic string, payload []byte) (int, error) {
-	return r.publish(topic, payload, false)
+	return r.publish(topic, payload, false, nil)
 }
 
 // PublishRetained publishes and simultaneously stores payload as the
@@ -359,13 +379,21 @@ func (r *Router) Publish(topic string, payload []byte) (int, error) {
 // clears the retained message for the topic — the "delete retained"
 // convention from MQTT.
 func (r *Router) PublishRetained(topic string, payload []byte) (int, error) {
-	return r.publish(topic, payload, true)
+	return r.publish(topic, payload, true, nil)
+}
+
+// PublishWithOrigin publishes with a caller-supplied opaque identity
+// surfaced to each handler as PublishMeta.Origin. MQTT's NoLocal
+// subscription option (Section 3.8.3.1 bit 2) uses this to suppress
+// delivery back to the publishing conn.
+func (r *Router) PublishWithOrigin(topic string, payload []byte, origin any, retained bool) (int, error) {
+	return r.publish(topic, payload, retained, origin)
 }
 
 // publish is the internal entry both Publish and PublishRetained
 // route through. retain=true updates the retained store under the
 // write lock so Subscribe's replay sees the new state coherently.
-func (r *Router) publish(topic string, payload []byte, retain bool) (int, error) {
+func (r *Router) publish(topic string, payload []byte, retain bool, origin any) (int, error) {
 	if err := validateTopic(topic); err != nil {
 		return 0, err
 	}
@@ -388,8 +416,9 @@ func (r *Router) publish(topic string, payload []byte, retain bool) (int, error)
 		r.mu.RLock()
 		defer r.mu.RUnlock()
 	}
+	meta := PublishMeta{Retained: retain, Origin: origin}
 	var count int
-	r.walkLocked(r.root, levels, 0, topic, payload, &count, startsWithDollar(topic))
+	r.walkLocked(r.root, levels, 0, topic, payload, meta, &count, startsWithDollar(topic))
 	// Shared subscriptions sit outside the main trie: iterate each
 	// active group, test the group's filter against this topic, and
 	// round-robin a single delivery when it matches. The group
@@ -406,7 +435,7 @@ func (r *Router) publish(topic string, payload []byte, retain bool) (int, error)
 		}
 		n := g.cursor.Add(1) - 1
 		pick := g.subs[int(n%uint64(len(g.subs)))]
-		pick.handler(topic, payload)
+		pick.handler(topic, payload, meta)
 		count++
 	}
 	return count, nil
@@ -415,7 +444,7 @@ func (r *Router) publish(topic string, payload []byte, retain bool) (int, error)
 // walkLocked recurses through the trie, invoking handlers at every
 // node that matches the current prefix of levels. isDollar=true
 // suppresses root-level '+' and '#' matches per MQTT 5.0 §4.7.2.
-func (r *Router) walkLocked(n *node, levels []string, depth int, topic string, payload []byte, count *int, isDollar bool) {
+func (r *Router) walkLocked(n *node, levels []string, depth int, topic string, payload []byte, meta PublishMeta, count *int, isDollar bool) {
 	if n == nil {
 		return
 	}
@@ -425,14 +454,14 @@ func (r *Router) walkLocked(n *node, levels []string, depth int, topic string, p
 	// on its own or following a topic level separator".
 	if n.hash != nil && (depth != 0 || !isDollar) {
 		for _, s := range n.hash.subs {
-			s.handler(topic, payload)
+			s.handler(topic, payload, meta)
 			*count++
 		}
 	}
 	if depth == len(levels) {
 		// Reached end of topic. Any subs on this exact node match.
 		for _, s := range n.subs {
-			s.handler(topic, payload)
+			s.handler(topic, payload, meta)
 			*count++
 		}
 		return
@@ -440,11 +469,11 @@ func (r *Router) walkLocked(n *node, levels []string, depth int, topic string, p
 	level := levels[depth]
 	// Concrete-child match.
 	if child, ok := n.children[level]; ok {
-		r.walkLocked(child, levels, depth+1, topic, payload, count, isDollar)
+		r.walkLocked(child, levels, depth+1, topic, payload, meta, count, isDollar)
 	}
 	// '+' single-level wildcard; MQTT §4.7.2 blocks it at root for $topics.
 	if n.plus != nil && (depth != 0 || !isDollar) {
-		r.walkLocked(n.plus, levels, depth+1, topic, payload, count, isDollar)
+		r.walkLocked(n.plus, levels, depth+1, topic, payload, meta, count, isDollar)
 	}
 }
 

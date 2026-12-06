@@ -74,7 +74,7 @@ func (t *Transport) PubSubSubscribe(ctx context.Context, subscriptionID uint64, 
 	sub, exists := t.pubsubSubs[subscriptionID]
 	if !exists {
 		sub = &inprocSubscription{filter: filter, signal: make(chan struct{}, 1)}
-		handler := func(topic string, payload []byte) {
+		handler := func(topic string, payload []byte, _ pubsub.PublishMeta) {
 			sub.mu.Lock()
 			sub.buf = append(sub.buf, sdk.PubSubMessage{
 				Topic:   topic,

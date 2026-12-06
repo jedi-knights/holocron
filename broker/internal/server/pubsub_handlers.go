@@ -221,7 +221,7 @@ func (s *Server) handlePubSubSubscribe(reqID uint32, body []byte, w io.Writer, c
 			signal: make(chan struct{}, 1),
 		}
 		dropCounter := s.pubsub.dropCounter
-		handler := func(topic string, payload []byte) {
+		handler := func(topic string, payload []byte, _ pubsub.PublishMeta) {
 			sub.mu.Lock()
 			if len(sub.buf) >= sub.cap {
 				sub.dropped++
