@@ -1063,9 +1063,9 @@ func TestListener_ServerAssignedClientID(t *testing.T) {
 			i += n
 		case 0x24, 0x25, 0x28, 0x29, 0x2A: // single-byte capability bytes
 			i++
-		case 0x22: // Topic Alias Maximum (uint16)
+		case 0x21, 0x22: // uint16 Receive Maximum / Topic Alias Maximum
 			if i+2 > len(props) {
-				t.Fatalf("truncated topic-alias-max body")
+				t.Fatalf("truncated uint16 body")
 			}
 			i += 2
 		case 0x27: // Maximum Packet Size (uint32)
@@ -1680,7 +1680,7 @@ func TestListener_ConnackAdvertisesCapabilities(t *testing.T) {
 			i++
 		case 0x24, 0x25: // single-byte MaximumQoS / RetainAvailable
 			i++
-		case 0x22: // uint16 Topic Alias Maximum
+		case 0x21, 0x22: // uint16 Receive Maximum / Topic Alias Maximum
 			i += 2
 		case 0x27: // uint32 Maximum Packet Size
 			i += 4
@@ -1733,5 +1733,44 @@ func TestListener_MaxPacketSize_EnforcedOnInboundPublish(t *testing.T) {
 	// case; no PUBACK, no PUBLISH, no fan-out.
 	if err == nil {
 		t.Error("expected server to close conn on oversize PUBLISH")
+	}
+}
+
+// TestListener_ReceiveMaximum_CloseOnExceed is the slice-20
+// acceptance: a client that opens more concurrent QoS-2 PUBLISHes
+// than the server's advertised Receive Maximum (128) has its conn
+// closed after the 129th distinct packet id arrives. The 128 prior
+// IDs stay in flight — no PUBREL on any of them — so the window is
+// genuinely full when the trigger lands.
+func TestListener_ReceiveMaximum_CloseOnExceed(t *testing.T) {
+	// Arrange
+	addr, _, _, cleanup := newTestListenerWithRouter(t)
+	defer cleanup()
+	conn, _ := net.Dial("tcp", addr)
+	defer conn.Close()
+	mqttConnect(t, conn, "receive-max")
+
+	// Act — open 128 inflight QoS 2 PUBLISHes.
+	for id := uint16(1); id <= 128; id++ {
+		if _, err := conn.Write(buildPublishQoS2(t, id, "t", []byte("x"))); err != nil {
+			t.Fatalf("PUBLISH %d: %v", id, err)
+		}
+		pubrec := readPacket(t, conn)
+		if pubrec.Type != mqtt.PacketPubrec {
+			t.Fatalf("PUBREC for %d: got %v", id, pubrec.Type)
+		}
+	}
+	// The 129th should trip the cap. Server closes the conn
+	// without replying.
+	if _, err := conn.Write(buildPublishQoS2(t, 129, "t", []byte("x"))); err != nil {
+		t.Fatalf("PUBLISH 129: %v", err)
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(1 * time.Second))
+	buf := make([]byte, 16)
+	_, err := conn.Read(buf)
+
+	// Assert
+	if err == nil {
+		t.Error("expected server to close conn on Receive Maximum exceeded")
 	}
 }

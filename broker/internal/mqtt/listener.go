@@ -270,6 +270,14 @@ const serverTopicAliasMax = 10
 // trigger a large allocation.
 const serverMaxPacketSize uint32 = 1 << 20 // 1 MiB
 
+// serverReceiveMax caps concurrent inbound QoS 2 PUBLISHes per
+// connection (Section 3.2.2.3.3). Advertised on CONNACK; enforced
+// in handlePublish — a client that exceeds it has its conn closed
+// with ReasonReceiveMaximumExceeded on the next DISCONNECT frame.
+// Slice 20 keeps the conn-level cap only; a later slice may thread
+// Receive Maximum per-session.
+const serverReceiveMax uint16 = 128
+
 func (c *connState) send(b []byte) error {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
@@ -597,6 +605,15 @@ func (l *Listener) handlePublish(state *connState, flags byte, body []byte) erro
 	if pub.QoS == 2 {
 		state.qos2ReceivedMu.Lock()
 		_, dup := state.qos2Received[pub.PacketIdentifier]
+		// Receive Maximum (Section 3.3.4): a non-duplicate PUBLISH
+		// that would push the inflight set past the cap we
+		// advertised is a protocol error. A duplicate (retry of
+		// an id already in the set) does NOT count toward the
+		// cap — that's exactly what the dedup branch is for.
+		if !dup && len(state.qos2Received) >= int(serverReceiveMax) {
+			state.qos2ReceivedMu.Unlock()
+			return fmt.Errorf("mqtt: receive maximum exceeded (%d)", serverReceiveMax)
+		}
 		if !dup {
 			state.qos2Received[pub.PacketIdentifier] = struct{}{}
 		}
@@ -915,6 +932,7 @@ func (l *Listener) doHandshake(conn net.Conn, r *bufio.Reader) (handshakeResult,
 	subIDAvail := uint8(1)
 	sharedAvail := uint8(1)
 	maxPacketSize := serverMaxPacketSize
+	receiveMax := serverReceiveMax
 	connack := Connack{
 		SessionPresent:                  sessionExisted && !connect.CleanStart,
 		ReasonCode:                      ReasonSuccess,
@@ -925,6 +943,7 @@ func (l *Listener) doHandshake(conn net.Conn, r *bufio.Reader) (handshakeResult,
 		SubscriptionIdentifierAvailable: &subIDAvail,
 		SharedSubscriptionAvailable:     &sharedAvail,
 		MaximumPacketSize:               &maxPacketSize,
+		ReceiveMaximum:                  &receiveMax,
 	}
 	if assignedClientID != "" {
 		// Section 3.1.3.1: a server-assigned ClientID is returned in
