@@ -112,6 +112,7 @@ func NewMemory() *Broker {
 	router := pubsub.NewRouter()
 	tr := inproc.New(core)
 	tr.SetQueueManager(queues)
+	tr.SetPubSubRouter(router)
 	return &Broker{
 		store:     store,
 		registry:  registry,
@@ -312,6 +313,7 @@ func NewDisk(dir string, opts ...DiskOption) (*Broker, error) {
 	router := pubsub.NewRouter()
 	tr := inproc.New(core)
 	tr.SetQueueManager(queues)
+	tr.SetPubSubRouter(router)
 	b := &Broker{
 		store:     store,
 		registry:  registry,
