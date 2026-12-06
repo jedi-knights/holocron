@@ -1913,9 +1913,19 @@ func TestProducer_IdempotentRetryDeduplicates(t *testing.T) {
 	if err := c.Subscribe(ctx, "events", 0); err != nil {
 		t.Fatal(err)
 	}
-	got, err := c.Poll(ctx, 10)
-	if err != nil {
-		t.Fatal(err)
+	// Poll in a loop until both records arrive or ctx expires. A
+	// single Poll(10) is racy under CI load: the Consumer's pump
+	// delivers records one at a time to the internal fanIn channel,
+	// and Poll's non-blocking drain can return the first record
+	// before the second has reached fanIn. Accumulate across Polls
+	// until the expected count is reached.
+	var got []proto.Record
+	for len(got) < 2 {
+		more, err := c.Poll(ctx, 10)
+		if err != nil {
+			t.Fatalf("Poll: %v (so far: %d records)", err, len(got))
+		}
+		got = append(got, more...)
 	}
 	if len(got) != 2 {
 		t.Fatalf("partition contents: got %d records, want 2 (dedup failed)", len(got))
