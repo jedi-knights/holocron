@@ -2019,3 +2019,113 @@ func TestListener_Subscribe_RetainAsPublished_PreservesFlag(t *testing.T) {
 		t.Errorf("RAP=0 delivery: Retain flag got %d, want 0", frameDefault.Flags&0x01)
 	}
 }
+
+// encodeConnectWithWillDelay builds a CONNECT with the Will +
+// Will Delay Interval property set. CleanStart=0 and a session
+// expiry are included so a reconnect inside the delay can cancel
+// the Will per Section 3.1.3.2.2.
+func encodeConnectWithWillDelay(t *testing.T, clientID, willTopic string, willPayload []byte, willDelaySecs uint32, sessionExpirySecs uint32) []byte {
+	t.Helper()
+	body := appendUTF8(nil, "MQTT")
+	body = append(body, 5)
+	// Flags: CleanStart=0 (bit 1 off), WillFlag (bit 2).
+	body = append(body, 0x04)
+	body = appendUint16(body, 30) // keep-alive
+	// CONNECT Properties: Session Expiry Interval (0x11 + uint32).
+	connectProps := []byte{0x11,
+		byte(sessionExpirySecs >> 24), byte(sessionExpirySecs >> 16),
+		byte(sessionExpirySecs >> 8), byte(sessionExpirySecs)}
+	body = appendVarint(body, uint32(len(connectProps)))
+	body = append(body, connectProps...)
+	body = appendUTF8(body, clientID)
+	// Will Properties: Will Delay Interval (0x18 + uint32).
+	willProps := []byte{0x18,
+		byte(willDelaySecs >> 24), byte(willDelaySecs >> 16),
+		byte(willDelaySecs >> 8), byte(willDelaySecs)}
+	body = appendVarint(body, uint32(len(willProps)))
+	body = append(body, willProps...)
+	body = appendUTF8(body, willTopic)
+	body = appendUint16(body, uint16(len(willPayload)))
+	body = append(body, willPayload...)
+
+	packet := []byte{byte(mqtt.PacketConnect) << 4}
+	packet = appendVarint(packet, uint32(len(body)))
+	return append(packet, body...)
+}
+
+// TestListener_WillDelay_ReconnectCancels is the slice-25
+// acceptance: a client that CONNECTs with a Will Delay Interval
+// and then disconnects ungracefully has its Will held until the
+// delay expires. If a second CONNECT with the same ClientID
+// arrives inside the delay window, the Will MUST NOT be
+// published (Section 3.1.3.2.2).
+func TestListener_WillDelay_ReconnectCancels(t *testing.T) {
+	// Arrange
+	addr, _, _, cleanup := newTestListenerWithRouter(t)
+	defer cleanup()
+	sub, _ := net.Dial("tcp", addr)
+	defer sub.Close()
+	mqttConnect(t, sub, "wd-sub")
+	if _, err := sub.Write(buildSubscribe(t, 1, "status/#")); err != nil {
+		t.Fatalf("SUBSCRIBE: %v", err)
+	}
+	_ = readPacket(t, sub)
+
+	willer, _ := net.Dial("tcp", addr)
+	// 2-second Will delay, 60-second session expiry.
+	if _, err := willer.Write(encodeConnectWithWillDelay(t, "wd-client", "status/leaving", []byte("goodbye-delayed"), 2, 60)); err != nil {
+		t.Fatalf("CONNECT: %v", err)
+	}
+	_ = readPacket(t, willer) // CONNACK
+
+	// Act — ungraceful disconnect (socket drop, no DISCONNECT).
+	_ = willer.Close()
+	// Immediately reconnect inside the delay window.
+	time.Sleep(200 * time.Millisecond)
+	willer2, _ := net.Dial("tcp", addr)
+	defer willer2.Close()
+	if _, err := willer2.Write(encodeConnectWithWillDelay(t, "wd-client", "status/leaving", []byte("goodbye-delayed"), 2, 60)); err != nil {
+		t.Fatalf("CONNECT reconnect: %v", err)
+	}
+	_ = readPacket(t, willer2) // CONNACK
+
+	// Assert — no Will PUBLISH arrives at the subscriber within
+	// 2.5 seconds (longer than the delay).
+	_ = sub.SetReadDeadline(time.Now().Add(2500 * time.Millisecond))
+	buf := make([]byte, 1)
+	n, err := sub.Read(buf)
+	if err == nil && n > 0 {
+		t.Errorf("reconnect inside Will Delay still fired the Will; got byte 0x%02x", buf[0])
+	}
+}
+
+// TestListener_WillDelay_FiresAfterExpiry proves the complementary
+// path: a client that does NOT reconnect inside the delay window
+// has its Will published after the delay expires.
+func TestListener_WillDelay_FiresAfterExpiry(t *testing.T) {
+	// Arrange
+	addr, _, _, cleanup := newTestListenerWithRouter(t)
+	defer cleanup()
+	sub, _ := net.Dial("tcp", addr)
+	defer sub.Close()
+	mqttConnect(t, sub, "wd-sub2")
+	_, _ = sub.Write(buildSubscribe(t, 1, "status/#"))
+	_ = readPacket(t, sub)
+
+	willer, _ := net.Dial("tcp", addr)
+	if _, err := willer.Write(encodeConnectWithWillDelay(t, "wd-fires", "status/left", []byte("gone"), 1, 60)); err != nil {
+		t.Fatalf("CONNECT: %v", err)
+	}
+	_ = readPacket(t, willer)
+
+	// Act — drop socket; do NOT reconnect.
+	_ = willer.Close()
+
+	// Assert — Will PUBLISH arrives at the subscriber within
+	// 2 seconds (longer than the 1-second delay).
+	_ = sub.SetReadDeadline(time.Now().Add(2 * time.Second))
+	frame := readPacket(t, sub)
+	if frame.Type != mqtt.PacketPublish {
+		t.Fatalf("expected Will PUBLISH, got %v", frame.Type)
+	}
+}

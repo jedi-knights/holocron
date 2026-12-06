@@ -65,6 +65,15 @@ type Listener struct {
 	ownersMu sync.Mutex
 	owners   map[string]*connOwner
 
+	// pendingWillsMu / pendingWills tracks Will-delay timers
+	// armed when a conn disconnects with Will Delay Interval > 0
+	// (slice 25). A later CONNECT with the same ClientID cancels
+	// the pending publish per Section 3.1.3.2.2 — the client has
+	// come back inside the window so there's no "left the house"
+	// signal to broadcast.
+	pendingWillsMu sync.Mutex
+	pendingWills   map[string]*time.Timer
+
 	// defaultSessionExpiry is the fallback used when a CONNECT
 	// packet omits the Session Expiry Interval property — this is
 	// the server-side knob that controls how long a QoS 1
@@ -100,6 +109,7 @@ func NewListener(sessions *session.Store) *Listener {
 		sessions:             sessions,
 		conns:                make(map[net.Conn]struct{}),
 		owners:               make(map[string]*connOwner),
+		pendingWills:         make(map[string]*time.Timer),
 		ctx:                  ctx,
 		cancelCtx:            cancel,
 		defaultSessionExpiry: time.Hour,
@@ -165,6 +175,14 @@ func (l *Listener) Close() error {
 	for _, c := range conns {
 		_ = c.Close()
 	}
+	// Stop any outstanding Will-delay timers so their goroutines do
+	// not fire a publish after the broker is torn down.
+	l.pendingWillsMu.Lock()
+	for id, t := range l.pendingWills {
+		t.Stop()
+		delete(l.pendingWills, id)
+	}
+	l.pendingWillsMu.Unlock()
 	l.wg.Wait()
 	return nil
 }
@@ -222,11 +240,14 @@ type connState struct {
 	// Will message state (slice 10). Populated during handshake
 	// from the CONNECT frame; publishWill on teardown fires it
 	// unless clearedWill is true (a clean DISCONNECT arrived).
-	willTopic   string
-	willPayload []byte
-	willRetain  bool
-	clearedWill bool
-	willMu      sync.Mutex
+	// willDelayInterval delays the publish after disconnect
+	// (slice 25); zero publishes immediately on teardown.
+	willTopic         string
+	willPayload       []byte
+	willRetain        bool
+	willDelayInterval uint32
+	clearedWill       bool
+	willMu            sync.Mutex
 
 	inflightMu       sync.Mutex
 	outboundInflight map[uint16]pendingDelivery
@@ -399,6 +420,7 @@ func (l *Listener) handleConn(conn net.Conn) {
 		willTopic:           hs.willTopic,
 		willPayload:         hs.willPayload,
 		willRetain:          hs.willRetain,
+		willDelayInterval:   hs.willDelayInterval,
 	}
 	// Register ourselves as the current owner of the ClientID so a
 	// later CONNECT with the same id can kick us (Section
@@ -537,21 +559,63 @@ func (l *Listener) teardownConn(state *connState) {
 	_ = l.sessions.SetAttachment(state.clientID, attach)
 	_ = l.sessions.Release(state.clientID)
 
-	// Will delivery (slice 10): publish exactly when the conn
-	// dropped without a clean DISCONNECT frame. A client that
-	// said goodbye cleanly has clearedWill=true.
+	// Will delivery (slice 10, delayed in slice 25). Publish when
+	// the conn dropped without a clean DISCONNECT. If
+	// WillDelayInterval > 0, schedule the publish via a timer the
+	// next CONNECT with this ClientID can cancel (Section
+	// 3.1.3.2.2). Immediate otherwise.
 	state.willMu.Lock()
 	cleared := state.clearedWill
 	topic := state.willTopic
 	payload := state.willPayload
 	retain := state.willRetain
+	delay := state.willDelayInterval
 	state.willMu.Unlock()
-	if !cleared && topic != "" && l.router != nil {
+	if cleared || topic == "" || l.router == nil {
+		return
+	}
+	publish := func() {
 		if retain {
 			_, _ = l.router.PublishRetained(topic, payload)
 		} else {
 			_, _ = l.router.Publish(topic, payload)
 		}
+	}
+	if delay == 0 {
+		publish()
+		return
+	}
+	// Arm a timer; the next CONNECT with this ClientID calls
+	// cancelPendingWill which stops it.
+	l.pendingWillsMu.Lock()
+	// Pre-cancel any older pending Will under the same id
+	// (defensive; the kick path should have cleared it).
+	if prior, ok := l.pendingWills[state.clientID]; ok {
+		prior.Stop()
+	}
+	clientID := state.clientID
+	timer := time.AfterFunc(time.Duration(delay)*time.Second, func() {
+		publish()
+		l.pendingWillsMu.Lock()
+		delete(l.pendingWills, clientID)
+		l.pendingWillsMu.Unlock()
+	})
+	l.pendingWills[clientID] = timer
+	l.pendingWillsMu.Unlock()
+}
+
+// cancelPendingWill stops any Will-delay timer for clientID so a
+// reconnecting client does not trigger its own ghost Will after
+// returning inside the delay window (Section 3.1.3.2.2).
+func (l *Listener) cancelPendingWill(clientID string) {
+	l.pendingWillsMu.Lock()
+	t, ok := l.pendingWills[clientID]
+	if ok {
+		delete(l.pendingWills, clientID)
+	}
+	l.pendingWillsMu.Unlock()
+	if ok {
+		t.Stop()
 	}
 }
 
@@ -854,12 +918,13 @@ func (l *Listener) handleUnsubscribe(state *connState, flags byte, body []byte) 
 // whether to persist inflight), and any prior session attachment
 // that the new conn should resume.
 type handshakeResult struct {
-	clientID        string
-	cleanStart      bool
-	priorAttachment *mqttSessionAttachment
-	willTopic       string
-	willPayload     []byte
-	willRetain      bool
+	clientID          string
+	cleanStart        bool
+	priorAttachment   *mqttSessionAttachment
+	willTopic         string
+	willPayload       []byte
+	willRetain        bool
+	willDelayInterval uint32
 	// keepAlive is the client-declared keep-alive in seconds
 	// (Section 3.1.2.10). Zero disables the server's read-deadline
 	// enforcement; non-zero arms a deadline of 1.5× this value
@@ -924,6 +989,10 @@ func (l *Listener) doHandshake(conn net.Conn, r *bufio.Reader) (handshakeResult,
 	// (two conns racing the same Acquire from the native-wire
 	// tier where no takeover semantics are promised).
 	l.kickExistingOwner(connect.ClientID)
+	// Section 3.1.3.2.2: cancel any pending Will-delay timer for
+	// this ClientID — the owner is back inside the window, so
+	// the "they left" broadcast no longer applies.
+	l.cancelPendingWill(connect.ClientID)
 	priorSess, existed := l.sessions.Get(connect.ClientID)
 	sessionExisted := existed == nil
 	var attachment *mqttSessionAttachment
@@ -985,13 +1054,14 @@ func (l *Listener) doHandshake(conn net.Conn, r *bufio.Reader) (handshakeResult,
 		return handshakeResult{}, false
 	}
 	hsResult := handshakeResult{
-		clientID:        connect.ClientID,
-		cleanStart:      connect.CleanStart,
-		priorAttachment: attachment,
-		willTopic:       connect.WillTopic,
-		willPayload:     connect.WillPayload,
-		willRetain:      connect.WillRetain,
-		keepAlive:       connect.KeepAlive,
+		clientID:          connect.ClientID,
+		cleanStart:        connect.CleanStart,
+		priorAttachment:   attachment,
+		willTopic:         connect.WillTopic,
+		willPayload:       connect.WillPayload,
+		willRetain:        connect.WillRetain,
+		willDelayInterval: connect.WillDelayInterval,
+		keepAlive:         connect.KeepAlive,
 	}
 	if connect.TopicAliasMaximum != nil {
 		hsResult.clientTopicAliasMax = *connect.TopicAliasMaximum
