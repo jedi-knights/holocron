@@ -1,0 +1,63 @@
+package queue
+
+import (
+	"errors"
+
+	"github.com/jedi-knights/holocron/proto"
+)
+
+// DeliveryID is the broker-assigned identifier for one in-flight delivery
+// attempt. Monotonic within a manager instance; not globally unique
+// across restarts in the in-memory implementation (slice 4 adds the
+// durable mapping).
+type DeliveryID uint64
+
+// Delivery represents one message in flight to a consumer. The Manager
+// hands a Delivery to Consume; the consumer either Acks (which removes
+// the message from the queue) or Nacks (which makes it available for
+// redelivery).
+type Delivery struct {
+	// ID is the broker-assigned delivery identifier used by Ack and
+	// Nack to refer to this delivery attempt. Distinct from any
+	// message-body identifier a caller may have attached.
+	ID DeliveryID
+
+	// Queue is the name of the queue this delivery came from.
+	Queue string
+
+	// Consumer is the consumer identifier the broker recorded on the
+	// Consume call that produced this delivery. Used downstream for
+	// observability and (in later slices) to scope redelivery.
+	Consumer string
+
+	// Record is the message body as it entered the queue via Publish.
+	// Ownership flows to the caller; the Manager does not retain a
+	// reference after Consume returns.
+	Record proto.Record
+
+	// DeliveryCount is the number of times this message has been
+	// handed to a consumer. First delivery = 1. Slice 2 increments
+	// on redelivery after visibility timeout; slice 1 always returns 1.
+	DeliveryCount int32
+}
+
+// Sentinel errors a caller can test against via errors.Is.
+var (
+	// ErrQueueExists is returned by CreateQueue when a queue with the
+	// supplied name is already registered.
+	ErrQueueExists = errors.New("queue: queue already exists")
+
+	// ErrQueueNotFound is returned by any queue-scoped operation
+	// (Publish, Consume, Ack, Nack) when the named queue does not
+	// exist.
+	ErrQueueNotFound = errors.New("queue: queue not found")
+
+	// ErrDeliveryNotFound is returned by Ack and Nack when the
+	// supplied DeliveryID is not in flight. Covers both "never
+	// existed" and "already acked/nacked."
+	ErrDeliveryNotFound = errors.New("queue: delivery not found")
+
+	// ErrInvalidQueueName is returned by CreateQueue when the name is
+	// empty or starts with a reserved prefix (see ADR-0006).
+	ErrInvalidQueueName = errors.New("queue: invalid queue name")
+)
