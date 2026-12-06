@@ -1501,3 +1501,44 @@ func TestListener_OutboundTopicAlias_ZeroMaxDisables(t *testing.T) {
 		t.Errorf("topic: got %q, want evt/x", topic)
 	}
 }
+
+// TestListener_Disconnect_WithWillReason_FiresWill is the slice-16
+// acceptance: DISCONNECT carrying Reason Code 0x04 "Disconnect With
+// Will Message" (Section 3.14.2.2.2) MUST still fire the Will, even
+// though the disconnect is otherwise clean.
+func TestListener_Disconnect_WithWillReason_FiresWill(t *testing.T) {
+	// Arrange
+	addr, _, _, cleanup := newTestListenerWithRouter(t)
+	defer cleanup()
+	sub, _ := net.Dial("tcp", addr)
+	defer sub.Close()
+	mqttConnect(t, sub, "sub-wdw")
+	if _, err := sub.Write(buildSubscribe(t, 1, "status/#")); err != nil {
+		t.Fatalf("SUBSCRIBE: %v", err)
+	}
+	_ = readPacket(t, sub)
+
+	willer, _ := net.Dial("tcp", addr)
+	defer willer.Close()
+	if _, err := willer.Write(encodeConnectWithWill(t, "wdw", "status/leaving", []byte("goodbye-with-will"), false)); err != nil {
+		t.Fatalf("CONNECT: %v", err)
+	}
+	_ = readPacket(t, willer)
+
+	// Act — DISCONNECT with reason 0x04.
+	disconnect := []byte{byte(mqtt.PacketDisconnect) << 4, 0x01, 0x04}
+	if _, err := willer.Write(disconnect); err != nil {
+		t.Fatalf("DISCONNECT: %v", err)
+	}
+
+	// Assert — subscriber receives the Will.
+	frame := readPacket(t, sub)
+	if frame.Type != mqtt.PacketPublish {
+		t.Fatalf("expected PUBLISH (Will), got %v", frame.Type)
+	}
+	topicLen := int(frame.Body[0])<<8 | int(frame.Body[1])
+	topic := string(frame.Body[2 : 2+topicLen])
+	if topic != "status/leaving" {
+		t.Errorf("Will topic: got %q, want status/leaving", topic)
+	}
+}
