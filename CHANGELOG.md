@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.42.0 (2026-12-06)
+
+### Features
+
+- **broker/queue:** dead-letter queue after max delivery count — slice 3 of M1 (#109) (facf6ae)
+
 ## 0.41.0 (2026-12-06)
 
 ### Features
