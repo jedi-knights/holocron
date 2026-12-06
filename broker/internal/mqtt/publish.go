@@ -24,6 +24,13 @@ type Publish struct {
 	// Nil means the publish does not carry a Topic Alias.
 	TopicAlias *uint16
 
+	// SubscriptionIdentifier (Section 3.8.2.1.2) is included on
+	// server-to-client PUBLISH frames so the client can correlate
+	// the delivery to the SUBSCRIBE that caused it. Nil omits the
+	// property; non-nil writes 0x0B + a Variable Byte Integer
+	// encoding of the id.
+	SubscriptionIdentifier *uint32
+
 	// Payload (Section 3.3.3) — raw bytes, caller-owned.
 	Payload []byte
 }
@@ -49,6 +56,10 @@ func EncodePublish(p Publish) []byte {
 	if p.TopicAlias != nil {
 		props = append(props, 0x23)
 		props = encodeUint16(props, *p.TopicAlias)
+	}
+	if p.SubscriptionIdentifier != nil {
+		props = append(props, 0x0B)
+		props = encodeVarint(props, *p.SubscriptionIdentifier)
 	}
 	variable = encodeVarint(variable, uint32(len(props)))
 	variable = append(variable, props...)

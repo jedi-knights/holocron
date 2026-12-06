@@ -1542,3 +1542,93 @@ func TestListener_Disconnect_WithWillReason_FiresWill(t *testing.T) {
 		t.Errorf("Will topic: got %q, want status/leaving", topic)
 	}
 }
+
+// buildSubscribeWithSubID crafts a SUBSCRIBE whose variable header
+// carries a Subscription Identifier property (0x0B, variable byte
+// integer). Used by the slice-17 subscription-id echo test.
+func buildSubscribeWithSubID(t *testing.T, packetID uint16, filter string, subID uint32) []byte {
+	t.Helper()
+	body := appendUint16(nil, packetID)
+	props := []byte{0x0B}
+	props = appendVarint(props, subID)
+	body = appendVarint(body, uint32(len(props)))
+	body = append(body, props...)
+	body = appendUTF8(body, filter)
+	body = append(body, 0) // subscription options: QoS 0, defaults
+	out := []byte{byte(mqtt.PacketSubscribe)<<4 | 0x02}
+	out = appendVarint(out, uint32(len(body)))
+	return append(out, body...)
+}
+
+// TestListener_SubscriptionIdentifier_EchoedOnPublish is the
+// slice-17 acceptance: a SUBSCRIBE carrying a Subscription
+// Identifier gets every matching PUBLISH stamped with the same
+// identifier on delivery (Section 3.8.2.1.2).
+func TestListener_SubscriptionIdentifier_EchoedOnPublish(t *testing.T) {
+	// Arrange
+	addr, _, _, cleanup := newTestListenerWithRouter(t)
+	defer cleanup()
+	sub, _ := net.Dial("tcp", addr)
+	defer sub.Close()
+	pub, _ := net.Dial("tcp", addr)
+	defer pub.Close()
+	mqttConnect(t, sub, "subid-sub")
+	mqttConnect(t, pub, "subid-pub")
+	if _, err := sub.Write(buildSubscribeWithSubID(t, 1, "a/#", 42)); err != nil {
+		t.Fatalf("SUBSCRIBE: %v", err)
+	}
+	if ack := readPacket(t, sub); ack.Type != mqtt.PacketSuback {
+		t.Fatalf("SUBACK: got %v", ack.Type)
+	}
+
+	// Act — publish a message that matches the subscription.
+	if _, err := pub.Write(buildPublishQoS0(t, "a/b", []byte("x"))); err != nil {
+		t.Fatalf("PUBLISH: %v", err)
+	}
+	frame := readPacket(t, sub)
+	if frame.Type != mqtt.PacketPublish {
+		t.Fatalf("delivery: got %v, want PUBLISH", frame.Type)
+	}
+
+	// Assert — delivery carries the Subscription Identifier property.
+	// Walk: topic name (len-prefixed) + properties (varint len + body) + payload.
+	topicLen := int(frame.Body[0])<<8 | int(frame.Body[1])
+	rest := frame.Body[2+topicLen:]
+	propLen := uint32(rest[0] & 0x7F)
+	propLenBytes := 1
+	if rest[0]&0x80 != 0 {
+		propLen |= uint32(rest[1]) << 7
+		propLenBytes = 2
+	}
+	props := rest[propLenBytes : propLenBytes+int(propLen)]
+	foundSubID := uint32(0)
+	hasSubID := false
+	for i := 0; i < len(props); {
+		id := props[i]
+		i++
+		switch id {
+		case 0x0B: // Subscription Identifier — varint
+			var v uint32
+			var multiplier uint32 = 1
+			for i < len(props) {
+				d := props[i]
+				i++
+				v += uint32(d&0x7F) * multiplier
+				if d&0x80 == 0 {
+					break
+				}
+				multiplier <<= 7
+			}
+			foundSubID = v
+			hasSubID = true
+		default:
+			t.Fatalf("unexpected property 0x%02x", id)
+		}
+	}
+	if !hasSubID {
+		t.Fatal("delivered PUBLISH missing Subscription Identifier property")
+	}
+	if foundSubID != 42 {
+		t.Errorf("subscription id: got %d, want 42", foundSubID)
+	}
+}
