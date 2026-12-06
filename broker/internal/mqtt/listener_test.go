@@ -2899,3 +2899,90 @@ func TestListener_SysClientsTotal_MonotonicCount(t *testing.T) {
 		t.Errorf("total did not increase after extra CONNECT: before=%d after=%d", before, after)
 	}
 }
+
+// TestListener_SysClientsMaximum_WatermarkHoldsOnDisconnect is
+// the slice-39 acceptance: $SYS/broker/clients/maximum advances
+// with concurrent CONNECTs but does NOT drop when a client
+// disconnects. The watermark is monotonic by construction.
+func TestListener_SysClientsMaximum_WatermarkHoldsOnDisconnect(t *testing.T) {
+	// Arrange — monitor subscribes to clients/maximum, then two
+	// clients connect so the peak is >= 2.
+	addr, _, _, cleanup := newTestListenerWithRouter(t)
+	defer cleanup()
+
+	c1, _ := net.Dial("tcp", addr)
+	mqttConnect(t, c1, "max-c1")
+	c2, _ := net.Dial("tcp", addr)
+	mqttConnect(t, c2, "max-c2")
+
+	mon, _ := net.Dial("tcp", addr)
+	defer mon.Close()
+	mqttConnect(t, mon, "max-mon")
+	if _, err := mon.Write(buildSubscribe(t, 1, mqtt.SysClientsMaximumTopic())); err != nil {
+		t.Fatalf("SUBSCRIBE: %v", err)
+	}
+
+	// Act — read the retained PUBLISH on clients/maximum. Three
+	// clients are attached by now (max-c1, max-c2, max-mon), so
+	// the watermark must be >= 3.
+	first := readPacket(t, mon)
+	if first.Type != mqtt.PacketPublish {
+		t.Fatalf("first frame: got %v, want PUBLISH", first.Type)
+	}
+	topicLen := int(first.Body[0])<<8 | int(first.Body[1])
+	topic := string(first.Body[2 : 2+topicLen])
+	payload := first.Body[2+topicLen+1:]
+	if topic != mqtt.SysClientsMaximumTopic() {
+		t.Errorf("topic: got %q, want %q", topic, mqtt.SysClientsMaximumTopic())
+	}
+	peakBefore, err := strconv.Atoi(string(payload))
+	if err != nil {
+		t.Fatalf("payload not ASCII decimal: %q", payload)
+	}
+	if peakBefore < 3 {
+		t.Errorf("peak after 3 concurrent CONNECTs: got %d, want >= 3", peakBefore)
+	}
+
+	// Act 2 — disconnect one client. The watermark must NOT drop.
+	_ = c1.Close()
+	// Give teardown a moment to run and re-publish clients/*.
+	// The maximum publish only emits on CONNECT, not disconnect,
+	// so reading enough frames surfaces whether a stray drop
+	// republish snuck in. We keep reading until we see a tick-
+	// driven republish, then compare.
+	// Force a tick by reading sysStatsLoop output is impractical
+	// here (10 s). Instead, trigger another CONNECT — that fires
+	// publishMaxConnected and lets us assert on the value.
+	c3, _ := net.Dial("tcp", addr)
+	defer c3.Close()
+	mqttConnect(t, c3, "max-c3")
+
+	const maxFrames = 32
+	var peakAfter int
+	var sawNext bool
+	for i := 0; i < maxFrames && !sawNext; i++ {
+		pkt := readPacket(t, mon)
+		if pkt.Type != mqtt.PacketPublish {
+			continue
+		}
+		tLen := int(pkt.Body[0])<<8 | int(pkt.Body[1])
+		if string(pkt.Body[2:2+tLen]) != mqtt.SysClientsMaximumTopic() {
+			continue
+		}
+		pay := pkt.Body[2+tLen+1:]
+		peakAfter, err = strconv.Atoi(string(pay))
+		if err != nil {
+			t.Fatalf("payload not ASCII decimal: %q", pay)
+		}
+		sawNext = true
+	}
+	if !sawNext {
+		t.Fatalf("no follow-up clients/maximum PUBLISH within %d frames", maxFrames)
+	}
+	if peakAfter < peakBefore {
+		t.Errorf("max regressed after disconnect+reconnect: before=%d after=%d",
+			peakBefore, peakAfter)
+	}
+
+	_ = c2.Close()
+}

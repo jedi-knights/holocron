@@ -93,6 +93,13 @@ type Listener struct {
 	// observed since broker start."
 	totalConnects atomic.Int64
 
+	// maxConnected is the high-watermark of connectedCount —
+	// peak concurrent fully-attached conns observed since the
+	// broker started. Backs $SYS/broker/clients/maximum (slice
+	// 39). Updated via compare-and-swap after each handshake so
+	// two concurrent CONNECTs cannot race the watermark down.
+	maxConnected atomic.Int64
+
 	// startedAt is the wall-clock timestamp Listen bound a socket,
 	// used by the $SYS/broker/uptime observability topic (slice 37)
 	// to publish elapsed seconds on each sysStatsLoop tick. Zero
@@ -264,6 +271,33 @@ func (l *Listener) publishTotalConnects() {
 	_, _ = l.router.PublishRetained(sysClientsTotalTopic, []byte(strconv.FormatInt(n, 10)))
 }
 
+// raiseMaxConnected advances maxConnected to current if current
+// exceeds the stored value. Uses compare-and-swap so two
+// concurrent handshakes cannot race the watermark down.
+func (l *Listener) raiseMaxConnected(current int64) {
+	for {
+		peak := l.maxConnected.Load()
+		if current <= peak {
+			return
+		}
+		if l.maxConnected.CompareAndSwap(peak, current) {
+			return
+		}
+	}
+}
+
+// publishMaxConnected re-publishes $SYS/broker/clients/maximum
+// with the peak-concurrent watermark as a retained ASCII-decimal
+// payload. Safe to call from any goroutine; no-op when no router
+// is wired.
+func (l *Listener) publishMaxConnected() {
+	if l.router == nil {
+		return
+	}
+	n := l.maxConnected.Load()
+	_, _ = l.router.PublishRetained(sysClientsMaximumTopic, []byte(strconv.FormatInt(n, 10)))
+}
+
 // publishUptime re-publishes $SYS/broker/uptime with elapsed
 // whole seconds since Listen as a retained ASCII decimal payload.
 // Safe to call from any goroutine; routes through the router when
@@ -289,6 +323,7 @@ func (l *Listener) sysStatsLoop() {
 	defer l.wg.Done()
 	l.publishConnectedCount()
 	l.publishTotalConnects()
+	l.publishMaxConnected()
 	l.publishUptime()
 	t := time.NewTicker(sysStatsTickInterval)
 	defer t.Stop()
@@ -299,6 +334,7 @@ func (l *Listener) sysStatsLoop() {
 		case <-t.C:
 			l.publishConnectedCount()
 			l.publishTotalConnects()
+			l.publishMaxConnected()
 			l.publishUptime()
 		}
 	}
@@ -479,6 +515,12 @@ const sysUptimeTopic = "$SYS/broker/uptime"
 // derive churn from (total - connected) over a tick window.
 const sysClientsTotalTopic = "$SYS/broker/clients/total"
 
+// sysClientsMaximumTopic carries the high-watermark of
+// concurrently-attached clients observed since the broker started
+// (slice 39). Monotonic — only ever increases. Pairs with
+// clients/connected for sizing capacity against observed peaks.
+const sysClientsMaximumTopic = "$SYS/broker/clients/maximum"
+
 // sysStatsTickInterval is how often the listener republishes the
 // $SYS stats topics (clients/connected, uptime). mosquitto's
 // default is 10 s and matches operator expectations; a smaller
@@ -496,6 +538,10 @@ func SysUptimeTopic() string { return sysUptimeTopic }
 // SysClientsTotalTopic returns the topic the broker publishes
 // its cumulative-CONNECT counter on.
 func SysClientsTotalTopic() string { return sysClientsTotalTopic }
+
+// SysClientsMaximumTopic returns the topic the broker publishes
+// its peak-concurrent-clients watermark on.
+func SysClientsMaximumTopic() string { return sysClientsMaximumTopic }
 
 // BrokerVersionString is the value emitted at $SYS/broker/version.
 // Exported so deployment-level code can override at link time if
@@ -632,14 +678,16 @@ func (l *Listener) handleConn(conn net.Conn) {
 	// kicker can continue.
 	owner := l.registerOwner(hs.clientID, conn)
 	defer l.releaseOwner(hs.clientID, owner)
-	// Observability (slice 36 + 38): bump the connected-count
-	// gauge and the monotonic total-connects counter. Connected
-	// count decrements in teardownConn; total-connects never
-	// does — it tracks cumulative sessions since broker start.
-	l.connectedCount.Add(1)
+	// Observability (slice 36 + 38 + 39): bump the connected-count
+	// gauge, the monotonic total-connects counter, and the
+	// peak-concurrent high-watermark. Connected count decrements
+	// in teardownConn; total-connects and maxConnected never do.
+	current := l.connectedCount.Add(1)
 	l.totalConnects.Add(1)
+	l.raiseMaxConnected(current)
 	l.publishConnectedCount()
 	l.publishTotalConnects()
+	l.publishMaxConnected()
 	defer func() {
 		l.connectedCount.Add(-1)
 		l.publishConnectedCount()
