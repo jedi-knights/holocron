@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.88.0 (2026-12-06)
+
+### Features
+
+- **broker/mqtt:** decrement Message Expiry on delivery — slice 32 of M4 (#157) (91aea48)
+
 ## 0.87.0 (2026-12-06)
 
 ### Features
