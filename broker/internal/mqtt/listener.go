@@ -440,14 +440,19 @@ func (l *Listener) handleConn(conn net.Conn) {
 		}
 		switch f.Type {
 		case PacketDisconnect:
-			// Clean disconnect per Section 3.14.4: the server
-			// MUST NOT publish the Will. Slice 10 does not
-			// yet honor the Reason Code 0x04 "Disconnect with
-			// Will Message" escape hatch — that lands in a
-			// later slice.
-			state.willMu.Lock()
-			state.clearedWill = true
-			state.willMu.Unlock()
+			// Section 3.14.4: a clean DISCONNECT suppresses the
+			// Will, EXCEPT when the client sends reason code
+			// 0x04 "Disconnect With Will Message" (Section
+			// 3.14.2.2.2), in which case the Will MUST be
+			// published. Slice 16 honors both.
+			dc, err := DecodeDisconnect(f.Body)
+			if err == nil && dc.ReasonCode == ReasonCode(0x04) {
+				// Leave clearedWill=false so teardownConn fires the Will.
+			} else {
+				state.willMu.Lock()
+				state.clearedWill = true
+				state.willMu.Unlock()
+			}
 			return
 		case PacketPingreq:
 			if err := state.send([]byte{byte(PacketPingresp) << 4, 0x00}); err != nil {
