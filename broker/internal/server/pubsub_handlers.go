@@ -1,0 +1,227 @@
+package server
+
+import (
+	"fmt"
+	"io"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/jedi-knights/holocron/broker/internal/pubsub"
+	"github.com/jedi-knights/holocron/proto"
+)
+
+// pubsubState is the per-server state owning the subject-tree router
+// plus per-connection subscription book-keeping that delivers messages
+// back through the long-poll Subscribe response. Nil when the broker
+// was not configured with a pub/sub tier — the three pub/sub opcodes
+// surface StatusInvalidRequest in that case.
+type pubsubState struct {
+	router      *pubsub.Router
+	bufferSize  int
+	dropCounter *atomic.Int64
+
+	mu          sync.Mutex
+	subscribers map[subscriberKey]*pubsubSubscriber
+}
+
+// subscriberKey is the compound key for one subscription. connID is
+// unique per accepted connection (server.go's serveConn allocates it
+// from Server.nextConnID); SubscriptionID is client-chosen and must
+// be unique within the connection.
+type subscriberKey struct {
+	connID uint64
+	id     uint64
+}
+
+// pubsubSubscriber owns one subscription's bounded delivery buffer
+// plus the router subscription handle. Slow-consumer policy per
+// ADR-0011: a full buffer on message arrival drops the incoming
+// message and increments the broker's pub/sub drop metric.
+type pubsubSubscriber struct {
+	sub    *pubsub.Subscription
+	filter string
+
+	mu      sync.Mutex
+	buf     []proto.PubSubMessage
+	cap     int
+	dropped int64
+	// signal wakes any goroutine waiting in a long-poll Subscribe
+	// when a new message lands. Buffered(1) so a signal never
+	// blocks the publish-side handler.
+	signal chan struct{}
+}
+
+func newPubSubState(r *pubsub.Router, bufferSize int, dropCounter *atomic.Int64) *pubsubState {
+	if bufferSize <= 0 {
+		bufferSize = 256
+	}
+	return &pubsubState{
+		router:      r,
+		bufferSize:  bufferSize,
+		dropCounter: dropCounter,
+		subscribers: make(map[subscriberKey]*pubsubSubscriber),
+	}
+}
+
+// SetPubSubRouter wires a pub/sub router into this server. Call once
+// at startup before Listen. Without it, the three pub/sub opcodes
+// surface StatusInvalidRequest so v12 clients get a clear signal
+// rather than a protocol hang.
+func (s *Server) SetPubSubRouter(r *pubsub.Router, bufferSize int, dropCounter *atomic.Int64) {
+	s.pubsub = newPubSubState(r, bufferSize, dropCounter)
+}
+
+// releaseConnPubSub removes every subscription owned by connID.
+// Called from serveConn's exit defer so a disconnected client's
+// subscriptions do not accumulate.
+func (s *Server) releaseConnPubSub(connID uint64) {
+	if s.pubsub == nil {
+		return
+	}
+	s.pubsub.mu.Lock()
+	toRemove := make([]*pubsubSubscriber, 0)
+	for k, sub := range s.pubsub.subscribers {
+		if k.connID == connID {
+			toRemove = append(toRemove, sub)
+			delete(s.pubsub.subscribers, k)
+		}
+	}
+	s.pubsub.mu.Unlock()
+	for _, sub := range toRemove {
+		_ = s.pubsub.router.Unsubscribe(sub.sub)
+	}
+}
+
+// handlePubSubPublish routes OpPubSubPublish.
+func (s *Server) handlePubSubPublish(reqID uint32, body []byte, w io.Writer) error {
+	if s.pubsub == nil {
+		return proto.WriteErrorResponse(w, proto.OpPubSubPublish, reqID, proto.StatusInvalidRequest,
+			"pub/sub not configured on this broker")
+	}
+	req, err := proto.DecodePubSubPublishRequest(body)
+	if err != nil {
+		return proto.WriteErrorResponse(w, proto.OpPubSubPublish, reqID, proto.StatusInvalidRequest, err.Error())
+	}
+	delivered, err := s.pubsub.router.Publish(req.Topic, req.Payload)
+	if err != nil {
+		return proto.WriteErrorResponse(w, proto.OpPubSubPublish, reqID, proto.StatusInvalidRequest, err.Error())
+	}
+	resp := proto.PubSubPublishResponse{Delivered: int32(delivered)}
+	return proto.WriteResponse(w, proto.OpPubSubPublish, reqID, proto.StatusOK, resp.Encode())
+}
+
+// handlePubSubSubscribe implements the long-poll Subscribe: on first
+// call with a given (connID, SubscriptionID), register with the
+// router and buffer matching messages. Subsequent calls with the
+// same key drain the buffer and block up to MaxWaitMs for new
+// messages. Response carries every message accumulated during the
+// window.
+func (s *Server) handlePubSubSubscribe(reqID uint32, body []byte, w io.Writer, connID uint64) error {
+	if s.pubsub == nil {
+		return proto.WriteErrorResponse(w, proto.OpPubSubSubscribe, reqID, proto.StatusInvalidRequest,
+			"pub/sub not configured on this broker")
+	}
+	req, err := proto.DecodePubSubSubscribeRequest(body)
+	if err != nil {
+		return proto.WriteErrorResponse(w, proto.OpPubSubSubscribe, reqID, proto.StatusInvalidRequest, err.Error())
+	}
+	key := subscriberKey{connID: connID, id: req.SubscriptionID}
+	s.pubsub.mu.Lock()
+	sub, exists := s.pubsub.subscribers[key]
+	if !exists {
+		sub = &pubsubSubscriber{
+			filter: req.Filter,
+			cap:    s.pubsub.bufferSize,
+			signal: make(chan struct{}, 1),
+		}
+		dropCounter := s.pubsub.dropCounter
+		handler := func(topic string, payload []byte) {
+			sub.mu.Lock()
+			if len(sub.buf) >= sub.cap {
+				sub.dropped++
+				sub.mu.Unlock()
+				if dropCounter != nil {
+					dropCounter.Add(1)
+				}
+				return
+			}
+			sub.buf = append(sub.buf, proto.PubSubMessage{
+				Topic:   topic,
+				Payload: append([]byte(nil), payload...),
+			})
+			sub.mu.Unlock()
+			select {
+			case sub.signal <- struct{}{}:
+			default:
+			}
+		}
+		rsub, err := s.pubsub.router.Subscribe(req.Filter, handler)
+		if err != nil {
+			s.pubsub.mu.Unlock()
+			return proto.WriteErrorResponse(w, proto.OpPubSubSubscribe, reqID, proto.StatusInvalidRequest, err.Error())
+		}
+		sub.sub = rsub
+		s.pubsub.subscribers[key] = sub
+	} else if sub.filter != req.Filter {
+		s.pubsub.mu.Unlock()
+		return proto.WriteErrorResponse(w, proto.OpPubSubSubscribe, reqID, proto.StatusInvalidRequest,
+			fmt.Sprintf("subscription id %d already registered with filter %q", req.SubscriptionID, sub.filter))
+	}
+	s.pubsub.mu.Unlock()
+
+	messages := drainSubscriber(sub)
+	if len(messages) == 0 && req.MaxWaitMs > 0 {
+		timer := time.NewTimer(time.Duration(req.MaxWaitMs) * time.Millisecond)
+		select {
+		case <-sub.signal:
+			timer.Stop()
+		case <-timer.C:
+		case <-s.ctx.Done():
+			timer.Stop()
+		}
+		messages = drainSubscriber(sub)
+	}
+
+	resp := proto.PubSubSubscribeResponse{Messages: messages}
+	return proto.WriteResponse(w, proto.OpPubSubSubscribe, reqID, proto.StatusOK, resp.Encode())
+}
+
+// drainSubscriber swaps out the subscriber's buffer under its own
+// lock and returns the drained slice.
+func drainSubscriber(sub *pubsubSubscriber) []proto.PubSubMessage {
+	sub.mu.Lock()
+	defer sub.mu.Unlock()
+	if len(sub.buf) == 0 {
+		return nil
+	}
+	out := sub.buf
+	sub.buf = nil
+	return out
+}
+
+// handlePubSubUnsubscribe routes OpPubSubUnsubscribe.
+func (s *Server) handlePubSubUnsubscribe(reqID uint32, body []byte, w io.Writer, connID uint64) error {
+	if s.pubsub == nil {
+		return proto.WriteErrorResponse(w, proto.OpPubSubUnsubscribe, reqID, proto.StatusInvalidRequest,
+			"pub/sub not configured on this broker")
+	}
+	req, err := proto.DecodePubSubUnsubscribeRequest(body)
+	if err != nil {
+		return proto.WriteErrorResponse(w, proto.OpPubSubUnsubscribe, reqID, proto.StatusInvalidRequest, err.Error())
+	}
+	key := subscriberKey{connID: connID, id: req.SubscriptionID}
+	s.pubsub.mu.Lock()
+	sub, ok := s.pubsub.subscribers[key]
+	if ok {
+		delete(s.pubsub.subscribers, key)
+	}
+	s.pubsub.mu.Unlock()
+	if ok {
+		if err := s.pubsub.router.Unsubscribe(sub.sub); err != nil {
+			return proto.WriteErrorResponse(w, proto.OpPubSubUnsubscribe, reqID, proto.StatusInternal, err.Error())
+		}
+	}
+	return proto.WriteResponse(w, proto.OpPubSubUnsubscribe, reqID, proto.StatusOK,
+		proto.PubSubUnsubscribeResponse{}.Encode())
+}

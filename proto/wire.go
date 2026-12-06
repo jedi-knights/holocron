@@ -2145,40 +2145,84 @@ func DecodePubSubPublishResponse(b []byte) (PubSubPublishResponse, error) {
 	return PubSubPublishResponse{Delivered: int32(binary.BigEndian.Uint32(b[:4]))}, nil
 }
 
-// PubSubSubscribeRequest registers interest in a filter. SubscriptionID
-// is client-chosen and must be unique per connection so subsequent
-// Unsubscribe + delivery ops can refer to this stream in one round
-// trip. Zero is reserved (illegal) to catch accidentally-unset IDs.
-// v12.
+// PubSubSubscribeRequest registers interest in a filter AND long-polls
+// for matching messages in the same round trip. SubscriptionID is
+// client-chosen and unique per connection; the server keeps the
+// subscription alive across calls so repeated Subscribe-with-same-ID
+// is a poll continuation, not a re-registration. MaxWaitMs holds the
+// response open for up to that many milliseconds collecting matched
+// messages; 0 returns immediately with whatever is already buffered.
+// v12 (extended in M2 slice 4).
 type PubSubSubscribeRequest struct {
 	SubscriptionID uint64
+	MaxWaitMs      uint32
 	Filter         string
 }
 
 func (r PubSubSubscribeRequest) Encode() []byte {
 	b := binary.BigEndian.AppendUint64(nil, r.SubscriptionID)
+	b = binary.BigEndian.AppendUint32(b, r.MaxWaitMs)
 	return encodeString(b, r.Filter)
 }
 
 func DecodePubSubSubscribeRequest(b []byte) (PubSubSubscribeRequest, error) {
-	if len(b) < 8 {
+	if len(b) < 12 {
 		return PubSubSubscribeRequest{}, errors.New("proto: short PubSubSubscribeRequest")
 	}
 	id := binary.BigEndian.Uint64(b[:8])
-	filter, _, err := decodeString(b[8:])
+	wait := binary.BigEndian.Uint32(b[8:12])
+	filter, _, err := decodeString(b[12:])
 	if err != nil {
 		return PubSubSubscribeRequest{}, fmt.Errorf("proto: PubSubSubscribeRequest filter: %w", err)
 	}
-	return PubSubSubscribeRequest{SubscriptionID: id, Filter: filter}, nil
+	return PubSubSubscribeRequest{SubscriptionID: id, MaxWaitMs: wait, Filter: filter}, nil
 }
 
-// PubSubSubscribeResponse is empty on success; the server's record of
-// (connection, SubscriptionID → filter) is the durable state.
-type PubSubSubscribeResponse struct{}
+// PubSubMessage is one delivered message carried on a PubSubSubscribe
+// response. Topic is the concrete publish name (not a wildcard);
+// Payload is the opaque body. v12.
+type PubSubMessage struct {
+	Topic   string
+	Payload []byte
+}
 
-func (PubSubSubscribeResponse) Encode() []byte { return nil }
-func DecodePubSubSubscribeResponse([]byte) (PubSubSubscribeResponse, error) {
-	return PubSubSubscribeResponse{}, nil
+// PubSubSubscribeResponse carries zero-or-more PubSubMessages the
+// server collected on the subscription during the long-poll window.
+// Zero messages is a valid response (poll timed out without a match).
+type PubSubSubscribeResponse struct {
+	Messages []PubSubMessage
+}
+
+func (r PubSubSubscribeResponse) Encode() []byte {
+	b := binary.BigEndian.AppendUint32(nil, uint32(len(r.Messages)))
+	for _, m := range r.Messages {
+		b = encodeString(b, m.Topic)
+		b = encodeBytes(b, m.Payload)
+	}
+	return b
+}
+
+func DecodePubSubSubscribeResponse(b []byte) (PubSubSubscribeResponse, error) {
+	if len(b) < 4 {
+		return PubSubSubscribeResponse{}, errors.New("proto: short PubSubSubscribeResponse")
+	}
+	n := binary.BigEndian.Uint32(b[:4])
+	b = b[4:]
+	msgs := make([]PubSubMessage, 0, n)
+	for i := uint32(0); i < n; i++ {
+		topic, consumed, err := decodeString(b)
+		if err != nil {
+			return PubSubSubscribeResponse{}, fmt.Errorf("proto: PubSubSubscribeResponse topic[%d]: %w", i, err)
+		}
+		b = b[consumed:]
+		payload, consumed, err := decodeBytes(b)
+		if err != nil {
+			return PubSubSubscribeResponse{}, fmt.Errorf("proto: PubSubSubscribeResponse payload[%d]: %w", i, err)
+		}
+		b = b[consumed:]
+		msgs = append(msgs, PubSubMessage{Topic: topic, Payload: payload})
+	}
+	return PubSubSubscribeResponse{Messages: msgs}, nil
 }
 
 // PubSubUnsubscribeRequest cancels a prior Subscribe. v12.
