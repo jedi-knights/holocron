@@ -901,12 +901,22 @@ func (l *Listener) doHandshake(conn net.Conn, r *bufio.Reader) (handshakeResult,
 	maxQoS := uint8(1)
 	retainAvail := uint8(1)
 	topicAliasMax := uint16(serverTopicAliasMax)
+	// Capability advertisements (Section 3.2.2.3). Wildcards +
+	// Subscription Identifiers + Shared Subscriptions are all
+	// implemented by this broker, so declare them so compliant
+	// clients (Paho, mosquitto) can skip the capability probe.
+	wildcardAvail := uint8(1)
+	subIDAvail := uint8(1)
+	sharedAvail := uint8(1)
 	connack := Connack{
-		SessionPresent:    sessionExisted && !connect.CleanStart,
-		ReasonCode:        ReasonSuccess,
-		MaximumQoS:        &maxQoS,
-		RetainAvailable:   &retainAvail,
-		TopicAliasMaximum: &topicAliasMax,
+		SessionPresent:                  sessionExisted && !connect.CleanStart,
+		ReasonCode:                      ReasonSuccess,
+		MaximumQoS:                      &maxQoS,
+		RetainAvailable:                 &retainAvail,
+		TopicAliasMaximum:               &topicAliasMax,
+		WildcardSubscriptionAvailable:   &wildcardAvail,
+		SubscriptionIdentifierAvailable: &subIDAvail,
+		SharedSubscriptionAvailable:     &sharedAvail,
 	}
 	if assignedClientID != "" {
 		// Section 3.1.3.1: a server-assigned ClientID is returned in
