@@ -1,6 +1,6 @@
 {
   "stable_api_version": 1,
-  "wire_version": 11,
+  "wire_version": 12,
   "entries": [
     {
       "name": "HandshakeRequest",

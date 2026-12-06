@@ -1,0 +1,205 @@
+package proto
+
+import (
+	"bytes"
+	"testing"
+)
+
+// TestQueueCreateRequest_RoundTrip covers every field including a
+// non-empty DLQ target and a positive max-delivery count.
+func TestQueueCreateRequest_RoundTrip(t *testing.T) {
+	// Arrange
+	req := QueueCreateRequest{
+		Name:                "orders",
+		VisibilityTimeoutMs: 30_000,
+		MaxDeliveryCount:    5,
+		DeadLetterQueue:     "orders.dlq",
+	}
+
+	// Act
+	got, err := DecodeQueueCreateRequest(req.Encode())
+	if err != nil {
+		t.Fatalf("DecodeQueueCreateRequest: %v", err)
+	}
+
+	// Assert
+	if got != req {
+		t.Errorf("round-trip: got %+v, want %+v", got, req)
+	}
+}
+
+// TestQueueCreateRequest_RoundTripZeroValues confirms a queue with no
+// options encodes back cleanly — no DLQ, no visibility timeout.
+func TestQueueCreateRequest_RoundTripZeroValues(t *testing.T) {
+	// Arrange
+	req := QueueCreateRequest{Name: "plain"}
+
+	// Act
+	got, err := DecodeQueueCreateRequest(req.Encode())
+	if err != nil {
+		t.Fatalf("DecodeQueueCreateRequest: %v", err)
+	}
+
+	// Assert
+	if got != req {
+		t.Errorf("round-trip: got %+v, want %+v", got, req)
+	}
+}
+
+// TestDecodeQueueCreateRequest_RejectsTruncated covers the two
+// truncation edges: header-too-short and body-too-short.
+func TestDecodeQueueCreateRequest_RejectsTruncated(t *testing.T) {
+	// Act / Assert — empty buffer is rejected at the name length prefix.
+	if _, err := DecodeQueueCreateRequest(nil); err == nil {
+		t.Error("expected error for empty buffer")
+	}
+	// A name length prefix without enough subsequent bytes for the
+	// fixed-size tail must also fail.
+	tooShort := []byte{0, 0, 0, 1, 'x'} // 1-byte name, no VT/MDC/DLQ
+	if _, err := DecodeQueueCreateRequest(tooShort); err == nil {
+		t.Error("expected error for truncated QueueCreateRequest")
+	}
+}
+
+// TestQueueConsumeRequest_RoundTrip exercises both fields with
+// non-trivial strings.
+func TestQueueConsumeRequest_RoundTrip(t *testing.T) {
+	// Arrange
+	req := QueueConsumeRequest{Queue: "orders", Consumer: "worker-7"}
+
+	// Act
+	got, err := DecodeQueueConsumeRequest(req.Encode())
+	if err != nil {
+		t.Fatalf("DecodeQueueConsumeRequest: %v", err)
+	}
+
+	// Assert
+	if got != req {
+		t.Errorf("round-trip: got %+v, want %+v", got, req)
+	}
+}
+
+// TestQueueConsumeResponse_RoundTripHasMessage covers the common
+// case — the response carries a delivery.
+func TestQueueConsumeResponse_RoundTripHasMessage(t *testing.T) {
+	// Arrange
+	resp := QueueConsumeResponse{
+		HasMessage:          true,
+		DeliveryID:          42,
+		DeliveryCount:       3,
+		DeadlineAtUnixNanos: 1_700_000_000_000_000_000,
+		Record: Record{
+			Offset:    0, // server-assigned, zero on queue consume
+			Timestamp: 1_700_000_000_000_000_000,
+			Key:       []byte("k"),
+			Value:     []byte("v"),
+		},
+	}
+
+	// Act
+	got, err := DecodeQueueConsumeResponse(resp.Encode())
+	if err != nil {
+		t.Fatalf("DecodeQueueConsumeResponse: %v", err)
+	}
+
+	// Assert — compare field-by-field; Record carries []byte which
+	// is not a comparable scalar.
+	if got.HasMessage != resp.HasMessage {
+		t.Errorf("HasMessage: got %v, want %v", got.HasMessage, resp.HasMessage)
+	}
+	if got.DeliveryID != resp.DeliveryID {
+		t.Errorf("DeliveryID: got %d, want %d", got.DeliveryID, resp.DeliveryID)
+	}
+	if got.DeliveryCount != resp.DeliveryCount {
+		t.Errorf("DeliveryCount: got %d, want %d", got.DeliveryCount, resp.DeliveryCount)
+	}
+	if got.DeadlineAtUnixNanos != resp.DeadlineAtUnixNanos {
+		t.Errorf("DeadlineAtUnixNanos: got %d, want %d", got.DeadlineAtUnixNanos, resp.DeadlineAtUnixNanos)
+	}
+	if !bytes.Equal(got.Record.Key, resp.Record.Key) {
+		t.Errorf("Record.Key: got %q, want %q", got.Record.Key, resp.Record.Key)
+	}
+	if !bytes.Equal(got.Record.Value, resp.Record.Value) {
+		t.Errorf("Record.Value: got %q, want %q", got.Record.Value, resp.Record.Value)
+	}
+}
+
+// TestQueueConsumeResponse_RoundTripEmpty covers the queue-is-empty
+// sentinel — HasMessage=false and nothing else.
+func TestQueueConsumeResponse_RoundTripEmpty(t *testing.T) {
+	// Arrange
+	resp := QueueConsumeResponse{HasMessage: false}
+
+	// Act
+	got, err := DecodeQueueConsumeResponse(resp.Encode())
+	if err != nil {
+		t.Fatalf("DecodeQueueConsumeResponse: %v", err)
+	}
+
+	// Assert
+	if got.HasMessage {
+		t.Errorf("HasMessage: got true, want false")
+	}
+}
+
+// TestQueueAckRequest_RoundTrip + nack round-trip. Both are single
+// uint64 payloads; combined test keeps the surface tight.
+func TestQueueAckNack_RoundTrip(t *testing.T) {
+	// Arrange / Act / Assert — Ack.
+	ack := QueueAckRequest{DeliveryID: 1234567890}
+	gotAck, err := DecodeQueueAckRequest(ack.Encode())
+	if err != nil {
+		t.Fatalf("DecodeQueueAckRequest: %v", err)
+	}
+	if gotAck != ack {
+		t.Errorf("Ack round-trip: got %+v, want %+v", gotAck, ack)
+	}
+	// Nack.
+	nack := QueueNackRequest{DeliveryID: 987654321}
+	gotNack, err := DecodeQueueNackRequest(nack.Encode())
+	if err != nil {
+		t.Fatalf("DecodeQueueNackRequest: %v", err)
+	}
+	if gotNack != nack {
+		t.Errorf("Nack round-trip: got %+v, want %+v", gotNack, nack)
+	}
+}
+
+// TestDecodeQueueAckRequest_RejectsTruncated exercises the short-body
+// guard on the uint64 payload. Nack shares the same shape so one
+// combined test covers both.
+func TestDecodeQueueAckNack_RejectsTruncated(t *testing.T) {
+	if _, err := DecodeQueueAckRequest(nil); err == nil {
+		t.Error("ack: expected error for empty buffer")
+	}
+	if _, err := DecodeQueueAckRequest([]byte{1, 2, 3}); err == nil {
+		t.Error("ack: expected error for truncated buffer")
+	}
+	if _, err := DecodeQueueNackRequest(nil); err == nil {
+		t.Error("nack: expected error for empty buffer")
+	}
+	if _, err := DecodeQueueNackRequest([]byte{1, 2, 3}); err == nil {
+		t.Error("nack: expected error for truncated buffer")
+	}
+}
+
+// TestQueueOpcodes_Allocated proves the four new opcodes occupy the
+// documented byte values. StableAPIVersion = 1 freezes the mapping;
+// any change here is a wire-level break.
+func TestQueueOpcodes_Allocated(t *testing.T) {
+	cases := []struct {
+		got  OpCode
+		want uint8
+		name string
+	}{
+		{OpQueueCreate, 0x1A, "OpQueueCreate"},
+		{OpQueueConsume, 0x1B, "OpQueueConsume"},
+		{OpQueueAck, 0x1C, "OpQueueAck"},
+		{OpQueueNack, 0x1D, "OpQueueNack"},
+	}
+	for _, c := range cases {
+		if uint8(c.got) != c.want {
+			t.Errorf("%s: got 0x%02x, want 0x%02x", c.name, uint8(c.got), c.want)
+		}
+	}
+}

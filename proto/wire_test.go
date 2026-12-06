@@ -350,14 +350,15 @@ func TestCreateTopicRequestRoundTrip_CarriesCompactedFlag(t *testing.T) {
 	}
 }
 
-func TestWireVersion_IsEleven(t *testing.T) {
-	// Wire v11 adds the 4-byte request ID to every frame header so a
-	// client can pipeline requests on one connection and match
-	// responses back. A regression that reverts past v11 would
-	// silently reintroduce one-RPC-at-a-time semantics on the
-	// transport.
-	if WireVersion != 11 {
-		t.Errorf("WireVersion: got %d, want 11", WireVersion)
+func TestWireVersion_IsTwelve(t *testing.T) {
+	// Wire v12 adds queue-model opcodes (OpQueueCreate/Consume/Ack/
+	// Nack). v11 clients continue to work via MinSupportedWireVersion
+	// = 11 — see questions-answered.md Q6 for the compat decision.
+	if WireVersion != 12 {
+		t.Errorf("WireVersion: got %d, want 12", WireVersion)
+	}
+	if MinSupportedWireVersion != 11 {
+		t.Errorf("MinSupportedWireVersion: got %d, want 11", MinSupportedWireVersion)
 	}
 }
 

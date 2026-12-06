@@ -58,7 +58,23 @@ var wireCRCTable = crc32.MakeTable(crc32.Castagnoli)
 //	    per connection (responses come back in order), so the field
 //	    is also a foundation for broker-side multiplexing without
 //	    another wire break later.
-const WireVersion uint8 = 11
+//	v12: queue model opcodes — OpQueueCreate (0x1A), OpQueueConsume
+//	    (0x1B), OpQueueAck (0x1C), OpQueueNack (0x1D). v11 clients
+//	    continue to work via the compat path in handshake: the broker
+//	    accepts either version and records the negotiated version on
+//	    the connection so queue opcodes are only routed for v12
+//	    peers. See docs/multimodel/questions-answered.md Q6.
+const WireVersion uint8 = 12
+
+// MinSupportedWireVersion is the oldest wire version this broker
+// still speaks. Handshake accepts handshakes in the inclusive range
+// [MinSupportedWireVersion, WireVersion]; the connection records the
+// negotiated version so version-gated opcodes (queue ops land in v12)
+// are rejected for peers that handshook lower.
+//
+// Bumping this constant is a client-breaking change — do not advance
+// without a deprecation cycle.
+const MinSupportedWireVersion uint8 = 11
 
 // StableAPIVersion is the externally-stable contract version that
 // non-Go SDKs (holocron-python, holocron-typescript, ...) pin against.
@@ -156,6 +172,25 @@ const (
 	// that group. Idempotent — a missing group surfaces as
 	// StatusUnknownMember so an operator script can squelch it.
 	OpDeleteGroup OpCode = 0x19
+	// OpQueueCreate registers a new queue by name with optional
+	// visibility timeout, max delivery count, and dead-letter
+	// queue target. v12 opcode.
+	OpQueueCreate OpCode = 0x1A
+	// OpQueueConsume takes one pending message off a queue and
+	// hands it to a consumer. Returns an empty response (no
+	// Record field set) when the queue exists but is empty; the
+	// client distinguishes empty-queue from missing-queue via the
+	// response's Status byte. v12 opcode.
+	OpQueueConsume OpCode = 0x1B
+	// OpQueueAck finalises a delivery, removing the message from
+	// the queue. v12 opcode.
+	OpQueueAck OpCode = 0x1C
+	// OpQueueNack returns a delivery to the queue for
+	// redelivery. If the source queue has a max-delivery-count
+	// configured and this delivery is at the cap, the broker
+	// routes to the configured DLQ instead of requeuing. v12
+	// opcode.
+	OpQueueNack OpCode = 0x1D
 )
 
 // Status is the first byte of every response body.
@@ -1834,6 +1869,188 @@ func DecodeLeaveGroupRequest(b []byte) (LeaveGroupRequest, error) {
 		return LeaveGroupRequest{}, err
 	}
 	return LeaveGroupRequest{Group: group, MemberID: member}, nil
+}
+
+// QueueCreateRequest creates a new queue by name with optional
+// visibility timeout, max delivery count, and dead-letter target. v12.
+type QueueCreateRequest struct {
+	Name                string
+	VisibilityTimeoutMs uint32
+	MaxDeliveryCount    int32
+	DeadLetterQueue     string
+}
+
+func (r QueueCreateRequest) Encode() []byte {
+	b := encodeString(nil, r.Name)
+	b = binary.BigEndian.AppendUint32(b, r.VisibilityTimeoutMs)
+	b = binary.BigEndian.AppendUint32(b, uint32(r.MaxDeliveryCount))
+	b = encodeString(b, r.DeadLetterQueue)
+	return b
+}
+
+func DecodeQueueCreateRequest(b []byte) (QueueCreateRequest, error) {
+	name, n, err := decodeString(b)
+	if err != nil {
+		return QueueCreateRequest{}, err
+	}
+	b = b[n:]
+	if len(b) < 8 {
+		return QueueCreateRequest{}, errors.New("proto: short QueueCreateRequest")
+	}
+	vt := binary.BigEndian.Uint32(b[:4])
+	mdc := int32(binary.BigEndian.Uint32(b[4:8]))
+	b = b[8:]
+	dlq, _, err := decodeString(b)
+	if err != nil {
+		return QueueCreateRequest{}, fmt.Errorf("proto: QueueCreateRequest dlq: %w", err)
+	}
+	return QueueCreateRequest{
+		Name:                name,
+		VisibilityTimeoutMs: vt,
+		MaxDeliveryCount:    mdc,
+		DeadLetterQueue:     dlq,
+	}, nil
+}
+
+// QueueCreateResponse carries no fields beyond the status-byte already
+// prefixed by WriteResponse. Encoded as an empty body; the Decode
+// helper is provided for symmetry but returns a zero-value struct.
+type QueueCreateResponse struct{}
+
+func (QueueCreateResponse) Encode() []byte { return nil }
+func DecodeQueueCreateResponse([]byte) (QueueCreateResponse, error) {
+	return QueueCreateResponse{}, nil
+}
+
+// QueueConsumeRequest takes one pending message off the named queue
+// and hands it to the consumer identified by Consumer. v12.
+type QueueConsumeRequest struct {
+	Queue    string
+	Consumer string
+}
+
+func (r QueueConsumeRequest) Encode() []byte {
+	b := encodeString(nil, r.Queue)
+	return encodeString(b, r.Consumer)
+}
+
+func DecodeQueueConsumeRequest(b []byte) (QueueConsumeRequest, error) {
+	q, n, err := decodeString(b)
+	if err != nil {
+		return QueueConsumeRequest{}, err
+	}
+	b = b[n:]
+	c, _, err := decodeString(b)
+	if err != nil {
+		return QueueConsumeRequest{}, fmt.Errorf("proto: QueueConsumeRequest consumer: %w", err)
+	}
+	return QueueConsumeRequest{Queue: q, Consumer: c}, nil
+}
+
+// QueueConsumeResponse carries the delivery assigned by the broker,
+// or signals an empty queue via HasMessage=false. HasMessage==false
+// is distinct from a Status-level error (which is reported via the
+// response frame's Status byte prefix).
+type QueueConsumeResponse struct {
+	HasMessage          bool
+	DeliveryID          uint64
+	DeliveryCount       int32
+	DeadlineAtUnixNanos int64 // zero when the queue has no visibility timeout
+	Record              Record
+}
+
+func (r QueueConsumeResponse) Encode() []byte {
+	var b []byte
+	if !r.HasMessage {
+		b = append(b, 0) // HasMessage=false
+		return b
+	}
+	b = append(b, 1) // HasMessage=true
+	b = binary.BigEndian.AppendUint64(b, r.DeliveryID)
+	b = binary.BigEndian.AppendUint32(b, uint32(r.DeliveryCount))
+	b = binary.BigEndian.AppendUint64(b, uint64(r.DeadlineAtUnixNanos))
+	b = encodeRecord(b, r.Record)
+	return b
+}
+
+func DecodeQueueConsumeResponse(b []byte) (QueueConsumeResponse, error) {
+	if len(b) < 1 {
+		return QueueConsumeResponse{}, errors.New("proto: short QueueConsumeResponse")
+	}
+	flag := b[0]
+	b = b[1:]
+	if flag == 0 {
+		return QueueConsumeResponse{HasMessage: false}, nil
+	}
+	if len(b) < 20 {
+		return QueueConsumeResponse{}, errors.New("proto: truncated QueueConsumeResponse body")
+	}
+	id := binary.BigEndian.Uint64(b[:8])
+	dc := int32(binary.BigEndian.Uint32(b[8:12]))
+	deadline := int64(binary.BigEndian.Uint64(b[12:20]))
+	b = b[20:]
+	rec, _, err := decodeRecord(b)
+	if err != nil {
+		return QueueConsumeResponse{}, fmt.Errorf("proto: QueueConsumeResponse record: %w", err)
+	}
+	return QueueConsumeResponse{
+		HasMessage:          true,
+		DeliveryID:          id,
+		DeliveryCount:       dc,
+		DeadlineAtUnixNanos: deadline,
+		Record:              rec,
+	}, nil
+}
+
+// QueueAckRequest finalises a delivery. v12.
+type QueueAckRequest struct {
+	DeliveryID uint64
+}
+
+func (r QueueAckRequest) Encode() []byte {
+	return binary.BigEndian.AppendUint64(nil, r.DeliveryID)
+}
+
+func DecodeQueueAckRequest(b []byte) (QueueAckRequest, error) {
+	if len(b) < 8 {
+		return QueueAckRequest{}, errors.New("proto: short QueueAckRequest")
+	}
+	return QueueAckRequest{DeliveryID: binary.BigEndian.Uint64(b[:8])}, nil
+}
+
+// QueueAckResponse is empty on success; the response frame's status
+// byte carries any failure.
+type QueueAckResponse struct{}
+
+func (QueueAckResponse) Encode() []byte { return nil }
+func DecodeQueueAckResponse([]byte) (QueueAckResponse, error) {
+	return QueueAckResponse{}, nil
+}
+
+// QueueNackRequest returns a delivery for redelivery (or DLQ routing
+// if the queue has a max-delivery-count and this delivery is at the
+// cap). v12.
+type QueueNackRequest struct {
+	DeliveryID uint64
+}
+
+func (r QueueNackRequest) Encode() []byte {
+	return binary.BigEndian.AppendUint64(nil, r.DeliveryID)
+}
+
+func DecodeQueueNackRequest(b []byte) (QueueNackRequest, error) {
+	if len(b) < 8 {
+		return QueueNackRequest{}, errors.New("proto: short QueueNackRequest")
+	}
+	return QueueNackRequest{DeliveryID: binary.BigEndian.Uint64(b[:8])}, nil
+}
+
+// QueueNackResponse is empty on success.
+type QueueNackResponse struct{}
+
+func (QueueNackResponse) Encode() []byte { return nil }
+func DecodeQueueNackResponse([]byte) (QueueNackResponse, error) {
+	return QueueNackResponse{}, nil
 }
 
 // ===== Internal helpers =====
