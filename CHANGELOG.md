@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.65.0 (2026-12-06)
+
+### Features
+
+- **broker/mqtt:** QoS 2 accepted + downgraded per ADR-0002 — slice 8 of M4 (#133) (0f7b170)
+
 ## 0.64.0 (2026-12-06)
 
 ### Features
