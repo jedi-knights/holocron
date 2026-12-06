@@ -46,6 +46,20 @@ const dedupTopic = "__holocron_dedup"
 // metadata across restarts.
 const topicsFileName = "topics.json"
 
+// sessionsFileName is the JSON file inside the data dir where the
+// session table is persisted (M3 slice 5). Only metadata is written;
+// the Attachment slot is in-memory and higher layers re-hydrate it
+// on resume.
+const sessionsFileName = "sessions.json"
+
+// defaultSessionSweepInterval is how often the background session
+// sweeper runs when embed.NewMemory / NewDisk constructs the broker.
+// A short interval would churn the Store lock for little gain; a
+// long interval leaves evicted-session memory in the map longer.
+// 30 s is a middle ground — session expiry is minutes-to-hours in
+// practice so sub-minute precision does not matter.
+const defaultSessionSweepInterval = 30 * time.Second
+
 // Broker is an in-process broker handle. It owns the storage backend, the
 // topic registry, and the pub/sub coordinator, and exposes the SDK
 // Transport that producers and consumers connect through.
@@ -63,6 +77,17 @@ type Broker struct {
 	// Incremented every time a slow subscriber's buffer overflows
 	// (ADR-0011). Exposed via SweepPubSubDropped for tests.
 	pubsubDropped atomic.Int64
+
+	// sessionsPath, when non-empty, is the file where the session
+	// table is persisted across restart. Set by NewDisk; NewMemory
+	// leaves it empty so an in-memory broker does not touch the disk.
+	sessionsPath string
+	// stopSessionSweep stops the background session-expiry sweeper
+	// goroutine. Nil before the sweeper starts; stopRet-style pattern
+	// — cancel + wait on the done channel.
+	stopSessionSweep     context.CancelFunc
+	sessionSweepDoneCh   chan struct{}
+	sessionSweepInterval time.Duration
 
 	mu          sync.Mutex
 	closed      bool
@@ -116,16 +141,19 @@ func NewMemory() *Broker {
 	tr := inproc.New(core)
 	tr.SetQueueManager(queues)
 	tr.SetPubSubRouter(router)
-	return &Broker{
-		store:     store,
-		registry:  registry,
-		core:      core,
-		transport: tr,
-		metrics:   m,
-		pubsub:    router,
-		sessions:  sessions,
-		queues:    queues,
+	b := &Broker{
+		store:                store,
+		registry:             registry,
+		core:                 core,
+		transport:            tr,
+		metrics:              m,
+		pubsub:               router,
+		sessions:             sessions,
+		queues:               queues,
+		sessionSweepInterval: defaultSessionSweepInterval,
 	}
+	b.startSessionSweeper()
+	return b
 }
 
 // topicNameExistsIn returns a checker closure for queue.Manager's
@@ -316,20 +344,27 @@ func NewDisk(dir string, opts ...DiskOption) (*Broker, error) {
 	}
 	router := pubsub.NewRouter()
 	sessions := session.NewStore()
+	sessionsPath := filepath.Join(dir, sessionsFileName)
+	if err := sessions.Load(sessionsPath); err != nil {
+		return nil, fmt.Errorf("session load: %w", err)
+	}
 	tr := inproc.New(core)
 	tr.SetQueueManager(queues)
 	tr.SetPubSubRouter(router)
 	b := &Broker{
-		store:     store,
-		registry:  registry,
-		core:      core,
-		transport: tr,
-		cluster:   cl,
-		metrics:   m,
-		pubsub:    router,
-		sessions:  sessions,
-		queues:    queues,
+		store:                store,
+		registry:             registry,
+		core:                 core,
+		transport:            tr,
+		cluster:              cl,
+		metrics:              m,
+		pubsub:               router,
+		sessions:             sessions,
+		queues:               queues,
+		sessionsPath:         sessionsPath,
+		sessionSweepInterval: defaultSessionSweepInterval,
 	}
+	b.startSessionSweeper()
 
 	if cfg.retention > 0 || cfg.retentionBytes > 0 || cfg.compactionEnabled || len(cfg.accountRetentionBytes) > 0 {
 		ctx, cancel := context.WithCancel(context.Background())
@@ -342,6 +377,56 @@ func NewDisk(dir string, opts ...DiskOption) (*Broker, error) {
 
 // Transport returns the sdk.Transport that producers and consumers use.
 func (b *Broker) Transport() sdk.Transport { return b.transport }
+
+// startSessionSweeper kicks off a background goroutine that evicts
+// expired sessions on sessionSweepInterval. Idempotent — repeated
+// calls are a no-op. Stopped by Close, which cancels the goroutine's
+// context and waits for it to exit.
+func (b *Broker) startSessionSweeper() {
+	if b.sessions == nil || b.stopSessionSweep != nil {
+		return
+	}
+	interval := b.sessionSweepInterval
+	if interval <= 0 {
+		interval = defaultSessionSweepInterval
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	b.stopSessionSweep = cancel
+	b.sessionSweepDoneCh = make(chan struct{})
+	go b.runSessionSweeper(ctx, interval)
+}
+
+func (b *Broker) runSessionSweeper(ctx context.Context, interval time.Duration) {
+	defer close(b.sessionSweepDoneCh)
+	t := time.NewTicker(interval)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			_ = b.sessions.Sweep()
+		}
+	}
+}
+
+// Sessions returns the broker's session store. Exposed so tests can
+// drive Acquire / Release directly without a wire round trip, and so
+// slice-6's CLI can read the session table through an in-process
+// transport. Never nil at construction.
+func (b *Broker) Sessions() *session.Store { return b.sessions }
+
+// SweepSessions evicts expired sessions and returns the count. No-op
+// if the broker has no session store (never nil at construction, so
+// this is defense-in-depth). Exposed for tests that drive expiry
+// with an injected fake clock; production relies on the background
+// sweeper started at construction.
+func (b *Broker) SweepSessions() int {
+	if b.sessions == nil {
+		return 0
+	}
+	return b.sessions.Sweep()
+}
 
 // SweepQueues reclaims every inflight queue delivery whose
 // visibility timeout has elapsed, moving the record back to pending
@@ -748,14 +833,28 @@ func (b *Broker) Close() error {
 	b.closed = true
 	stopRet := b.stopRet
 	doneCh := b.retDoneCh
+	stopSess := b.stopSessionSweep
+	sessDone := b.sessionSweepDoneCh
 	b.mu.Unlock()
 
 	if stopRet != nil {
 		stopRet()
 		<-doneCh
 	}
+	if stopSess != nil {
+		stopSess()
+		<-sessDone
+	}
 
 	var firstErr error
+	// Persist the session table before dropping connections so a
+	// reconnecting client finds its identity on next startup. No-op
+	// when sessionsPath is empty (NewMemory).
+	if b.sessionsPath != "" && b.sessions != nil {
+		if err := b.sessions.Save(b.sessionsPath); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
 	if b.metricsSrv != nil {
 		shutCtx, shutCancel := context.WithTimeout(context.Background(), 2*time.Second)
 		if err := b.metricsSrv.Shutdown(shutCtx); err != nil && firstErr == nil {

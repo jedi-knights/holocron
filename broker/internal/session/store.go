@@ -1,8 +1,11 @@
 package session
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"sync"
 	"time"
 )
@@ -221,4 +224,109 @@ func (s *Store) Size() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return len(s.sessions)
+}
+
+// persistedSession is the on-disk shape of one entry. Only metadata
+// fields that are meaningful across restart make it into the file —
+// the Attachment slot is in-memory and higher layers re-hydrate it
+// on resume (QoS 1 pubsub subscribers re-attach on Subscribe).
+type persistedSession struct {
+	ClientID       string        `json:"client_id"`
+	ExpiryInterval time.Duration `json:"expiry_interval_ns"`
+	// ExpiresAt is encoded as RFC3339 for readability; a zero value
+	// at save-time means the session was attached, and Load rewrites
+	// it to now + ExpiryInterval so the formerly-owner has a bounded
+	// window to resume before Sweep evicts it.
+	ExpiresAt time.Time `json:"expires_at"`
+	Attached  bool      `json:"attached"`
+}
+
+// persistedFile is the top-level file shape. Versioned so a future
+// format change can migrate cleanly instead of silently mis-parsing.
+type persistedFile struct {
+	Version  int                `json:"version"`
+	Sessions []persistedSession `json:"sessions"`
+}
+
+const persistedFileVersion = 1
+
+// Save writes the session table to path atomically (via a temp file
+// + rename). Only the metadata fields are persisted — the Attachment
+// slot is in-memory and must be re-armed by higher layers on resume.
+// Called from embed.Broker.Close in slice 5; direct callers in tests
+// drive it explicitly.
+func (s *Store) Save(path string) error {
+	s.mu.Lock()
+	snapshot := make([]persistedSession, 0, len(s.sessions))
+	for _, sess := range s.sessions {
+		snapshot = append(snapshot, persistedSession{
+			ClientID:       sess.ClientID,
+			ExpiryInterval: sess.ExpiryInterval,
+			ExpiresAt:      sess.ExpiresAt,
+			Attached:       sess.attached,
+		})
+	}
+	s.mu.Unlock()
+
+	data, err := json.MarshalIndent(persistedFile{
+		Version:  persistedFileVersion,
+		Sessions: snapshot,
+	}, "", "  ")
+	if err != nil {
+		return fmt.Errorf("session: marshal: %w", err)
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return fmt.Errorf("session: write %s: %w", tmp, err)
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		return fmt.Errorf("session: rename %s -> %s: %w", tmp, path, err)
+	}
+	return nil
+}
+
+// Load rehydrates the session table from path. Missing file is not
+// an error — the first start of a fresh broker has nothing to load.
+// Sessions restored from disk are always detached; sessions that
+// were attached at Save time get a fresh ExpiresAt of now +
+// ExpiryInterval so their owners have a bounded window to resume.
+// Sessions whose persisted ExpiresAt is already in the past are
+// dropped — equivalent to Sweep having fired just before shutdown.
+func (s *Store) Load(path string) error {
+	data, err := os.ReadFile(filepath.Clean(path))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("session: read %s: %w", path, err)
+	}
+	var f persistedFile
+	if err := json.Unmarshal(data, &f); err != nil {
+		return fmt.Errorf("session: unmarshal %s: %w", path, err)
+	}
+	if f.Version != persistedFileVersion {
+		return fmt.Errorf("session: unsupported version %d (want %d)", f.Version, persistedFileVersion)
+	}
+	now := s.now()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, p := range f.Sessions {
+		expiresAt := p.ExpiresAt
+		if p.Attached {
+			// The owner was connected at save-time; stamp a fresh
+			// expiry so the session does not linger forever after
+			// a crash where the owner never reconnects.
+			expiresAt = now.Add(p.ExpiryInterval)
+		} else if !expiresAt.IsZero() && expiresAt.Before(now) {
+			// Already expired while the broker was down.
+			continue
+		}
+		s.sessions[p.ClientID] = &Session{
+			ClientID:       p.ClientID,
+			ExpiryInterval: p.ExpiryInterval,
+			ExpiresAt:      expiresAt,
+			attached:       false,
+		}
+	}
+	return nil
 }
