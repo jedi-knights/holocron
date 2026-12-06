@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.47.0 (2026-12-06)
+
+### Features
+
+- **embed,queue:** cross-model namespace guard — slice 2 of M2 (#115) (1429972)
+
 ## 0.46.0 (2026-12-06)
 
 ### Features
