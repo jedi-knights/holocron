@@ -6,6 +6,12 @@
 
 - **grafana:** ship holocron-overview dashboard (af50888)
 
+## 0.105.0 (2026-12-07)
+
+### Features
+
+- **grafana:** ship holocron-overview dashboard (af50888)
+
 ## 0.104.0 (2026-12-06)
 
 ### Features
