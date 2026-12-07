@@ -134,7 +134,7 @@ func roundTripForType(name string, raw []byte) ([]byte, error) {
 			return nil, err
 		}
 		return v.Encode(), nil
-	case "FetchResponse":
+	case "FetchResponse", "FetchResponse_LZ4":
 		v, err := DecodeFetchResponse(raw)
 		if err != nil {
 			return nil, err

@@ -106,6 +106,19 @@ Two records on topic "events", codec=None. Each record is framed with a 4-byte l
 00000050  00 2c 47 57 16                                    |.,GW.|
 ```
 
+## FetchResponse_LZ4
+
+Two records on topic "events", codec=LZ4. The payload (count u32 + framed records) is LZ4-block compressed; the wire layout is [codec=1][uncompressedLen u32][compressed bytes]. Values are intentionally repetitive so the compressor emits LZ4 rather than falling back to codec=None.
+
+```
+00000000  01 00 00 00 90 f0 09 00  00 00 02 00 00 00 3e 00  |..............>.|
+00000010  00 00 00 00 00 00 c8 00  00 01 8b cf e5 6f d0 18  |.............o..|
+00000020  00 8f 6b 31 00 00 00 20  61 61 02 00 0b 87 00 00  |..k1... aa......|
+00000030  00 00 1f 69 04 69 46 00  12 c9 46 00 20 73 b8 5e  |...i.iF...F. s.^|
+00000040  00 2f 6b 32 46 00 09 00  02 00 c0 61 61 61 61 00  |./k2F......aaaa.|
+00000050  00 00 00 76 38 3b 2d                              |...v8;-|
+```
+
 ## ProduceBatchRequest
 
 Append three inline records to topic "events", partition 0, codec=None. Records are inline (no framing / no CRC) — the CRC framing only applies on the Fetch response side.
