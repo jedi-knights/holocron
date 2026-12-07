@@ -4,7 +4,7 @@ Grafana dashboard JSON and Prometheus alerting rules for the Holocron broker. Im
 
 ## holocron-overview.json
 
-Twelve panels in three rows, built on the six counters exposed by the broker at `GET /metrics` ([`broker/internal/metrics/metrics.go`](../../broker/internal/metrics/metrics.go)):
+Twelve panels in three rows, built on the throughput/RPC counters exposed by the broker at `GET /metrics` ([`broker/internal/metrics/metrics.go`](../../broker/internal/metrics/metrics.go)). The broker also exposes per-reason error counters (`holocron_produce_errors_total`, `holocron_fetch_errors_total`) consumed by the alert rules below.
 
 - **Throughput** — records produced/sec, records fetched/sec, bytes produced/sec, bytes fetched/sec (all as `rate()` over the dashboard's `$__rate_interval`).
 - **Requests & batch sizes** — produce RPCs/sec, fetch RPCs/sec, and the derived "avg records per RPC" ratios that surface when clients are batching effectively vs. firing one record per call.
@@ -47,9 +47,11 @@ rule_files:
 
 Then reload Prometheus (`SIGHUP` the process, or `curl -X POST .../-/reload` if the lifecycle API is enabled).
 
-Scope today is **reachability only** — two alerts:
+Scope today is **reachability + per-RPC error rate**:
 
 - `HolocronBrokerDown` — `up{job="holocron"} == 0` for 1 minute.
 - `HolocronBrokerAbsent` — the scrape target is missing from the config entirely for 5 minutes.
+- `HolocronProduceErrorRate` — sustained produce errors for any `reason` label (`validation`, `not_leader`, `storage`, `internal`).
+- `HolocronFetchErrorRate` — same shape for the fetch path.
 
-The `/metrics` surface is six counters (no gauges, no histograms, no error counters), so there is no honest way to alert on consumer lag, per-RPC errors, or latency yet. A commented-out `HolocronNoActivity` example is included for deployments where sustained traffic is expected; uncomment and tune the window to match the workload.
+Consumer-lag and latency alerts still need instrumentation that doesn't exist yet (no gauges, no histograms). A commented-out `HolocronNoActivity` example is included for deployments where sustained traffic is expected; uncomment and tune the window to match the workload.

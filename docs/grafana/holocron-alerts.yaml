@@ -12,14 +12,9 @@
 #       static_configs:
 #         - targets: ["localhost:9093"]
 #
-# Scope: reachability only. The broker's /metrics surface is six counters
-# (holocron_records_produced_total, holocron_records_fetched_total,
-#  holocron_produce_requests_total, holocron_fetch_requests_total,
-#  holocron_bytes_produced_total, holocron_bytes_fetched_total). Honest
-# alerts on this surface stop at "is the broker reachable and scraping
-# cleanly." Consumer-lag, per-RPC error, and latency alerts need
-# instrumentation that does not exist yet — leave them for a follow-on
-# once the metric surface widens (see `docs/roadmap.md`).
+# Scope: reachability + per-RPC error rate. Consumer-lag and latency
+# alerts still need instrumentation that does not exist yet (no gauges,
+# no histograms). See `docs/roadmap.md` for the widening plan.
 groups:
   - name: holocron.reachability
     rules:
@@ -49,6 +44,40 @@ groups:
             5 minutes. Either the broker was removed from the scrape
             config or the target never registered. Check
             `prometheus.yml` and reload Prometheus.
+
+  - name: holocron.errors
+    rules:
+      # Any sustained produce-error rate is noteworthy. The {reason=...}
+      # label on the series lets responders split validation storms
+      # (bad topic/partition) from failover windows (not_leader) from
+      # storage pain — surface it via the alert annotation so operators
+      # don't have to query Prometheus by hand to find out.
+      - alert: HolocronProduceErrorRate
+        expr: sum by (reason) (rate(holocron_produce_errors_total{job="holocron"}[5m])) > 0.1
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Holocron broker is rejecting produce RPCs ({{ $labels.reason }})"
+          description: |
+            {{ $labels.instance }} has returned produce errors for
+            reason `{{ $labels.reason }}` at a sustained rate for 10
+            minutes. `not_leader` during a leader-election window is
+            expected; a persistent `validation` or `storage` rate is
+            not.
+
+      - alert: HolocronFetchErrorRate
+        expr: sum by (reason) (rate(holocron_fetch_errors_total{job="holocron"}[5m])) > 0.1
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Holocron broker is rejecting fetch RPCs ({{ $labels.reason }})"
+          description: |
+            {{ $labels.instance }} has returned fetch errors for reason
+            `{{ $labels.reason }}` at a sustained rate for 10 minutes.
+            Investigate client-side partition/offset state or the
+            underlying store.
 
   # Optional activity alert. Commented out by default because a broker
   # with no traffic is a valid state (dev, staging, cold-standby). Enable
