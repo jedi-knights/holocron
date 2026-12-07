@@ -221,6 +221,14 @@ Admin lists every consumer group the manager knows about. Request body is empty.
 
 ```
 
+## DeleteGroupRequest
+
+Admin drops consumer group "backfill" from the broker's registry. Response is a bare Status byte via the frame layer.
+
+```
+00000000  00 00 00 08 62 61 63 6b  66 69 6c 6c              |....backfill|
+```
+
 ## DescribeGroupRequest
 
 Admin asks the manager for the full member/assignment detail of consumer group "analytics".

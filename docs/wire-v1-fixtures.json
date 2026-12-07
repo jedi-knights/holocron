@@ -277,6 +277,14 @@
       "hex": ""
     },
     {
+      "name": "DeleteGroupRequest",
+      "about": "Admin drops consumer group \"backfill\" from the broker's registry. Response is a bare Status byte via the frame layer.",
+      "struct": {
+        "Group": "backfill"
+      },
+      "hex": "000000086261636b66696c6c"
+    },
+    {
       "name": "DescribeGroupRequest",
       "about": "Admin asks the manager for the full member/assignment detail of consumer group \"analytics\".",
       "struct": {
