@@ -330,6 +330,33 @@
       "hex": "000000086261636b66696c6c"
     },
     {
+      "name": "ClusterMembersRequest",
+      "about": "Operator asks a broker for the current Raft voter roster. Request body is empty; any node can serve it (routed locally).",
+      "struct": {},
+      "hex": ""
+    },
+    {
+      "name": "ClusterMembersResponse",
+      "about": "Three-voter cluster: node-1 through node-3, each at 10.0.0.x:9094. Per-voter tuples are (id (u32-string), addr (u32-string)).",
+      "struct": {
+        "Members": [
+          {
+            "Addr": "10.0.0.1:9094",
+            "ID": "node-1"
+          },
+          {
+            "Addr": "10.0.0.2:9094",
+            "ID": "node-2"
+          },
+          {
+            "Addr": "10.0.0.3:9094",
+            "ID": "node-3"
+          }
+        ]
+      },
+      "hex": "00000003000000066e6f64652d310000000d31302e302e302e313a39303934000000066e6f64652d320000000d31302e302e302e323a39303934000000066e6f64652d330000000d31302e302e302e333a39303934"
+    },
+    {
       "name": "ClusterStatusRequest",
       "about": "Operator asks a broker to report its Raft leader view. Request body is empty.",
       "struct": {},
