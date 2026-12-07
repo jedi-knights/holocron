@@ -42,16 +42,23 @@ NATS JetStream's KV and Object store are heavily used in practice; closing this 
 - [x] **.NET SDK** — lives in the sibling [`holocron-dotnet`](https://github.com/jedi-knights/holocron-dotnet) repo; speaks the same wire v1 protocol as the Go SDK.
 - [x] **MQTT 5.0 wire adapter** — compliant client libraries (Paho, mosquitto's clients) connect without translation. QoS 0/1/2, retained messages, shared subscriptions, session takeover, Will messages (with delay), topic alias, property pass-through, Section 4.7.2 `$SYS/broker/*` observability, WebSocket listener, CONNECT `UserName`/`Password` auth, Paho conformance gate in CI. Tracked slice-by-slice in [`multimodel/roadmap.md`](multimodel/roadmap.md#milestone-4--mqtt-50-wire-adapter).
 
-## Wave 4 — Distribution and edge (in progress)
+## Wave 4 — Distribution and edge
 
 - [x] **Mirror / source streams** for cross-cluster replication. Pull + push connectors shipped as a `connect` pair, `holocronctl mirror start|push|status` CLI, TLS + JWT end-to-end, per-task sink publish-progress + Source per-partition `Lag()` metrics. See [`mirror.md`](mirror.md).
-- [ ] **Leaf nodes** for edge connectivity, mirroring NATS's leaf-node model.
-- [ ] **Super-cluster-style geo-replication.**
-- [ ] **Per-partition Raft** (currently per-cluster) for write-throughput scale-out.
+- [ ] **Per-partition Raft** (currently per-cluster) for write-throughput scale-out. *Trigger: a real user hits the single-leader write ceiling.* All partitions today share one Raft group, which caps cluster-wide write throughput at single-leader throughput; splitting Raft per partition is the correct answer long-term, but no current user is throttled.
 
-## Wave 5 — Hardening (continuous)
+## Wave 5 — Hardening (next)
 
-- [ ] **Jepsen-grade fault injection** with public, reproducible reports — the bar Holocron must clear to credibly claim a correctness advantage over JetStream.
-- [ ] **Published latency and throughput benchmarks** vs. NATS JetStream and Redpanda on the same hardware, refreshed per release.
-- [ ] **Sendfile / zero-copy on the fetch path**, multiplexed connections, and other deferred performance items from the sustaining-era backlog ([`sustaining.md`](sustaining.md#deferred-work)).
-- [ ] **Built-in Grafana dashboard** for the daemon's metrics surface.
+Ordered by thesis weight, not calendar. The first three are what a credible alpha → beta → v1.0 promotion needs; the rest follow.
+
+- [ ] **Jepsen-grade fault injection** with public, reproducible reports — thesis-critical. The entire competitive line against JetStream is *real per-partition ordering*; without Holocron's own Jepsen artifact, the claim rests on comparison to JetStream 2.12.1's result rather than our own evidence.
+- [ ] **Published latency and throughput benchmarks** vs. NATS JetStream and Redpanda on controlled hardware, refreshed per release. The [`bench/`](bench) harness and reference snapshots already exist ([`vs-nats.md`](bench/vs-nats.md), [`vs-redpanda.md`](bench/vs-redpanda.md)); what's missing is a canonical baseline promoted from "single-machine snapshot" to "published number."
+- [ ] **Built-in Grafana dashboard** for the daemon's metrics surface — cheap win, days of work. The Prometheus metrics are already shipped; this is a single JSON file that removes real onboarding friction.
+- [ ] **Sendfile / zero-copy on the fetch path**, multiplexed connections, and other deferred performance items from the sustaining-era backlog ([`sustaining.md`](sustaining.md#deferred-work)). Optimization, not differentiator — scheduled after benchmarks publish so the delta is measurable.
+
+## Demand-driven (not scheduled)
+
+Items on the NATS JetStream feature list that are not on the committed roadmap. Mirror streams already cover the overwhelming majority of what teams reach for these for; revisit any entry when a real user asks.
+
+- **Leaf nodes** for edge / IoT gateway connectivity. Mirror streams handle most "forward from edge to central" cases; a leaf-node implementation would add lazy forwarding + selective subject interest at substantial design cost.
+- **Super-cluster-style geo-replication.** Gateway nodes + cross-cluster interest propagation + loop detection. Mirror streams cover most geo-replication needs today.

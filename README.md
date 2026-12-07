@@ -73,7 +73,7 @@ What's shipped today:
   - [**holocron-typescript**](https://github.com/jedi-knights/holocron-typescript) — TypeScript
   - [**holocron-dotnet**](https://github.com/jedi-knights/holocron-dotnet) — .NET
 
-For what's coming next (leaf nodes, geo-replication, per-partition Raft), see the [Roadmap](docs/roadmap.md).
+For what's coming next (Jepsen reports, published benchmarks, Grafana dashboard, per-partition Raft when needed), see the [Roadmap](docs/roadmap.md).
 
 ## Requirements
 
