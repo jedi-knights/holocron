@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.107.0 (2026-12-07)
+
+### Features
+
+- **grafana:** ship holocron-alerts Prometheus rules (10bf592)
+
 ## 0.106.0 (2026-12-07)
 
 ### Features
