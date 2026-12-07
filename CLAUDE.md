@@ -19,7 +19,7 @@ Decisions about scope, abstractions, and trade-offs are judged against that thes
 3. **The SDK does not import the broker.** `sdk` imports only `proto`. Producers and Consumers talk to the `sdk.Transport` interface; concrete transports live in `broker/inproc` (Stage 1+) and `broker/internal/server` (Stage 3+).
 4. **Capability-driven growth.** The capability matrix in `README.md` is the contract; new abstractions land with the capability that needs them. Do not introduce types, abstractions, or scaffolding for hypothetical future capabilities. A capability ships when it crosses production-quality thresholds (correct under partition / `-race` clean / documented / tested), not when scaffolding is in place.
 5. **Per-partition ordering only.** No global ordering across partitions. Code that assumes cross-partition order is incorrect.
-6. **Backwards compatibility is not a goal yet.** Pre-alpha — the on-disk format, wire protocol, and public APIs change between stages without compatibility shims. Do not add deprecation aliases or version flags before the first tagged release.
+6. **Backwards compatibility is scoped.** Alpha — the wire v1 protocol is frozen (fields and byte values do not get recycled, and all four SDKs track it), so wire-visible changes must be additive-only within v1. The on-disk segment format and the Go `embed` / `holocronctl` surfaces remain unstable until v1.0 and change between stages without compatibility shims. Do not add deprecation aliases or version flags for those surfaces before v1.0.
 
 ## Module layout
 

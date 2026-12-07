@@ -2,11 +2,11 @@
 
 A Go-native message broker for streams of events — your services publish records, Holocron stores them in order on disk, and any number of consumers read them back at their own pace. One binary. No JVM, no ZooKeeper, no operator.
 
-![Maturity](https://img.shields.io/badge/maturity-pre--alpha-orange)
+![Maturity](https://img.shields.io/badge/maturity-alpha-yellow)
 ![Go](https://img.shields.io/badge/go-1.23+-00ADD8?logo=go)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-> **Status:** Pre-alpha. The on-disk format, wire protocol, and public APIs change without notice until the first tagged release. Production gaps remain — see the [Roadmap](docs/roadmap.md).
+> **Status:** Alpha. The [wire v1 protocol](docs/wire-v1.md) is frozen — fields and byte values will not be recycled, and the four SDKs (Go, [Python](https://github.com/jedi-knights/holocron-python), [TypeScript](https://github.com/jedi-knights/holocron-typescript), [.NET](https://github.com/jedi-knights/holocron-dotnet)) track it. The on-disk segment format and the Go `embed` / `holocronctl` surfaces may still change before v1.0, and Wave 4 distribution + Wave 5 hardening gaps remain — see the [Roadmap](docs/roadmap.md).
 
 ## Table of contents
 
