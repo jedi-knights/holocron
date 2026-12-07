@@ -12,9 +12,9 @@ Twelve panels in three rows, built on the six counters exposed by the broker at 
 
 ## Prerequisites
 
-The broker must be exposing its `/metrics` endpoint. Call `broker.ListenMetrics(addr)` on an `embed.Broker`, then point a Prometheus scrape at that address and use that Prometheus datasource when importing the dashboard.
+The broker must be exposing its `/metrics` endpoint. Standalone-daemon deployments set `--metrics-listen <addr>` (or `HOLOCRON_METRICS_LISTEN=<addr>`) on `holocrond`; embedded brokers call `broker.ListenMetrics(addr)` on the `embed.Broker` directly. Then point a Prometheus scrape at that address and use that Prometheus datasource when importing the dashboard.
 
-Example `prometheus.yml` scrape stanza:
+Example `prometheus.yml` scrape stanza matching `holocrond --metrics-listen :9093`:
 
 ```yaml
 scrape_configs:
@@ -22,10 +22,6 @@ scrape_configs:
     static_configs:
       - targets: ["localhost:9093"]
 ```
-
-## Current limitation
-
-The `/metrics` endpoint is only reachable via the embed API today. A `holocrond --metrics-listen` flag so standalone daemons can expose metrics directly is a tracked follow-on; until it ships, standalone-daemon deployments need to wrap `holocrond` in a small Go program that calls `ListenMetrics` (or wait for the flag).
 
 ## Importing
 

@@ -233,6 +233,31 @@ func TestRun_AuthDenylistBadPath(t *testing.T) {
 	}
 }
 
+// --metrics-listen wires b.ListenMetrics so standalone daemons expose
+// Prometheus /metrics. A syntactically malformed address must fail
+// through the wrap prefix "metrics listen" so operators can tell at a
+// glance that the metrics listener is what rejected the config.
+//
+// Arrange: a bind address with an invalid port literal.
+// Act:     run() with that value and no wire listener.
+// Assert:  non-nil error wrapped with "metrics listen".
+
+func TestRun_MetricsListenBadAddr(t *testing.T) {
+	// Arrange
+	badAddr := ":not-a-port"
+
+	// Act
+	err := run([]string{"--memory", "--listen=", "--metrics-listen", badAddr})
+
+	// Assert
+	if err == nil {
+		t.Fatal("expected error for malformed --metrics-listen, got nil")
+	}
+	if !strings.Contains(err.Error(), "metrics listen") {
+		t.Errorf("expected error to be wrapped with \"metrics listen:\", got %q", err)
+	}
+}
+
 // writeEd25519PublicKeyPEM generates an Ed25519 keypair, encodes the
 // public key as a PKIX PEM block, writes it to t.TempDir(), and
 // returns the path. Used to validate --auth-issuer-key flag parsing
