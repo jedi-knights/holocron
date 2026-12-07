@@ -330,6 +330,23 @@
       "hex": "000000086261636b66696c6c"
     },
     {
+      "name": "ClusterStatusRequest",
+      "about": "Operator asks a broker to report its Raft leader view. Request body is empty.",
+      "struct": {},
+      "hex": ""
+    },
+    {
+      "name": "ClusterStatusResponse",
+      "about": "Responding broker (node-2) reports it is a follower and names the current leader as node-1 at 10.0.0.1:9094.",
+      "struct": {
+        "IsLeader": false,
+        "LeaderAddr": "10.0.0.1:9094",
+        "LeaderID": "node-1",
+        "NodeID": "node-2"
+      },
+      "hex": "000000066e6f64652d3200000000066e6f64652d310000000d31302e302e302e313a39303934"
+    },
+    {
       "name": "DescribeGroupRequest",
       "about": "Admin asks the manager for the full member/assignment detail of consumer group \"analytics\".",
       "struct": {
