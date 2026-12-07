@@ -34,12 +34,13 @@ NATS JetStream's KV and Object store are heavily used in practice; closing this 
 - [x] **KV store** built on a compacted holocron topic, with the same get/put/watch shape JetStream users expect. Full Get/Put/Delete/Refresh/Watch surface over any `sdk.Transport` — in-process via `broker.Transport()` or over the network via `sdk/net.Dial`. Remaining follow-ups: multi-partition routing, Watch overrun signaling, and initial-state replay on Watch (JetStream's "values then DELIMITER" shape).
 - [x] **Object store** for large blobs, chunked across log records. Put/Get/Delete/Watch over any `sdk.Transport`, in-process or over the network. Chunks default to 128 KiB (tunable per Put); materialization indexes metadata + chunk offsets without buffering chunk bodies; Get streams via `sdk.Transport.Fetch`; Watch emits exactly one Update per object write (never per chunk). Remaining follow-ups: `List`, Info-only read, chunk GC for deleted objects, digest verification, resumable Put/Get, multi-partition routing.
 
-## Wave 3 — Ecosystem reach (in progress)
+## Wave 3 — Ecosystem reach (shipped)
 
 - [x] **Stable, documented v1 wire protocol** — the contract for non-Go clients. Length-prefixed binary framing, full opcode coverage, versioned handshake, fixture-driven conformance suite ([`wire-v1-conformance.md`](wire-v1-conformance.md)).
 - [x] **Python SDK** — lives in the sibling [`holocron-python`](https://github.com/jedi-knights/holocron-python) repo; speaks the same wire v1 protocol as the Go SDK.
-- [x] **MQTT 5.0 wire adapter** — compliant client libraries (Paho, mosquitto's clients) connect without translation. QoS 0/1/2, retained messages, shared subscriptions, session takeover, Will messages (with delay), topic alias, property pass-through, Section 4.7.2 `$SYS/broker/*` observability. Tracked slice-by-slice in [`multimodel/roadmap.md`](multimodel/roadmap.md#milestone-4--mqtt-50-wire-adapter).
-- [ ] **TypeScript SDK** (priority: edge and full-stack apps).
+- [x] **TypeScript SDK** — lives in the sibling [`holocron-typescript`](https://github.com/jedi-knights/holocron-typescript) repo; speaks the same wire v1 protocol as the Go SDK. Covers edge and full-stack apps.
+- [x] **.NET SDK** — lives in the sibling [`holocron-dotnet`](https://github.com/jedi-knights/holocron-dotnet) repo; speaks the same wire v1 protocol as the Go SDK.
+- [x] **MQTT 5.0 wire adapter** — compliant client libraries (Paho, mosquitto's clients) connect without translation. QoS 0/1/2, retained messages, shared subscriptions, session takeover, Will messages (with delay), topic alias, property pass-through, Section 4.7.2 `$SYS/broker/*` observability, WebSocket listener, CONNECT `UserName`/`Password` auth, Paho conformance gate in CI. Tracked slice-by-slice in [`multimodel/roadmap.md`](multimodel/roadmap.md#milestone-4--mqtt-50-wire-adapter).
 
 ## Wave 4 — Distribution and edge (in progress)
 

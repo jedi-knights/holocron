@@ -1,24 +1,29 @@
 # Multi-language SDK strategy
 
-> **Status: proposal.** The first non-Go SDK (Python, hand-written, in
-> [`holocron-python`](https://github.com/jedi-knights/holocron-python)) has
-> already shipped against the live wire v1 protocol. This document treats
-> *language independence* and *no performance regression* as non-negotiable
-> requirements for the **remaining** SDKs on the roadmap and recommends a
-> Rust client core with thin per-language bindings (the `librdkafka` model)
-> as the only path that satisfies both. It supersedes the Wave 3 SDK plan
-> only if accepted; until then, treat the current roadmap as authoritative
-> and the Python SDK as an exception that proves the hand-written approach
-> does not generalize across N languages at parity.
+> **Status: proposal, not adopted.** Since this document was first written,
+> three hand-written non-Go SDKs have shipped against wire v1 — Python
+> ([`holocron-python`](https://github.com/jedi-knights/holocron-python)),
+> TypeScript ([`holocron-typescript`](https://github.com/jedi-knights/holocron-typescript)),
+> and .NET ([`holocron-dotnet`](https://github.com/jedi-knights/holocron-dotnet)).
+> The hand-written path is the one Wave 3 took. This document is kept
+> because the *language independence* and *no performance regression*
+> requirements it names are still the right requirements to apply to any
+> future SDK (Java, Rust, Ruby). It recommends a Rust client core with
+> thin per-language bindings (the `librdkafka` model) as the only path
+> that satisfies both as the SDK count grows. Revisit this proposal if
+> feature drift between the four current SDKs becomes a real pain, or
+> before committing to a fifth and sixth hand-written client.
 
 ## The question
 
-Holocron ships a Go SDK in-tree and a hand-written Python SDK in the
-sibling [`holocron-python`](https://github.com/jedi-knights/holocron-python)
-repo. Closing the remaining non-Go gap — TypeScript next, then the rest —
-is the active Wave 3 entry in [`roadmap.md`](roadmap.md). Two requirements
-are non-negotiable and scope the choice for how the next language SDKs
-should be built:
+Holocron ships a Go SDK in-tree and hand-written Python, TypeScript, and
+.NET SDKs in sibling repos
+([`holocron-python`](https://github.com/jedi-knights/holocron-python),
+[`holocron-typescript`](https://github.com/jedi-knights/holocron-typescript),
+[`holocron-dotnet`](https://github.com/jedi-knights/holocron-dotnet)).
+Deciding how to close the remaining language gap — Java, Rust, Ruby, and
+whatever comes next — is what this document scopes. Two requirements are
+non-negotiable and scope the choice for how additional SDKs should be built:
 
 1. **Language independence.** Holocron exists to provide event-driven
    architecture capabilities across heterogeneous services. Any strategy
