@@ -154,9 +154,20 @@ These are reference deployments — production users are expected to write their
 
 ## Observability
 
-The daemon exposes Prometheus-style metrics through the `metrics` package. The SDK's `Producer.Stats()` and `Consumer.Stats()` return point-in-time snapshots of throughput, lag, and per-partition state — see the SDK reference in [`integration-go.md`](integration-go.md).
+The broker exposes six Prometheus-style counters covering record and byte throughput plus produce / fetch RPC counts:
 
-A built-in Grafana dashboard is not provided yet; that's tracked under Wave 5 (hardening) on the [roadmap](roadmap.md).
+- `holocron_records_produced_total`
+- `holocron_records_fetched_total`
+- `holocron_produce_requests_total`
+- `holocron_fetch_requests_total`
+- `holocron_bytes_produced_total`
+- `holocron_bytes_fetched_total`
+
+Today the metrics endpoint is exposed through the embed API: call `broker.ListenMetrics(addr)` on an `embed.Broker` and GET `/metrics` returns Prometheus text format. A daemon flag for `holocrond` is a tracked follow-on.
+
+A ready-to-import [**Grafana dashboard**](grafana/holocron-overview.json) covers throughput rates, request rates, average records per RPC (batching indicator), and cumulative totals. Import instructions are in [`docs/grafana/README.md`](grafana/README.md).
+
+The SDK's `Producer.Stats()` and `Consumer.Stats()` return point-in-time snapshots of in-flight batches, lag, and per-partition state — see the SDK reference in [`integration-go.md`](integration-go.md).
 
 ## Limitations and roadmap
 
@@ -164,7 +175,6 @@ Holocron is **alpha**. The [wire v1 protocol](wire-v1.md) is frozen — fields a
 
 - Jepsen-grade fault injection + public reports — Wave 5 (thesis-critical, next)
 - Published latency/throughput benchmarks vs. NATS JetStream and Redpanda — Wave 5 (next)
-- Built-in Grafana dashboard — Wave 5 (cheap win)
 - Zero-copy fetch path, multiplexed connections — Wave 5 (after benchmarks)
 - Per-partition Raft for write-throughput scale-out — Wave 4 (demand-driven: triggered when a user hits the single-leader write ceiling)
 
