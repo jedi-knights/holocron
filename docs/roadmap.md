@@ -53,7 +53,7 @@ Ordered by thesis weight, not calendar. The first three are what a credible alph
 
 - [ ] **Jepsen-grade fault injection** with public, reproducible reports — thesis-critical. The entire competitive line against JetStream is *real per-partition ordering*; without Holocron's own Jepsen artifact, the claim rests on comparison to JetStream 2.12.1's result rather than our own evidence.
 - [ ] **Published latency and throughput benchmarks** vs. NATS JetStream and Redpanda on controlled hardware, refreshed per release. The [`bench/`](bench) harness and reference snapshots already exist ([`vs-nats.md`](bench/vs-nats.md), [`vs-redpanda.md`](bench/vs-redpanda.md)); what's missing is a canonical baseline promoted from "single-machine snapshot" to "published number."
-- [ ] **Built-in Grafana dashboard** for the daemon's metrics surface — cheap win, days of work. The Prometheus metrics are already shipped; this is a single JSON file that removes real onboarding friction.
+- [x] **Built-in Grafana dashboard** for the daemon's metrics surface. Twelve panels (throughput rates, RPC rates, average records per RPC, cumulative totals) over the six counters exposed at `/metrics`. See [`docs/grafana/`](grafana/).
 - [ ] **Sendfile / zero-copy on the fetch path**, multiplexed connections, and other deferred performance items from the sustaining-era backlog ([`sustaining.md`](sustaining.md#deferred-work)). Optimization, not differentiator — scheduled after benchmarks publish so the delta is measurable.
 
 ## Demand-driven (not scheduled)
