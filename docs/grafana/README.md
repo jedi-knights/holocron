@@ -1,6 +1,6 @@
-# Grafana dashboards
+# Grafana dashboards and Prometheus rules
 
-Grafana dashboard JSON files for the Holocron broker. Import these into any Grafana instance scraping the broker's `/metrics` endpoint.
+Grafana dashboard JSON and Prometheus alerting rules for the Holocron broker. Import the dashboard into any Grafana instance scraping the broker's `/metrics` endpoint; load the alerting rules into the same Prometheus that does the scraping.
 
 ## holocron-overview.json
 
@@ -35,3 +35,21 @@ The dashboard uses a `$datasource` template variable so it works against any Pro
 ## Making changes
 
 The JSON is checked in verbatim — after editing in Grafana, export via **Dashboard settings → JSON Model → Copy to clipboard** and overwrite the file. Keep the dashboard `uid` as `holocron-overview` so imports replace the existing dashboard rather than creating a duplicate.
+
+## holocron-alerts.yaml
+
+Prometheus alerting rules matching the scrape config above. Load by adding the file to Prometheus's `rule_files`:
+
+```yaml
+rule_files:
+  - holocron-alerts.yaml
+```
+
+Then reload Prometheus (`SIGHUP` the process, or `curl -X POST .../-/reload` if the lifecycle API is enabled).
+
+Scope today is **reachability only** — two alerts:
+
+- `HolocronBrokerDown` — `up{job="holocron"} == 0` for 1 minute.
+- `HolocronBrokerAbsent` — the scrape target is missing from the config entirely for 5 minutes.
+
+The `/metrics` surface is six counters (no gauges, no histograms, no error counters), so there is no honest way to alert on consumer lag, per-RPC errors, or latency yet. A commented-out `HolocronNoActivity` example is included for deployments where sustained traffic is expected; uncomment and tune the window to match the workload.

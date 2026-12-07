@@ -1,0 +1,73 @@
+# Prometheus alerting rules for the Holocron broker.
+#
+# Load into Prometheus by referencing this file from `prometheus.yml`:
+#
+#   rule_files:
+#     - holocron-alerts.yaml
+#
+# These rules match the scrape config documented in `README.md`:
+#
+#   scrape_configs:
+#     - job_name: holocron
+#       static_configs:
+#         - targets: ["localhost:9093"]
+#
+# Scope: reachability only. The broker's /metrics surface is six counters
+# (holocron_records_produced_total, holocron_records_fetched_total,
+#  holocron_produce_requests_total, holocron_fetch_requests_total,
+#  holocron_bytes_produced_total, holocron_bytes_fetched_total). Honest
+# alerts on this surface stop at "is the broker reachable and scraping
+# cleanly." Consumer-lag, per-RPC error, and latency alerts need
+# instrumentation that does not exist yet — leave them for a follow-on
+# once the metric surface widens (see `docs/roadmap.md`).
+groups:
+  - name: holocron.reachability
+    rules:
+      - alert: HolocronBrokerDown
+        expr: up{job="holocron"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Holocron broker is down ({{ $labels.instance }})"
+          description: |
+            Prometheus failed to scrape {{ $labels.instance }} for more
+            than 1 minute. The broker process is likely down or its
+            --metrics-listen endpoint is not reachable. Check
+            `holocrond` logs and that the --metrics-listen address is
+            still bound.
+
+      - alert: HolocronBrokerAbsent
+        expr: absent(up{job="holocron"}) == 1
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Holocron broker target is absent from Prometheus"
+          description: |
+            No `up` series for `job="holocron"` has been observed for
+            5 minutes. Either the broker was removed from the scrape
+            config or the target never registered. Check
+            `prometheus.yml` and reload Prometheus.
+
+  # Optional activity alert. Commented out by default because a broker
+  # with no traffic is a valid state (dev, staging, cold-standby). Enable
+  # when the broker is expected to see continuous produce+fetch traffic.
+  #
+  # - name: holocron.activity
+  #   rules:
+  #     - alert: HolocronNoActivity
+  #       expr: |
+  #         rate(holocron_produce_requests_total{job="holocron"}[5m]) == 0
+  #         and
+  #         rate(holocron_fetch_requests_total{job="holocron"}[5m]) == 0
+  #       for: 15m
+  #       labels:
+  #         severity: warning
+  #       annotations:
+  #         summary: "Holocron broker has not seen produce or fetch traffic for 15m"
+  #         description: |
+  #           {{ $labels.instance }} is reachable but has served zero
+  #           produce and zero fetch RPCs for 15 minutes. Likely causes:
+  #           all client connections dropped, upstream services stopped
+  #           producing, or a listener-address mismatch.
