@@ -213,6 +213,27 @@ Admin removes topic "events" and every record on it. Response is a bare Status b
 00000000  00 00 00 06 65 76 65 6e  74 73                    |....events|
 ```
 
+## ListGroupsRequest
+
+Admin lists every consumer group the manager knows about. Request body is empty.
+
+```
+
+```
+
+## ListGroupsResponse
+
+Two groups: "analytics" (gen 7, 3 members, subscribed to "events" + "audit") and "backfill" (gen 1, 1 member, subscribed to "events" only).
+
+```
+00000000  00 00 00 02 00 00 00 09  61 6e 61 6c 79 74 69 63  |........analytic|
+00000010  73 00 00 00 07 00 00 00  03 00 00 00 02 00 00 00  |s...............|
+00000020  06 65 76 65 6e 74 73 00  00 00 05 61 75 64 69 74  |.events....audit|
+00000030  00 00 00 08 62 61 63 6b  66 69 6c 6c 00 00 00 01  |....backfill....|
+00000040  00 00 00 01 00 00 00 01  00 00 00 06 65 76 65 6e  |............even|
+00000050  74 73                                             |ts|
+```
+
 ## ListTopicsResponse
 
 Two topics: "events" (4 partitions, 7d retention, 128 MiB segments, owned by tenant "team-a") and "audit" (1 partition, 30d retention, 64 MiB segments, unowned/operator-visible).

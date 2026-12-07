@@ -382,6 +382,38 @@ func buildExamples() []example {
 			},
 		},
 		{
+			name:   "ListGroupsRequest",
+			about:  "Admin lists every consumer group the manager knows about. Request body is empty.",
+			bytes:  proto.ListGroupsRequest{}.Encode(),
+			fields: map[string]any{},
+		},
+		{
+			name:  "ListGroupsResponse",
+			about: "Two groups: \"analytics\" (gen 7, 3 members, subscribed to \"events\" + \"audit\") and \"backfill\" (gen 1, 1 member, subscribed to \"events\" only).",
+			bytes: proto.ListGroupsResponse{
+				Groups: []proto.GroupSummary{
+					{Name: "analytics", Generation: 7, MemberCount: 3, Topics: []string{"events", "audit"}},
+					{Name: "backfill", Generation: 1, MemberCount: 1, Topics: []string{"events"}},
+				},
+			}.Encode(),
+			fields: map[string]any{
+				"Groups": []any{
+					map[string]any{
+						"Name":        "analytics",
+						"Generation":  7,
+						"MemberCount": 3,
+						"Topics":      []any{"events", "audit"},
+					},
+					map[string]any{
+						"Name":        "backfill",
+						"Generation":  1,
+						"MemberCount": 1,
+						"Topics":      []any{"events"},
+					},
+				},
+			},
+		},
+		{
 			name:  "ListTopicsResponse",
 			about: "Two topics: \"events\" (4 partitions, 7d retention, 128 MiB segments, owned by tenant \"team-a\") and \"audit\" (1 partition, 30d retention, 64 MiB segments, unowned/operator-visible).",
 			bytes: proto.ListTopicsResponse{

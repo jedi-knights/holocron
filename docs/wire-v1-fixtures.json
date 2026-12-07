@@ -271,6 +271,38 @@
       "hex": "000000066576656e7473"
     },
     {
+      "name": "ListGroupsRequest",
+      "about": "Admin lists every consumer group the manager knows about. Request body is empty.",
+      "struct": {},
+      "hex": ""
+    },
+    {
+      "name": "ListGroupsResponse",
+      "about": "Two groups: \"analytics\" (gen 7, 3 members, subscribed to \"events\" + \"audit\") and \"backfill\" (gen 1, 1 member, subscribed to \"events\" only).",
+      "struct": {
+        "Groups": [
+          {
+            "Generation": 7,
+            "MemberCount": 3,
+            "Name": "analytics",
+            "Topics": [
+              "events",
+              "audit"
+            ]
+          },
+          {
+            "Generation": 1,
+            "MemberCount": 1,
+            "Name": "backfill",
+            "Topics": [
+              "events"
+            ]
+          }
+        ]
+      },
+      "hex": "0000000200000009616e616c7974696373000000070000000300000002000000066576656e7473000000056175646974000000086261636b66696c6c000000010000000100000001000000066576656e7473"
+    },
+    {
       "name": "ListTopicsResponse",
       "about": "Two topics: \"events\" (4 partitions, 7d retention, 128 MiB segments, owned by tenant \"team-a\") and \"audit\" (1 partition, 30d retention, 64 MiB segments, unowned/operator-visible).",
       "struct": {
