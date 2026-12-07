@@ -224,6 +224,12 @@ func roundTripForType(name string, raw []byte) ([]byte, error) {
 			return nil, err
 		}
 		return v.Encode(), nil
+	case "UpdateTopicConfigRequest":
+		v, err := DecodeUpdateTopicConfigRequest(raw)
+		if err != nil {
+			return nil, err
+		}
+		return v.Encode(), nil
 	case "DeleteTopicRequest":
 		v, err := DecodeDeleteTopicRequest(raw)
 		if err != nil {

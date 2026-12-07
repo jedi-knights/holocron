@@ -205,6 +205,15 @@ Admin lists every topic the broker knows about. The request body is empty.
 
 ```
 
+## UpdateTopicConfigRequest
+
+Admin tunes topic "events" retention to 14d and segment size to 256 MiB without recreating it. PartitionCount is NOT modifiable. Response is a bare Status byte via the frame layer.
+
+```
+00000000  00 00 00 06 65 76 65 6e  74 73 00 00 00 00 48 19  |....events....H.|
+00000010  08 00 00 00 00 00 10 00  00 00                    |..........|
+```
+
 ## DeleteTopicRequest
 
 Admin removes topic "events" and every record on it. Response is a bare Status byte via the frame layer.

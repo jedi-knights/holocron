@@ -374,6 +374,20 @@ func buildExamples() []example {
 			fields: map[string]any{},
 		},
 		{
+			name:  "UpdateTopicConfigRequest",
+			about: "Admin tunes topic \"events\" retention to 14d and segment size to 256 MiB without recreating it. PartitionCount is NOT modifiable. Response is a bare Status byte via the frame layer.",
+			bytes: proto.UpdateTopicConfigRequest{
+				Name:         "events",
+				RetentionMs:  14 * 24 * 60 * 60 * 1000,
+				SegmentBytes: 256 * 1024 * 1024,
+			}.Encode(),
+			fields: map[string]any{
+				"Name":         "events",
+				"RetentionMs":  14 * 24 * 60 * 60 * 1000,
+				"SegmentBytes": 256 * 1024 * 1024,
+			},
+		},
+		{
 			name:  "DeleteTopicRequest",
 			about: "Admin removes topic \"events\" and every record on it. Response is a bare Status byte via the frame layer.",
 			bytes: proto.DeleteTopicRequest{Name: "events"}.Encode(),
