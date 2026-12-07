@@ -138,3 +138,49 @@ Consumer group "analytics" commits offset 500 for topic "events", partition 2. R
 00000020  00 01 f4                                          |...|
 ```
 
+## JoinGroupRequest
+
+Member with empty ID joins group "analytics" with interest in topic "events". The broker assigns a MemberID on first join and returns partition assignments in JoinGroupResponse.
+
+```
+00000000  00 00 00 09 61 6e 61 6c  79 74 69 63 73 00 00 00  |....analytics...|
+00000010  00 00 00 00 01 00 00 00  06 65 76 65 6e 74 73     |.........events|
+```
+
+## JoinGroupResponse
+
+Broker assigns member-id "m1" at generation 3 with two partition assignments. CommittedOffset=-1 (NoOffset) means the partition has never been committed under this group.
+
+```
+00000000  00 00 00 02 6d 31 00 00  00 03 00 00 00 02 00 00  |....m1..........|
+00000010  00 06 65 76 65 6e 74 73  00 00 00 00 00 00 00 00  |..events........|
+00000020  00 00 00 64 00 00 00 06  65 76 65 6e 74 73 00 00  |...d....events..|
+00000030  00 01 ff ff ff ff ff ff  ff ff                    |..........|
+```
+
+## HeartbeatRequest
+
+Long-poll heartbeat for member "m1" at generation 3 in group "analytics", waiting up to 30s for a rebalance signal. MaxWaitMs=0 preserves the historical fire-and-forget semantic.
+
+```
+00000000  00 00 00 09 61 6e 61 6c  79 74 69 63 73 00 00 00  |....analytics...|
+00000010  02 6d 31 00 00 00 03 00  00 75 30                 |.m1......u0|
+```
+
+## HeartbeatResponse
+
+Broker signals a rebalance is pending — the member must rejoin on the next cycle.
+
+```
+00000000  01                                                |.|
+```
+
+## LeaveGroupRequest
+
+Member "m1" deregisters cleanly from group "analytics". Response is a bare Status byte via the frame layer.
+
+```
+00000000  00 00 00 09 61 6e 61 6c  79 74 69 63 73 00 00 00  |....analytics...|
+00000010  02 6d 31                                          |.m1|
+```
+

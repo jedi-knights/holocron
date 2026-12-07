@@ -270,6 +270,73 @@ func buildExamples() []example {
 				"Offset":    500,
 			},
 		},
+		{
+			name:  "JoinGroupRequest",
+			about: "Member with empty ID joins group \"analytics\" with interest in topic \"events\". The broker assigns a MemberID on first join and returns partition assignments in JoinGroupResponse.",
+			bytes: proto.JoinGroupRequest{
+				Group:    "analytics",
+				MemberID: "",
+				Topics:   []string{"events"},
+			}.Encode(),
+			fields: map[string]any{
+				"Group":    "analytics",
+				"MemberID": "",
+				"Topics":   []any{"events"},
+			},
+		},
+		{
+			name:  "JoinGroupResponse",
+			about: "Broker assigns member-id \"m1\" at generation 3 with two partition assignments. CommittedOffset=-1 (NoOffset) means the partition has never been committed under this group.",
+			bytes: proto.JoinGroupResponse{
+				MemberID:   "m1",
+				Generation: 3,
+				Assignments: []proto.AssignmentEntry{
+					{Topic: "events", Partition: 0, CommittedOffset: 100},
+					{Topic: "events", Partition: 1, CommittedOffset: -1},
+				},
+			}.Encode(),
+			fields: map[string]any{
+				"MemberID":   "m1",
+				"Generation": 3,
+				"Assignments": []any{
+					map[string]any{"Topic": "events", "Partition": 0, "CommittedOffset": 100},
+					map[string]any{"Topic": "events", "Partition": 1, "CommittedOffset": -1},
+				},
+			},
+		},
+		{
+			name:  "HeartbeatRequest",
+			about: "Long-poll heartbeat for member \"m1\" at generation 3 in group \"analytics\", waiting up to 30s for a rebalance signal. MaxWaitMs=0 preserves the historical fire-and-forget semantic.",
+			bytes: proto.HeartbeatRequest{
+				Group:      "analytics",
+				MemberID:   "m1",
+				Generation: 3,
+				MaxWaitMs:  30000,
+			}.Encode(),
+			fields: map[string]any{
+				"Group":      "analytics",
+				"MemberID":   "m1",
+				"Generation": 3,
+				"MaxWaitMs":  30000,
+			},
+		},
+		{
+			name:  "HeartbeatResponse",
+			about: "Broker signals a rebalance is pending — the member must rejoin on the next cycle.",
+			bytes: proto.HeartbeatResponse{RebalanceNeeded: true}.Encode(),
+			fields: map[string]any{
+				"RebalanceNeeded": true,
+			},
+		},
+		{
+			name:  "LeaveGroupRequest",
+			about: "Member \"m1\" deregisters cleanly from group \"analytics\". Response is a bare Status byte via the frame layer.",
+			bytes: proto.LeaveGroupRequest{Group: "analytics", MemberID: "m1"}.Encode(),
+			fields: map[string]any{
+				"Group":    "analytics",
+				"MemberID": "m1",
+			},
+		},
 	}
 }
 
