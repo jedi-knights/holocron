@@ -436,6 +436,28 @@ func buildExamples() []example {
 			},
 		},
 		{
+			name:   "ClusterStatusRequest",
+			about:  "Operator asks a broker to report its Raft leader view. Request body is empty.",
+			bytes:  proto.ClusterStatusRequest{}.Encode(),
+			fields: map[string]any{},
+		},
+		{
+			name:  "ClusterStatusResponse",
+			about: "Responding broker (node-2) reports it is a follower and names the current leader as node-1 at 10.0.0.1:9094.",
+			bytes: proto.ClusterStatusResponse{
+				NodeID:     "node-2",
+				IsLeader:   false,
+				LeaderID:   "node-1",
+				LeaderAddr: "10.0.0.1:9094",
+			}.Encode(),
+			fields: map[string]any{
+				"NodeID":     "node-2",
+				"IsLeader":   false,
+				"LeaderID":   "node-1",
+				"LeaderAddr": "10.0.0.1:9094",
+			},
+		},
+		{
 			name:  "DescribeGroupRequest",
 			about: "Admin asks the manager for the full member/assignment detail of consumer group \"analytics\".",
 			bytes: proto.DescribeGroupRequest{Group: "analytics"}.Encode(),

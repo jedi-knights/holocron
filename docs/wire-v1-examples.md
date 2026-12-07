@@ -259,6 +259,24 @@ Admin drops consumer group "backfill" from the broker's registry. Response is a 
 00000000  00 00 00 08 62 61 63 6b  66 69 6c 6c              |....backfill|
 ```
 
+## ClusterStatusRequest
+
+Operator asks a broker to report its Raft leader view. Request body is empty.
+
+```
+
+```
+
+## ClusterStatusResponse
+
+Responding broker (node-2) reports it is a follower and names the current leader as node-1 at 10.0.0.1:9094.
+
+```
+00000000  00 00 00 06 6e 6f 64 65  2d 32 00 00 00 00 06 6e  |....node-2.....n|
+00000010  6f 64 65 2d 31 00 00 00  0d 31 30 2e 30 2e 30 2e  |ode-1....10.0.0.|
+00000020  31 3a 39 30 39 34                                 |1:9094|
+```
+
 ## DescribeGroupRequest
 
 Admin asks the manager for the full member/assignment detail of consumer group "analytics".

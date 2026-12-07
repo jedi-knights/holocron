@@ -200,6 +200,18 @@ func roundTripForType(name string, raw []byte) ([]byte, error) {
 			return nil, err
 		}
 		return v.Encode(), nil
+	case "ClusterStatusRequest":
+		v, err := DecodeClusterStatusRequest(raw)
+		if err != nil {
+			return nil, err
+		}
+		return v.Encode(), nil
+	case "ClusterStatusResponse":
+		v, err := DecodeClusterStatusResponse(raw)
+		if err != nil {
+			return nil, err
+		}
+		return v.Encode(), nil
 	case "DescribeGroupRequest":
 		v, err := DecodeDescribeGroupRequest(raw)
 		if err != nil {
