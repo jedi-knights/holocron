@@ -160,12 +160,15 @@ A built-in Grafana dashboard is not provided yet; that's tracked under Wave 5 (h
 
 ## Limitations and roadmap
 
-Holocron is **pre-alpha**. The on-disk format, wire protocol, and public APIs change without notice until the first tagged release. Production-readiness gaps still open:
+Holocron is **alpha**. The [wire v1 protocol](wire-v1.md) is frozen — fields and byte values do not get recycled, and the four SDKs (Go, [Python](https://github.com/jedi-knights/holocron-python), [TypeScript](https://github.com/jedi-knights/holocron-typescript), [.NET](https://github.com/jedi-knights/holocron-dotnet)) track it. The on-disk segment format and the Go `embed` / `holocronctl` surfaces may still change before v1.0. Remaining gaps on the roadmap:
 
-- Authentication beyond mTLS (JWT / accounts) — Wave 1
-- KV and Object store layers — Wave 2
-- Non-Go SDKs — Wave 3
-- Cross-cluster mirror / leaf nodes / geo-replication — Wave 4
+- Leaf nodes for edge connectivity — Wave 4
+- Super-cluster-style geo-replication — Wave 4
+- Per-partition Raft for write-throughput scale-out — Wave 4
+- Jepsen-grade fault injection + public reports — Wave 5
+- Published latency/throughput benchmarks vs. NATS JetStream and Redpanda — Wave 5
+- Zero-copy fetch path, multiplexed connections — Wave 5
+- Built-in Grafana dashboard — Wave 5
 
 See [`roadmap.md`](roadmap.md) for the full sequence.
 

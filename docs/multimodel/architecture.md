@@ -522,11 +522,13 @@ These decisions are yours to make. I will not guess them in code.
    Option C, or do you want me to write a counter-proposal for A or B
    first?
 
-6. **Compatibility with existing clients.** Current `holocron-python`
-   SDK + Go SDK talk wire v11. Multi-model expansion suggests wire v12.
-   Should v11 clients continue to work (requires wire-version
-   negotiation + a compat path), or is this a clean-slate v12-only
-   release? Holocron's pre-alpha status permits either.
+6. **Compatibility with existing clients.** Current `holocron-python`,
+   `holocron-typescript`, `holocron-dotnet`, and Go SDKs talk wire v11
+   (the frozen v1 contract). Multi-model expansion suggests wire v12.
+   v11 clients must continue to work via version negotiation — the
+   wire-v1 freeze means v12 can only add opcodes, never recycle v11
+   byte values. Clean-slate v12-only is no longer on the table now
+   that v1 is frozen.
 
 7. **Who's the first production user?** The design above optimises for
    the "developer tool + credible production" dual audience. A specific

@@ -76,8 +76,10 @@ recommended design. All 12 ADRs flipped to **Accepted**.
   they are; handshake already negotiates version.
 - Goodwill is real: `holocron-python` sibling repo + any Go SDK users
   keep working without a client rewrite.
-- `CLAUDE.md` permits either path ("no backwards compat yet"); the
-  decision is to maintain client-level discipline even in pre-alpha.
+- `CLAUDE.md` permits either path for pre-v1.0 embed/CLI surfaces; the
+  decision is to maintain client-level discipline even in alpha. The
+  wire-v1 freeze means any new opcodes go into a v12 handshake rather
+  than silently recycling v11 byte values.
 - Deprecation plan: after Milestones 1-3 prove v12, deprecate v11 with
   one minor-release warning + one with removal.
 
