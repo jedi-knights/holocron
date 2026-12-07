@@ -436,6 +436,36 @@ func buildExamples() []example {
 			},
 		},
 		{
+			name:  "FetchSegmentChunkRequest",
+			about: "Backup tool reads 1 MiB from the .log file of the segment at base=1000 on topic \"events\", partition 0, starting 65536 bytes in. kind=0 is SegmentLog; kind=1 would be SegmentIdx.",
+			bytes: proto.FetchSegmentChunkRequest{
+				Topic:     "events",
+				Partition: 0,
+				Base:      1000,
+				Kind:      proto.SegmentLog,
+				Offset:    65536,
+				MaxBytes:  1024 * 1024,
+			}.Encode(),
+			fields: map[string]any{
+				"Topic":     "events",
+				"Partition": 0,
+				"Base":      1000,
+				"Kind":      int(proto.SegmentLog),
+				"Offset":    65536,
+				"MaxBytes":  1024 * 1024,
+			},
+		},
+		{
+			name:  "FetchSegmentChunkResponse",
+			about: "Broker returns 8 bytes (the magic \"HOLOCRON\" header of the referenced .log file). Fewer bytes than MaxBytes signal end-of-file at the segment's listed size.",
+			bytes: proto.FetchSegmentChunkResponse{
+				Bytes: []byte("HOLOCRON"),
+			}.Encode(),
+			fields: map[string]any{
+				"Bytes_b64": base64.StdEncoding.EncodeToString([]byte("HOLOCRON")),
+			},
+		},
+		{
 			name:  "ListSegmentsRequest",
 			about: "Operator asks broker for the segment manifest of topic \"events\", partition 0. Used by mirroring / backup tools to enumerate segment files before pulling bytes via FetchSegmentChunk.",
 			bytes: proto.ListSegmentsRequest{Topic: "events", Partition: 0}.Encode(),
