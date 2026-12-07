@@ -436,6 +436,30 @@ func buildExamples() []example {
 			},
 		},
 		{
+			name:   "ClusterMembersRequest",
+			about:  "Operator asks a broker for the current Raft voter roster. Request body is empty; any node can serve it (routed locally).",
+			bytes:  proto.ClusterMembersRequest{}.Encode(),
+			fields: map[string]any{},
+		},
+		{
+			name:  "ClusterMembersResponse",
+			about: "Three-voter cluster: node-1 through node-3, each at 10.0.0.x:9094. Per-voter tuples are (id (u32-string), addr (u32-string)).",
+			bytes: proto.ClusterMembersResponse{
+				Members: []proto.ClusterMember{
+					{ID: "node-1", Addr: "10.0.0.1:9094"},
+					{ID: "node-2", Addr: "10.0.0.2:9094"},
+					{ID: "node-3", Addr: "10.0.0.3:9094"},
+				},
+			}.Encode(),
+			fields: map[string]any{
+				"Members": []any{
+					map[string]any{"ID": "node-1", "Addr": "10.0.0.1:9094"},
+					map[string]any{"ID": "node-2", "Addr": "10.0.0.2:9094"},
+					map[string]any{"ID": "node-3", "Addr": "10.0.0.3:9094"},
+				},
+			},
+		},
+		{
 			name:   "ClusterStatusRequest",
 			about:  "Operator asks a broker to report its Raft leader view. Request body is empty.",
 			bytes:  proto.ClusterStatusRequest{}.Encode(),

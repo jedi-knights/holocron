@@ -259,6 +259,27 @@ Admin drops consumer group "backfill" from the broker's registry. Response is a 
 00000000  00 00 00 08 62 61 63 6b  66 69 6c 6c              |....backfill|
 ```
 
+## ClusterMembersRequest
+
+Operator asks a broker for the current Raft voter roster. Request body is empty; any node can serve it (routed locally).
+
+```
+
+```
+
+## ClusterMembersResponse
+
+Three-voter cluster: node-1 through node-3, each at 10.0.0.x:9094. Per-voter tuples are (id (u32-string), addr (u32-string)).
+
+```
+00000000  00 00 00 03 00 00 00 06  6e 6f 64 65 2d 31 00 00  |........node-1..|
+00000010  00 0d 31 30 2e 30 2e 30  2e 31 3a 39 30 39 34 00  |..10.0.0.1:9094.|
+00000020  00 00 06 6e 6f 64 65 2d  32 00 00 00 0d 31 30 2e  |...node-2....10.|
+00000030  30 2e 30 2e 32 3a 39 30  39 34 00 00 00 06 6e 6f  |0.0.2:9094....no|
+00000040  64 65 2d 33 00 00 00 0d  31 30 2e 30 2e 30 2e 33  |de-3....10.0.0.3|
+00000050  3a 39 30 39 34                                    |:9094|
+```
+
 ## ClusterStatusRequest
 
 Operator asks a broker to report its Raft leader view. Request body is empty.
