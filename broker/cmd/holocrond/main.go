@@ -68,6 +68,7 @@ func run(args []string) error {
 	mqttCredsFile := fs.String("mqtt-credentials-file", envOrDefault("HOLOCRON_MQTT_CREDENTIALS_FILE", ""), "path to a username:password-per-line file; presence enables UserName/Password auth on the MQTT listener")
 	mqttWSListen := fs.String("mqtt-ws-listen", envOrDefault("HOLOCRON_MQTT_WS_LISTEN", ""), "TCP address for the MQTT-over-WebSocket listener (empty disables WS; conventional value is :8083)")
 	mqttWSPath := fs.String("mqtt-ws-path", envOrDefault("HOLOCRON_MQTT_WS_PATH", "/mqtt"), "URL path the MQTT-over-WebSocket listener handles (default /mqtt)")
+	metricsListen := fs.String("metrics-listen", envOrDefault("HOLOCRON_METRICS_LISTEN", ""), "TCP address to serve Prometheus /metrics on (empty disables; conventional value is :9093)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -242,6 +243,15 @@ func run(args []string) error {
 			wsScheme = "wss"
 		}
 		fmt.Printf("mqtt-ws listening on %s%s (%s, auth=%s)\n", wsAddr, *mqttWSPath, wsScheme, authNote)
+	}
+
+	if *metricsListen != "" {
+		metricsAddr, err := b.ListenMetrics(*metricsListen)
+		if err != nil {
+			_ = b.Close()
+			return fmt.Errorf("metrics listen: %w", err)
+		}
+		fmt.Printf("metrics listening on %s (/metrics)\n", metricsAddr)
 	}
 
 	// SIGHUP reloads the denylist file and rotates the wire TLS cert
