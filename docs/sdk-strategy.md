@@ -43,7 +43,7 @@ are explicitly out of scope and do not constrain the choice.
 
 Additional context that shapes the trade-offs:
 
-- **Small team, pre-alpha.** Every SDK is a long-tail maintenance
+- **Small team, alpha.** Every SDK is a long-tail maintenance
   commitment; the budget cannot support N hand-written clients at parity.
 - **"One Go binary, no native deps" is part of the thesis — for the
   *broker*.** The broker stays pure Go. The client side has more freedom.
