@@ -436,6 +436,23 @@ func buildExamples() []example {
 			},
 		},
 		{
+			name:  "AddVoterRequest",
+			about: "Operator asks the leader to admit node-4 at 10.0.0.4:9094 as a voter. Leader-only — followers respond StatusNotLeader. Response body is a bare Status byte via the frame layer.",
+			bytes: proto.AddVoterRequest{ID: "node-4", Addr: "10.0.0.4:9094"}.Encode(),
+			fields: map[string]any{
+				"ID":   "node-4",
+				"Addr": "10.0.0.4:9094",
+			},
+		},
+		{
+			name:  "RemoveVoterRequest",
+			about: "Operator asks the leader to evict node-3 from the Raft config. Leader-only — followers respond StatusNotLeader. Response body is a bare Status byte via the frame layer.",
+			bytes: proto.RemoveVoterRequest{ID: "node-3"}.Encode(),
+			fields: map[string]any{
+				"ID": "node-3",
+			},
+		},
+		{
 			name:   "ClusterMembersRequest",
 			about:  "Operator asks a broker for the current Raft voter roster. Request body is empty; any node can serve it (routed locally).",
 			bytes:  proto.ClusterMembersRequest{}.Encode(),

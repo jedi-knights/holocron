@@ -259,6 +259,23 @@ Admin drops consumer group "backfill" from the broker's registry. Response is a 
 00000000  00 00 00 08 62 61 63 6b  66 69 6c 6c              |....backfill|
 ```
 
+## AddVoterRequest
+
+Operator asks the leader to admit node-4 at 10.0.0.4:9094 as a voter. Leader-only — followers respond StatusNotLeader. Response body is a bare Status byte via the frame layer.
+
+```
+00000000  00 00 00 06 6e 6f 64 65  2d 34 00 00 00 0d 31 30  |....node-4....10|
+00000010  2e 30 2e 30 2e 34 3a 39  30 39 34                 |.0.0.4:9094|
+```
+
+## RemoveVoterRequest
+
+Operator asks the leader to evict node-3 from the Raft config. Leader-only — followers respond StatusNotLeader. Response body is a bare Status byte via the frame layer.
+
+```
+00000000  00 00 00 06 6e 6f 64 65  2d 33                    |....node-3|
+```
+
 ## ClusterMembersRequest
 
 Operator asks a broker for the current Raft voter roster. Request body is empty; any node can serve it (routed locally).
