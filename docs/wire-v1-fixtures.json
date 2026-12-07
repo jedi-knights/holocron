@@ -263,6 +263,16 @@
       "hex": ""
     },
     {
+      "name": "UpdateTopicConfigRequest",
+      "about": "Admin tunes topic \"events\" retention to 14d and segment size to 256 MiB without recreating it. PartitionCount is NOT modifiable. Response is a bare Status byte via the frame layer.",
+      "struct": {
+        "Name": "events",
+        "RetentionMs": 1209600000,
+        "SegmentBytes": 268435456
+      },
+      "hex": "000000066576656e747300000000481908000000000010000000"
+    },
+    {
       "name": "DeleteTopicRequest",
       "about": "Admin removes topic \"events\" and every record on it. Response is a bare Status byte via the frame layer.",
       "struct": {
