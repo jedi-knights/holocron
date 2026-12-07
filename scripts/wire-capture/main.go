@@ -254,6 +254,22 @@ func buildExamples() []example {
 				"Count":      3,
 			},
 		},
+		{
+			name:  "CommitRequest",
+			about: "Consumer group \"analytics\" commits offset 500 for topic \"events\", partition 2. Response is a bare Status byte via the frame layer.",
+			bytes: proto.CommitRequest{
+				Group:     "analytics",
+				Topic:     "events",
+				Partition: 2,
+				Offset:    500,
+			}.Encode(),
+			fields: map[string]any{
+				"Group":     "analytics",
+				"Topic":     "events",
+				"Partition": 2,
+				"Offset":    500,
+			},
+		},
 	}
 }
 
