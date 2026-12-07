@@ -200,6 +200,18 @@ func roundTripForType(name string, raw []byte) ([]byte, error) {
 			return nil, err
 		}
 		return v.Encode(), nil
+	case "FetchSegmentChunkRequest":
+		v, err := DecodeFetchSegmentChunkRequest(raw)
+		if err != nil {
+			return nil, err
+		}
+		return v.Encode(), nil
+	case "FetchSegmentChunkResponse":
+		v, err := DecodeFetchSegmentChunkResponse(raw)
+		if err != nil {
+			return nil, err
+		}
+		return v.Encode(), nil
 	case "ListSegmentsRequest":
 		v, err := DecodeListSegmentsRequest(raw)
 		if err != nil {

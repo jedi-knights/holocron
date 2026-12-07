@@ -330,6 +330,27 @@
       "hex": "000000086261636b66696c6c"
     },
     {
+      "name": "FetchSegmentChunkRequest",
+      "about": "Backup tool reads 1 MiB from the .log file of the segment at base=1000 on topic \"events\", partition 0, starting 65536 bytes in. kind=0 is SegmentLog; kind=1 would be SegmentIdx.",
+      "struct": {
+        "Base": 1000,
+        "Kind": 0,
+        "MaxBytes": 1048576,
+        "Offset": 65536,
+        "Partition": 0,
+        "Topic": "events"
+      },
+      "hex": "000000066576656e74730000000000000000000003e800000000000001000000100000"
+    },
+    {
+      "name": "FetchSegmentChunkResponse",
+      "about": "Broker returns 8 bytes (the magic \"HOLOCRON\" header of the referenced .log file). Fewer bytes than MaxBytes signal end-of-file at the segment's listed size.",
+      "struct": {
+        "Bytes_b64": "SE9MT0NST04="
+      },
+      "hex": "00000008484f4c4f43524f4e"
+    },
+    {
       "name": "ListSegmentsRequest",
       "about": "Operator asks broker for the segment manifest of topic \"events\", partition 0. Used by mirroring / backup tools to enumerate segment files before pulling bytes via FetchSegmentChunk.",
       "struct": {

@@ -259,6 +259,24 @@ Admin drops consumer group "backfill" from the broker's registry. Response is a 
 00000000  00 00 00 08 62 61 63 6b  66 69 6c 6c              |....backfill|
 ```
 
+## FetchSegmentChunkRequest
+
+Backup tool reads 1 MiB from the .log file of the segment at base=1000 on topic "events", partition 0, starting 65536 bytes in. kind=0 is SegmentLog; kind=1 would be SegmentIdx.
+
+```
+00000000  00 00 00 06 65 76 65 6e  74 73 00 00 00 00 00 00  |....events......|
+00000010  00 00 00 00 03 e8 00 00  00 00 00 00 01 00 00 00  |................|
+00000020  10 00 00                                          |...|
+```
+
+## FetchSegmentChunkResponse
+
+Broker returns 8 bytes (the magic "HOLOCRON" header of the referenced .log file). Fewer bytes than MaxBytes signal end-of-file at the segment's listed size.
+
+```
+00000000  00 00 00 08 48 4f 4c 4f  43 52 4f 4e              |....HOLOCRON|
+```
+
 ## ListSegmentsRequest
 
 Operator asks broker for the segment manifest of topic "events", partition 0. Used by mirroring / backup tools to enumerate segment files before pulling bytes via FetchSegmentChunk.
