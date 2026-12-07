@@ -47,9 +47,9 @@ NATS JetStream's KV and Object store are heavily used in practice; closing this 
 - [x] **Mirror / source streams** for cross-cluster replication. Pull + push connectors shipped as a `connect` pair, `holocronctl mirror start|push|status` CLI, TLS + JWT end-to-end, per-task sink publish-progress + Source per-partition `Lag()` metrics. See [`mirror.md`](mirror.md).
 - [ ] **Per-partition Raft** (currently per-cluster) for write-throughput scale-out. *Trigger: a real user hits the single-leader write ceiling.* All partitions today share one Raft group, which caps cluster-wide write throughput at single-leader throughput; splitting Raft per partition is the correct answer long-term, but no current user is throttled.
 
-## Wave 5 — Hardening (next)
+## Wave 5 — Hardening (post-M4)
 
-Ordered by thesis weight, not calendar. The first three are what a credible alpha → beta → v1.0 promotion needs; the rest follow.
+Ordered by thesis weight, not calendar. The first three are what a credible alpha → beta → v1.0 promotion needs; the rest follow. "Post-M4" means these pick up now that the multi-model expansion through Milestone 4 has shipped — see [`multimodel/roadmap.md`](multimodel/roadmap.md).
 
 - [ ] **Jepsen-grade fault injection** with public, reproducible reports — thesis-critical. The entire competitive line against JetStream is *real per-partition ordering*; without Holocron's own Jepsen artifact, the claim rests on comparison to JetStream 2.12.1's result rather than our own evidence.
 - [ ] **Published latency and throughput benchmarks** vs. NATS JetStream and Redpanda on controlled hardware, refreshed per release. The [`bench/`](bench) harness and reference snapshots already exist ([`vs-nats.md`](bench/vs-nats.md), [`vs-redpanda.md`](bench/vs-redpanda.md)); what's missing is a canonical baseline promoted from "single-machine snapshot" to "published number."
