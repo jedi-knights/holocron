@@ -170,6 +170,67 @@
         "Topic": "events"
       },
       "hex": "00000009616e616c7974696373000000066576656e74730000000200000000000001f4"
+    },
+    {
+      "name": "JoinGroupRequest",
+      "about": "Member with empty ID joins group \"analytics\" with interest in topic \"events\". The broker assigns a MemberID on first join and returns partition assignments in JoinGroupResponse.",
+      "struct": {
+        "Group": "analytics",
+        "MemberID": "",
+        "Topics": [
+          "events"
+        ]
+      },
+      "hex": "00000009616e616c79746963730000000000000001000000066576656e7473"
+    },
+    {
+      "name": "JoinGroupResponse",
+      "about": "Broker assigns member-id \"m1\" at generation 3 with two partition assignments. CommittedOffset=-1 (NoOffset) means the partition has never been committed under this group.",
+      "struct": {
+        "Assignments": [
+          {
+            "CommittedOffset": 100,
+            "Partition": 0,
+            "Topic": "events"
+          },
+          {
+            "CommittedOffset": -1,
+            "Partition": 1,
+            "Topic": "events"
+          }
+        ],
+        "Generation": 3,
+        "MemberID": "m1"
+      },
+      "hex": "000000026d310000000300000002000000066576656e7473000000000000000000000064000000066576656e747300000001ffffffffffffffff"
+    },
+    {
+      "name": "HeartbeatRequest",
+      "about": "Long-poll heartbeat for member \"m1\" at generation 3 in group \"analytics\", waiting up to 30s for a rebalance signal. MaxWaitMs=0 preserves the historical fire-and-forget semantic.",
+      "struct": {
+        "Generation": 3,
+        "Group": "analytics",
+        "MaxWaitMs": 30000,
+        "MemberID": "m1"
+      },
+      "hex": "00000009616e616c7974696373000000026d310000000300007530"
+    },
+    {
+      "name": "HeartbeatResponse",
+      "about": "Broker signals a rebalance is pending — the member must rejoin on the next cycle.",
+      "struct": {
+        "RebalanceNeeded": true
+      },
+      "hex": "01"
+    },
+    {
+      "name": "LeaveGroupRequest",
+      "about": "Member \"m1\" deregisters cleanly from group \"analytics\". Response is a bare Status byte via the frame layer.",
+      "struct": {
+        "Group": "analytics",
+        "MemberID": "m1"
+      },
+      "hex": "00000009616e616c7974696373000000026d31"
     }
   ]
 }

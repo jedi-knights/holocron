@@ -158,6 +158,36 @@ func roundTripForType(name string, raw []byte) ([]byte, error) {
 			return nil, err
 		}
 		return v.Encode(), nil
+	case "JoinGroupRequest":
+		v, err := DecodeJoinGroupRequest(raw)
+		if err != nil {
+			return nil, err
+		}
+		return v.Encode(), nil
+	case "JoinGroupResponse":
+		v, err := DecodeJoinGroupResponse(raw)
+		if err != nil {
+			return nil, err
+		}
+		return v.Encode(), nil
+	case "HeartbeatRequest":
+		v, err := DecodeHeartbeatRequest(raw)
+		if err != nil {
+			return nil, err
+		}
+		return v.Encode(), nil
+	case "HeartbeatResponse":
+		v, err := DecodeHeartbeatResponse(raw)
+		if err != nil {
+			return nil, err
+		}
+		return v.Encode(), nil
+	case "LeaveGroupRequest":
+		v, err := DecodeLeaveGroupRequest(raw)
+		if err != nil {
+			return nil, err
+		}
+		return v.Encode(), nil
 	}
 	return nil, &unknownFixtureError{name: name}
 }
