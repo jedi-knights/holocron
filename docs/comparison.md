@@ -1,5 +1,7 @@
 # Holocron vs the alternatives
 
+> **Status:** Alpha. The [wire v1 protocol](wire-v1.md) is frozen and tracked by four SDKs (Go, [Python](https://github.com/jedi-knights/holocron-python), [TypeScript](https://github.com/jedi-knights/holocron-typescript), [.NET](https://github.com/jedi-knights/holocron-dotnet)). On-disk segment format and the Go `embed` / `holocronctl` surfaces may still change before v1.0, and Wave 4 distribution + Wave 5 hardening gaps remain — see the [Roadmap](roadmap.md). Pick accordingly if you're comparing against a GA broker on this page.
+
 > **TL;DR** — Holocron is for **Go-native services** that want the operational simplicity of NATS JetStream (one binary, no JVM, no coordinator) with the per-partition ordering JetStream lacks. If you're already running Kafka at scale or you need its ecosystem (Connect, Streams, Flink, Schema Registry — third-party), stay on Kafka. If you need diskless S3-tiered storage, look at WarpStream / Bufstream / AutoMQ.
 
 ## Quick decision matrix
