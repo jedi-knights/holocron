@@ -71,6 +71,20 @@ go run ./examples/inproc                      # Stage 1 demo (in-memory, single 
 | Per-stage design notes (the *why* of each stage) | `docs/stage-N.md` |
 | Active backlog | `TODO.md` (gitignored) |
 
+## SDK coordination
+
+Three sibling repos hold hand-written SDKs against the v1 wire protocol:
+
+- [`holocron-python`](https://github.com/jedi-knights/holocron-python)
+- [`holocron-typescript`](https://github.com/jedi-knights/holocron-typescript)
+- [`holocron-dotnet`](https://github.com/jedi-knights/holocron-dotnet)
+
+A change here that **breaks or extends wire-visible capability** must open a tracking issue in each of the three sibling repos (same PR), naming the specific delta and linking back to the broker PR. The broker leads, SDKs follow — do not block merging on the sibling catch-up, but no sibling drifts silently.
+
+**Triggers:** anything under `proto/`; wire-handler code in `broker/internal/server/`; new opcodes or status codes; new `sdk.*Options` / `embed.*Options` that surface new wire behavior; changes to `docs/wire-v1.md`, `docs/wire-v1-fixtures.json`, or `docs/wire-v1-examples.md`; auth / ACL / account-claim semantics on the wire; consumer-group protocol, rebalance, or heartbeat changes; new opcodes for KV / Object / pubsub / queue / MQTT-bridge surfaces.
+
+**Not triggers:** broker-internal refactors with no wire impact; storage-layer changes; Go-only surfaces (Streams DSL, Connect, `holocronctl` internals); docs unrelated to the wire; tests; dependency bumps; CI.
+
 ## Pre-merge checklist
 
 1. Does this change advance a capability on the roadmap in `README.md`, or close a documented gap vs. NATS JetStream?
@@ -79,3 +93,4 @@ go run ./examples/inproc                      # Stage 1 demo (in-memory, single 
 4. Does the SDK surface still make sense over a network `Transport` (the default deployment shape since Stage 3)?
 5. Do tests pass with `-race`?
 6. Behavior change → `docs/` updated in the same PR (per project doc-discipline rule)?
+7. Wire-visible change → tracking issues opened in `holocron-python`, `holocron-typescript`, and `holocron-dotnet` (see [SDK coordination](#sdk-coordination))?
