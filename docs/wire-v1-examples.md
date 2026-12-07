@@ -205,6 +205,14 @@ Admin lists every topic the broker knows about. The request body is empty.
 
 ```
 
+## DeleteTopicRequest
+
+Admin removes topic "events" and every record on it. Response is a bare Status byte via the frame layer.
+
+```
+00000000  00 00 00 06 65 76 65 6e  74 73                    |....events|
+```
+
 ## ListTopicsResponse
 
 Two topics: "events" (4 partitions, 7d retention, 128 MiB segments, owned by tenant "team-a") and "audit" (1 partition, 30d retention, 64 MiB segments, unowned/operator-visible).

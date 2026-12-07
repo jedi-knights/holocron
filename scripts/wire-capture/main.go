@@ -374,6 +374,14 @@ func buildExamples() []example {
 			fields: map[string]any{},
 		},
 		{
+			name:  "DeleteTopicRequest",
+			about: "Admin removes topic \"events\" and every record on it. Response is a bare Status byte via the frame layer.",
+			bytes: proto.DeleteTopicRequest{Name: "events"}.Encode(),
+			fields: map[string]any{
+				"Name": "events",
+			},
+		},
+		{
 			name:  "ListTopicsResponse",
 			about: "Two topics: \"events\" (4 partitions, 7d retention, 128 MiB segments, owned by tenant \"team-a\") and \"audit\" (1 partition, 30d retention, 64 MiB segments, unowned/operator-visible).",
 			bytes: proto.ListTopicsResponse{
