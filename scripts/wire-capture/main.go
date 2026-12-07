@@ -388,6 +388,14 @@ func buildExamples() []example {
 			fields: map[string]any{},
 		},
 		{
+			name:  "DeleteGroupRequest",
+			about: "Admin drops consumer group \"backfill\" from the broker's registry. Response is a bare Status byte via the frame layer.",
+			bytes: proto.DeleteGroupRequest{Group: "backfill"}.Encode(),
+			fields: map[string]any{
+				"Group": "backfill",
+			},
+		},
+		{
 			name:  "DescribeGroupRequest",
 			about: "Admin asks the manager for the full member/assignment detail of consumer group \"analytics\".",
 			bytes: proto.DescribeGroupRequest{Group: "analytics"}.Encode(),
