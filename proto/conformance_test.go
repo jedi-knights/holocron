@@ -182,6 +182,18 @@ func roundTripForType(name string, raw []byte) ([]byte, error) {
 			return nil, err
 		}
 		return v.Encode(), nil
+	case "ListGroupsRequest":
+		v, err := DecodeListGroupsRequest(raw)
+		if err != nil {
+			return nil, err
+		}
+		return v.Encode(), nil
+	case "ListGroupsResponse":
+		v, err := DecodeListGroupsResponse(raw)
+		if err != nil {
+			return nil, err
+		}
+		return v.Encode(), nil
 	case "DeleteTopicRequest":
 		v, err := DecodeDeleteTopicRequest(raw)
 		if err != nil {
