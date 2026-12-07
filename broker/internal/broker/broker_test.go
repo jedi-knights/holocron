@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jedi-knights/holocron/broker/internal/metrics"
 	"github.com/jedi-knights/holocron/broker/internal/storage"
 	"github.com/jedi-knights/holocron/broker/internal/topic"
 	"github.com/jedi-knights/holocron/proto"
@@ -486,4 +487,70 @@ func TestBroker_AppendNotifyFanOutToMultipleWaiters(t *testing.T) {
 		t.Fatalf("Publish: %v", err)
 	}
 	wg.Wait()
+}
+
+// Error-path RPCs must bump the per-reason error counters so operators
+// can alert on validation storms, failover windows, and storage pain
+// separately. Covered through the public Publish/Read surface against a
+// broker with a metrics registry attached, observed via the registry's
+// error accessors — same signal Prometheus scrapes would see.
+func TestBroker_PublishBumpsValidationError(t *testing.T) {
+	// Arrange
+	store := storage.NewMemoryStore()
+	registry := topic.NewRegistry()
+	if err := registry.Create(topic.Spec{Name: "t", PartitionCount: 1}); err != nil {
+		t.Fatal(err)
+	}
+	m := metrics.New()
+	b := New(store, registry, WithMetrics(m))
+	bogus := proto.PartitionRef{Topic: "does-not-exist", Index: 0}
+
+	// Act
+	if _, err := b.Publish(context.Background(), bogus, proto.Record{Value: []byte("x")}); err == nil {
+		t.Fatal("Publish on unknown topic: expected error, got nil")
+	}
+
+	// Assert — validation bumped, request counter untouched (counts
+	// only validated RPCs), no spurious bumps to other reasons.
+	if got := m.ProduceErrorCount(metrics.ErrReasonValidation); got != 1 {
+		t.Errorf("ProduceErrorCount(validation): got %d, want 1", got)
+	}
+	if got := m.ProduceRequests.Load(); got != 0 {
+		t.Errorf("ProduceRequests: got %d, want 0", got)
+	}
+	for _, r := range []metrics.ErrorReason{metrics.ErrReasonNotLeader, metrics.ErrReasonStorage, metrics.ErrReasonInternal} {
+		if got := m.ProduceErrorCount(r); got != 0 {
+			t.Errorf("ProduceErrorCount(%d): got %d, want 0", r, got)
+		}
+	}
+}
+
+func TestBroker_ReadBumpsValidationError(t *testing.T) {
+	// Arrange
+	store := storage.NewMemoryStore()
+	registry := topic.NewRegistry()
+	if err := registry.Create(topic.Spec{Name: "t", PartitionCount: 1}); err != nil {
+		t.Fatal(err)
+	}
+	m := metrics.New()
+	b := New(store, registry, WithMetrics(m))
+	bogus := proto.PartitionRef{Topic: "t", Index: 99}
+
+	// Act
+	if _, err := b.Read(context.Background(), bogus, 0, 10); err == nil {
+		t.Fatal("Read on out-of-range partition: expected error, got nil")
+	}
+
+	// Assert
+	if got := m.FetchErrorCount(metrics.ErrReasonValidation); got != 1 {
+		t.Errorf("FetchErrorCount(validation): got %d, want 1", got)
+	}
+	if got := m.FetchRequests.Load(); got != 0 {
+		t.Errorf("FetchRequests: got %d, want 0", got)
+	}
+	for _, r := range []metrics.ErrorReason{metrics.ErrReasonNotLeader, metrics.ErrReasonStorage, metrics.ErrReasonInternal} {
+		if got := m.FetchErrorCount(r); got != 0 {
+			t.Errorf("FetchErrorCount(%d): got %d, want 0", r, got)
+		}
+	}
 }

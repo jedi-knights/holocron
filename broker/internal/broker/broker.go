@@ -149,6 +149,18 @@ func WithDedupTopic(topic string) Option {
 // Metrics returns the broker's metrics registry, or nil.
 func (b *Broker) Metrics() *metrics.Registry { return b.metrics }
 
+func (b *Broker) incProduceError(reason metrics.ErrorReason) {
+	if b.metrics != nil {
+		b.metrics.IncProduceError(reason)
+	}
+}
+
+func (b *Broker) incFetchError(reason metrics.ErrorReason) {
+	if b.metrics != nil {
+		b.metrics.IncFetchError(reason)
+	}
+}
+
 // New returns a Broker wired to the given Store and Registry.
 func New(store storage.Store, registry *topic.Registry, opts ...Option) *Broker {
 	b := &Broker{
@@ -241,6 +253,7 @@ func (b *Broker) AppendNotify(p proto.PartitionRef) <-chan struct{} {
 // into a wire-level redirect.
 func (b *Broker) Publish(ctx context.Context, p proto.PartitionRef, r proto.Record) (int64, error) {
 	if err := b.validate(p); err != nil {
+		b.incProduceError(metrics.ErrReasonValidation)
 		return 0, err
 	}
 	if b.metrics != nil {
@@ -288,6 +301,7 @@ func (b *Broker) Publish(ctx context.Context, p proto.PartitionRef, r proto.Reco
 
 	offset, err := b.store.Append(ctx, p, r)
 	if err != nil {
+		b.incProduceError(metrics.ErrReasonStorage)
 		return 0, fmt.Errorf("broker: append %v: %w", p, err)
 	}
 	if hasIdemp {
@@ -333,6 +347,7 @@ func (b *Broker) Publish(ctx context.Context, p proto.PartitionRef, r proto.Reco
 
 func (b *Broker) publishClustered(ctx context.Context, p proto.PartitionRef, r proto.Record) (int64, error) {
 	if !b.cluster.IsLeader() {
+		b.incProduceError(metrics.ErrReasonNotLeader)
 		return 0, &ErrNotLeader{LeaderID: b.cluster.LeaderID(), LeaderAddr: b.cluster.LeaderWireAddr()}
 	}
 	resp, err := b.cluster.Apply(ctx, cluster.EncodeAppend(cluster.AppendCommand{
@@ -346,10 +361,12 @@ func (b *Broker) publishClustered(ctx context.Context, p proto.PartitionRef, r p
 		Record: r,
 	}))
 	if err != nil {
+		b.incProduceError(metrics.ErrReasonInternal)
 		return 0, fmt.Errorf("broker: cluster apply: %w", err)
 	}
 	off, ok := resp.(int64)
 	if !ok {
+		b.incProduceError(metrics.ErrReasonInternal)
 		return 0, errors.New("broker: cluster apply returned unexpected type")
 	}
 	return off, nil
@@ -430,6 +447,7 @@ func (b *Broker) DeleteTopic(name string) error {
 // wire, where consumers control their own polling cadence.
 func (b *Broker) Read(ctx context.Context, p proto.PartitionRef, fromOffset int64, maxRecords int) ([]proto.Record, error) {
 	if err := b.validate(p); err != nil {
+		b.incFetchError(metrics.ErrReasonValidation)
 		return nil, err
 	}
 	if b.metrics != nil {
@@ -437,6 +455,7 @@ func (b *Broker) Read(ctx context.Context, p proto.PartitionRef, fromOffset int6
 	}
 	records, err := b.store.Read(ctx, p, fromOffset, maxRecords)
 	if err != nil {
+		b.incFetchError(metrics.ErrReasonStorage)
 		return nil, err
 	}
 	if b.metrics != nil && len(records) > 0 {

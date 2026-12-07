@@ -9,6 +9,63 @@ import (
 	"sync/atomic"
 )
 
+// ErrorReason categorizes a failed RPC so operators can tell a cluster
+// failover window (not_leader) apart from a validation storm apart from
+// storage pain. The set is fixed and small — every reason ships a
+// Prometheus series even at zero so dashboards and alerts don't fail
+// open on an absent series.
+type ErrorReason uint8
+
+const (
+	// ErrReasonValidation — the request shape failed pre-flight checks
+	// (unknown topic, partition out of range, etc.).
+	ErrReasonValidation ErrorReason = iota
+	// ErrReasonNotLeader — a clustered broker received a write while it
+	// was a follower. Expected during leader-election windows.
+	ErrReasonNotLeader
+	// ErrReasonStorage — the underlying store refused the append or read.
+	ErrReasonStorage
+	// ErrReasonInternal — everything else (cluster Apply error, context
+	// cancellation during fan-out, etc.). A sustained rate here means
+	// read the logs.
+	ErrReasonInternal
+)
+
+// errorCounters holds the fixed per-reason counters for one RPC family.
+type errorCounters struct {
+	validation atomic.Int64
+	notLeader  atomic.Int64
+	storage    atomic.Int64
+	internal   atomic.Int64
+}
+
+func (c *errorCounters) inc(r ErrorReason) {
+	switch r {
+	case ErrReasonValidation:
+		c.validation.Add(1)
+	case ErrReasonNotLeader:
+		c.notLeader.Add(1)
+	case ErrReasonStorage:
+		c.storage.Add(1)
+	case ErrReasonInternal:
+		c.internal.Add(1)
+	}
+}
+
+func (c *errorCounters) load(r ErrorReason) int64 {
+	switch r {
+	case ErrReasonValidation:
+		return c.validation.Load()
+	case ErrReasonNotLeader:
+		return c.notLeader.Load()
+	case ErrReasonStorage:
+		return c.storage.Load()
+	case ErrReasonInternal:
+		return c.internal.Load()
+	}
+	return 0
+}
+
 // Registry holds the broker's counters. Zero value is ready to use.
 type Registry struct {
 	RecordsProduced atomic.Int64
@@ -17,6 +74,9 @@ type Registry struct {
 	FetchRequests   atomic.Int64
 	BytesProduced   atomic.Int64
 	BytesFetched    atomic.Int64
+
+	produceErrors errorCounters
+	fetchErrors   errorCounters
 }
 
 // New returns a fresh Registry. Equivalent to &Registry{}; provided so
@@ -34,6 +94,11 @@ func (r *Registry) IncProduceRequest() {
 	r.ProduceRequests.Add(1)
 }
 
+// IncProduceError records one failed Produce/ProduceBatch RPC.
+func (r *Registry) IncProduceError(reason ErrorReason) {
+	r.produceErrors.inc(reason)
+}
+
 // IncFetch records `count` records returned with a total of `bytes` bytes.
 func (r *Registry) IncFetch(count, bodyBytes int64) {
 	r.RecordsFetched.Add(count)
@@ -43,6 +108,35 @@ func (r *Registry) IncFetch(count, bodyBytes int64) {
 // IncFetchRequest records one FetchRequest RPC.
 func (r *Registry) IncFetchRequest() {
 	r.FetchRequests.Add(1)
+}
+
+// IncFetchError records one failed Fetch RPC.
+func (r *Registry) IncFetchError(reason ErrorReason) {
+	r.fetchErrors.inc(reason)
+}
+
+// ProduceErrorCount returns the current count of produce errors for a
+// given reason. Intended for tests and in-process introspection; the
+// Prometheus exposition is the primary consumer in production.
+func (r *Registry) ProduceErrorCount(reason ErrorReason) int64 {
+	return r.produceErrors.load(reason)
+}
+
+// FetchErrorCount mirrors ProduceErrorCount for fetch-path failures.
+func (r *Registry) FetchErrorCount(reason ErrorReason) int64 {
+	return r.fetchErrors.load(reason)
+}
+
+// reasonLabels enumerates every reason in a deterministic order so
+// exposition is stable across scrapes. Order is the iota order.
+var reasonLabels = [...]struct {
+	reason ErrorReason
+	label  string
+}{
+	{ErrReasonValidation, "validation"},
+	{ErrReasonNotLeader, "not_leader"},
+	{ErrReasonStorage, "storage"},
+	{ErrReasonInternal, "internal"},
 }
 
 // WritePrometheus emits the registry in Prometheus text format. Output
@@ -64,6 +158,30 @@ func (r *Registry) WritePrometheus(w io.Writer) error {
 	for _, e := range entries {
 		if _, err := fmt.Fprintf(w, "# HELP %s %s\n# TYPE %s counter\n%s %d\n",
 			e.name, e.help, e.name, e.name, e.val); err != nil {
+			return err
+		}
+	}
+	if err := writeLabeledCounter(w,
+		"holocron_produce_errors_total",
+		"Total failed Produce + ProduceBatch RPCs by reason.",
+		&r.produceErrors); err != nil {
+		return err
+	}
+	if err := writeLabeledCounter(w,
+		"holocron_fetch_errors_total",
+		"Total failed Fetch RPCs by reason.",
+		&r.fetchErrors); err != nil {
+		return err
+	}
+	return nil
+}
+
+func writeLabeledCounter(w io.Writer, name, help string, c *errorCounters) error {
+	if _, err := fmt.Fprintf(w, "# HELP %s %s\n# TYPE %s counter\n", name, help, name); err != nil {
+		return err
+	}
+	for _, rl := range reasonLabels {
+		if _, err := fmt.Fprintf(w, "%s{reason=%q} %d\n", name, rl.label, c.load(rl.reason)); err != nil {
 			return err
 		}
 	}
