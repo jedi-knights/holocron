@@ -1,7 +1,6 @@
 # Testing strategy — multi-model broker
 
-**Status: Proposed.** Phase 4 of the design task. Lives alongside
-[`architecture.md`](architecture.md) and [`spec-review.md`](spec-review.md).
+**Status: Accepted 2026-12-06 — applied through M4.** The test pyramid below is the one in use for the shipped queue, pub/sub, and MQTT tiers (Paho MQTT 5.0 conformance gate, mosquitto smoke test, WebSocket smoke test, and wire-fixtures drift all run in CI today). Lives alongside [`architecture.md`](architecture.md) and [`spec-review.md`](spec-review.md).
 
 The goal: a test pyramid that (a) matches the user's TDD practice,
 (b) catches the specific defect classes a multi-model broker is

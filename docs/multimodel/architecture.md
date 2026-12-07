@@ -1,11 +1,6 @@
-# Multi-model broker architecture — proposal
+# Multi-model broker architecture — design record
 
-**Status: Proposed. Not yet approved.** This supersedes nothing in the
-existing [`docs/architecture.md`](../architecture.md) (which remains the
-current operating contract for the log-only broker) or
-[`docs/roadmap.md`](../roadmap.md) until the user explicitly approves it.
-It should be read as a planning document, not a decision record. The
-decision records are the ADRs under [`decisions/`](decisions/).
+**Status: Accepted 2026-12-06.** The architecture described below was approved and has shipped through milestone M4 (see [`roadmap.md`](roadmap.md) and the 12 **Accepted** ADRs under [`decisions/`](decisions/)). [`docs/architecture.md`](../architecture.md) remains the top-level architecture doc for the log tier; this document describes the tiered multi-model shape layered on top. Answers to the eight original approval-gating questions are in [`questions-answered.md`](questions-answered.md).
 
 Companion documents under `docs/multimodel/`:
 - [`spec-review.md`](spec-review.md) — Phase 1: what each spec contributes,

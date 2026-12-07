@@ -1,9 +1,6 @@
-# Multi-model roadmap — proposal
+# Multi-model roadmap
 
-**Status: Proposed.** Phase 4 continuation. This is the incremental
-milestone plan that the user approves (or rewrites) before any code
-lands. The existing [`docs/roadmap.md`](../roadmap.md) remains the live
-roadmap for the log-only broker.
+**Status: Accepted 2026-12-06 — M1–M4 shipped, M5+ open.** Queue (M1), pub/sub (M2), QoS + sessions (M3), and the MQTT 5.0 wire adapter (M4) have all landed on `main`. M5–M8 remain the current plan. [`docs/roadmap.md`](../roadmap.md) is the top-level roadmap across every capability wave; this file is the multi-model-specific milestone breakdown.
 
 Design principles:
 
