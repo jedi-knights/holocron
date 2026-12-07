@@ -9,7 +9,7 @@ Companion documents under `docs/multimodel/`:
   conformance + crash + simulation + benchmark.
 - [`roadmap.md`](roadmap.md) — incremental milestones, each shippable as a
   developer tool.
-- [`decisions/`](decisions/) — ADRs, each marked **Proposed**.
+- [`decisions/`](decisions/) — ADRs, all **Accepted 2026-12-06**.
 
 ---
 
