@@ -197,3 +197,23 @@ Member "m1" deregisters cleanly from group "analytics". Response is a bare Statu
 00000010  02 6d 31                                          |.m1|
 ```
 
+## ListTopicsRequest
+
+Admin lists every topic the broker knows about. The request body is empty.
+
+```
+
+```
+
+## ListTopicsResponse
+
+Two topics: "events" (4 partitions, 7d retention, 128 MiB segments, owned by tenant "team-a") and "audit" (1 partition, 30d retention, 64 MiB segments, unowned/operator-visible).
+
+```
+00000000  00 00 00 02 00 00 00 06  65 76 65 6e 74 73 00 00  |........events..|
+00000010  00 04 00 00 00 00 24 0c  84 00 00 00 00 00 08 00  |......$.........|
+00000020  00 00 00 00 00 06 74 65  61 6d 2d 61 00 00 00 05  |......team-a....|
+00000030  61 75 64 69 74 00 00 00  01 00 00 00 00 9a 7e c8  |audit.........~.|
+00000040  00 00 00 00 00 04 00 00  00 00 00 00 00           |.............|
+```
+
