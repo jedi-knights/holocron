@@ -14,7 +14,7 @@ If you are evaluating Holocron for a non-Go project, this is the page to read.
 
 ## What's coming
 
-See [`roadmap.md`](roadmap.md) for the full set of waves. Additional language SDKs (Java, Rust, Ruby, etc.) are demand-driven and not currently scheduled — the [`sdk-strategy.md`](sdk-strategy.md) proposal recommends a Rust client core with per-language bindings (the `librdkafka` model) so parity scales without N hand-written clients, but the Python / TypeScript / .NET SDKs have shipped hand-written against the wire v1 contract.
+See [`roadmap.md`](roadmap.md) for the full set of waves. Additional language SDKs (Java, Rust, Ruby, etc.) are demand-driven and not currently scheduled — the Python, TypeScript, and .NET SDKs all shipped hand-written against the wire v1 contract, and that is the current default path for any further language.
 
 ## Today's options for not-yet-shipped languages
 
