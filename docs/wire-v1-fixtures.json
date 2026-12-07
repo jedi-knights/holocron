@@ -159,6 +159,17 @@
         "Count": 3
       },
       "hex": "000000000000006400000003"
+    },
+    {
+      "name": "CommitRequest",
+      "about": "Consumer group \"analytics\" commits offset 500 for topic \"events\", partition 2. Response is a bare Status byte via the frame layer.",
+      "struct": {
+        "Group": "analytics",
+        "Offset": 500,
+        "Partition": 2,
+        "Topic": "events"
+      },
+      "hex": "00000009616e616c7974696373000000066576656e74730000000200000000000001f4"
     }
   ]
 }

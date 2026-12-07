@@ -152,6 +152,12 @@ func roundTripForType(name string, raw []byte) ([]byte, error) {
 			return nil, err
 		}
 		return v.Encode(), nil
+	case "CommitRequest":
+		v, err := DecodeCommitRequest(raw)
+		if err != nil {
+			return nil, err
+		}
+		return v.Encode(), nil
 	}
 	return nil, &unknownFixtureError{name: name}
 }

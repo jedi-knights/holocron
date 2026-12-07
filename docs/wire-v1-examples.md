@@ -128,3 +128,13 @@ Broker acknowledges a 3-record batch starting at offset 100.
 00000000  00 00 00 00 00 00 00 64  00 00 00 03              |.......d....|
 ```
 
+## CommitRequest
+
+Consumer group "analytics" commits offset 500 for topic "events", partition 2. Response is a bare Status byte via the frame layer.
+
+```
+00000000  00 00 00 09 61 6e 61 6c  79 74 69 63 73 00 00 00  |....analytics...|
+00000010  06 65 76 65 6e 74 73 00  00 00 02 00 00 00 00 00  |.events.........|
+00000020  00 01 f4                                          |...|
+```
+
