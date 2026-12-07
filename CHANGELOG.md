@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.106.0 (2026-12-07)
+
+### Features
+
+- **holocrond:** --metrics-listen flag exposes /metrics on standalone daemons (f79bf2c)
+
 ## 0.105.0 (2026-12-07)
 
 ### Features
