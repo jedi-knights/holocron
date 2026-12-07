@@ -42,7 +42,7 @@ NATS JetStream is the alternative Holocron is positioned against most directly. 
 | MQTT 5.0 wire adapter | Yes | Yes (QoS 0/1/2, retained, shared subs, Will + delay, properties, `$SYS/broker/*`) | Parity |
 | Leaf nodes (edge / IoT connectivity) | Yes | No | **Gap** |
 | Cross-region / super-cluster geo-replication | Yes | No | **Gap** |
-| SDKs beyond Go | Many (TS, Python, Rust, Java, .NET, …) | Go + Python ([`holocron-python`](https://github.com/jedi-knights/holocron-python)) | **Partial — TS next** |
+| SDKs beyond Go | Many (TS, Python, Rust, Java, .NET, …) | Go + Python ([`holocron-python`](https://github.com/jedi-knights/holocron-python)) + TypeScript ([`holocron-typescript`](https://github.com/jedi-knights/holocron-typescript)) + .NET ([`holocron-dotnet`](https://github.com/jedi-knights/holocron-dotnet)) | **Partial — Java / Rust gap** |
 
 The gaps drive the [Roadmap](roadmap.md). The wins drive the positioning.
 

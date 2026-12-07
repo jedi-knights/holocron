@@ -1,9 +1,11 @@
 # Holocron wire protocol — v1
 
 This is the contract between a Holocron broker and any client that
-speaks the wire (the Go SDK in `sdk/net`, the planned
-[holocron-python](https://github.com/jedi-knights/holocron-python)
-client, the planned TypeScript client, and anything else).
+speaks the wire — the in-tree Go SDK in `sdk/net`, the sibling
+[holocron-python](https://github.com/jedi-knights/holocron-python),
+[holocron-typescript](https://github.com/jedi-knights/holocron-typescript),
+and [holocron-dotnet](https://github.com/jedi-knights/holocron-dotnet)
+SDKs, and anything else.
 
 > **v1 freezes the shape below.** Later work may add trailing fields
 > to any request/response and add new opcodes/status codes from the

@@ -68,9 +68,12 @@ What's shipped today:
 - Stream-processing DSL with stateful operators, windows, joins
 - `holocronctl` operator CLI with full inspection + management surface, `--json` everywhere
 - MQTT 5.0 wire adapter (`holocrond --mqtt-listen :1883`): QoS 0/1/2, retained messages, shared subscriptions, session takeover, Will messages (with delay), topic alias, property pass-through, `$SYS/broker/*` observability per Section 4.7.2, TLS, `UserName`/`Password` auth via `--mqtt-credentials-file` — compliant client libraries (Paho, mosquitto's clients, HiveMQ) connect without translation. See [docs/multimodel/roadmap.md](docs/multimodel/roadmap.md#milestone-4--mqtt-50-wire-adapter) for the slice-by-slice compliance surface.
-- Python SDK via the sibling [holocron-python](https://github.com/jedi-knights/holocron-python) repo
+- SDKs beyond Go — hand-written against the stable v1 wire protocol, same semantics as the in-tree Go SDK:
+  - [**holocron-python**](https://github.com/jedi-knights/holocron-python) — Python
+  - [**holocron-typescript**](https://github.com/jedi-knights/holocron-typescript) — TypeScript
+  - [**holocron-dotnet**](https://github.com/jedi-knights/holocron-dotnet) — .NET
 
-For what's coming next (TypeScript SDK, leaf nodes, geo-replication, per-partition Raft), see the [Roadmap](docs/roadmap.md).
+For what's coming next (leaf nodes, geo-replication, per-partition Raft), see the [Roadmap](docs/roadmap.md).
 
 ## Requirements
 
@@ -142,7 +145,7 @@ func main() {
 
 For producer + consumer connecting over the network, consumer groups, stream processing, TLS, and the bundled `examples/` walkthroughs, see [**Integrating Holocron in Go**](docs/integration-go.md).
 
-For non-Go projects: Python is supported via the sibling [**holocron-python**](https://github.com/jedi-knights/holocron-python) SDK, and MQTT 5.0 clients work out of the box. See [**Integrating from non-Go projects**](docs/integration-other-languages.md) for the full matrix and roadmap.
+For non-Go projects: Python, TypeScript, and .NET are supported via the sibling [**holocron-python**](https://github.com/jedi-knights/holocron-python), [**holocron-typescript**](https://github.com/jedi-knights/holocron-typescript), and [**holocron-dotnet**](https://github.com/jedi-knights/holocron-dotnet) SDKs, and MQTT 5.0 clients work out of the box. See [**Integrating from non-Go projects**](docs/integration-other-languages.md) for the full matrix and roadmap.
 
 ## Configuration
 
