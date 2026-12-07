@@ -6,7 +6,7 @@ For *why* this is the priority order, see [`comparison.md`](comparison.md).
 
 ## Shipped
 
-The eight foundational stages plus the sustaining era are complete. Per-stage design notes are in `stage-N.md`; the polish-era breakdown is in [`sustaining.md`](sustaining.md).
+The eight foundational stages plus the sustaining era are complete. Topic-specific design notes remain for [Connect](stage-6.md), [streams DSL](stage-8.md), and [fresh-follower catch-up](stage-9.md); the polish-era breakdown is in [`sustaining.md`](sustaining.md). Foundational-era rationale (stages 1–5, 7) lives in git history.
 
 - [x] **Stages 1–3 — In-memory pub/sub → persistent segmented log → network wire protocol.** Topics, partitions, fan-out, file-backed segments with sparse index, hand-rolled length-prefixed framing, full opcode coverage for produce / fetch / metadata / commit / create-topic.
 - [x] **Stage 4 — Consumer groups and rebalancing.** Range assignment, generation-based heartbeats, broker-durable offsets.

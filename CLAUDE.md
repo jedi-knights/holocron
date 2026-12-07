@@ -68,7 +68,7 @@ go run ./examples/inproc                      # Stage 1 demo (in-memory, single 
 | Project framing, install, usage | `README.md` |
 | Durable architectural rules + taxonomy coverage | `docs/architecture.md` |
 | Data model (record, topic, partition, offset, segment, index, retention) | `docs/data-model.md` |
-| Per-stage design notes (the *why* of each stage) | `docs/stage-N.md` |
+| Topic-specific design notes | `docs/stage-6.md` (Connect), `docs/stage-8.md` (Streams DSL), `docs/stage-9.md` (fresh-follower catch-up); earlier foundational stages live only in git history |
 | Active backlog | `TODO.md` (gitignored) |
 
 ## SDK coordination
