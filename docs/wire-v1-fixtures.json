@@ -277,6 +277,51 @@
       "hex": ""
     },
     {
+      "name": "DescribeGroupRequest",
+      "about": "Admin asks the manager for the full member/assignment detail of consumer group \"analytics\".",
+      "struct": {
+        "Group": "analytics"
+      },
+      "hex": "00000009616e616c7974696373"
+    },
+    {
+      "name": "DescribeGroupResponse",
+      "about": "Full per-member detail for consumer group \"analytics\" at generation 7. Two members own 3 partitions between them on topics \"events\" + \"audit\".",
+      "struct": {
+        "Generation": 7,
+        "Members": [
+          {
+            "MemberID": "m-1",
+            "Partitions": [
+              {
+                "Index": 0,
+                "Topic": "events"
+              },
+              {
+                "Index": 1,
+                "Topic": "events"
+              }
+            ]
+          },
+          {
+            "MemberID": "m-2",
+            "Partitions": [
+              {
+                "Index": 0,
+                "Topic": "audit"
+              }
+            ]
+          }
+        ],
+        "Name": "analytics",
+        "Topics": [
+          "events",
+          "audit"
+        ]
+      },
+      "hex": "00000009616e616c79746963730000000700000002000000066576656e747300000005617564697400000002000000036d2d3100000002000000066576656e747300000000000000066576656e747300000001000000036d2d320000000100000005617564697400000000"
+    },
+    {
       "name": "ListGroupsResponse",
       "about": "Two groups: \"analytics\" (gen 7, 3 members, subscribed to \"events\" + \"audit\") and \"backfill\" (gen 1, 1 member, subscribed to \"events\" only).",
       "struct": {

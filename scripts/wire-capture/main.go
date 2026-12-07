@@ -388,6 +388,58 @@ func buildExamples() []example {
 			fields: map[string]any{},
 		},
 		{
+			name:  "DescribeGroupRequest",
+			about: "Admin asks the manager for the full member/assignment detail of consumer group \"analytics\".",
+			bytes: proto.DescribeGroupRequest{Group: "analytics"}.Encode(),
+			fields: map[string]any{
+				"Group": "analytics",
+			},
+		},
+		{
+			name:  "DescribeGroupResponse",
+			about: "Full per-member detail for consumer group \"analytics\" at generation 7. Two members own 3 partitions between them on topics \"events\" + \"audit\".",
+			bytes: proto.DescribeGroupResponse{
+				Name:       "analytics",
+				Generation: 7,
+				Topics:     []string{"events", "audit"},
+				Members: []proto.MemberAssignment{
+					{
+						MemberID: "m-1",
+						Partitions: []proto.PartitionRef{
+							{Topic: "events", Index: 0},
+							{Topic: "events", Index: 1},
+						},
+					},
+					{
+						MemberID: "m-2",
+						Partitions: []proto.PartitionRef{
+							{Topic: "audit", Index: 0},
+						},
+					},
+				},
+			}.Encode(),
+			fields: map[string]any{
+				"Name":       "analytics",
+				"Generation": 7,
+				"Topics":     []any{"events", "audit"},
+				"Members": []any{
+					map[string]any{
+						"MemberID": "m-1",
+						"Partitions": []any{
+							map[string]any{"Topic": "events", "Index": 0},
+							map[string]any{"Topic": "events", "Index": 1},
+						},
+					},
+					map[string]any{
+						"MemberID": "m-2",
+						"Partitions": []any{
+							map[string]any{"Topic": "audit", "Index": 0},
+						},
+					},
+				},
+			},
+		},
+		{
 			name:  "ListGroupsResponse",
 			about: "Two groups: \"analytics\" (gen 7, 3 members, subscribed to \"events\" + \"audit\") and \"backfill\" (gen 1, 1 member, subscribed to \"events\" only).",
 			bytes: proto.ListGroupsResponse{

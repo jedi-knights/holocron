@@ -221,6 +221,28 @@ Admin lists every consumer group the manager knows about. Request body is empty.
 
 ```
 
+## DescribeGroupRequest
+
+Admin asks the manager for the full member/assignment detail of consumer group "analytics".
+
+```
+00000000  00 00 00 09 61 6e 61 6c  79 74 69 63 73           |....analytics|
+```
+
+## DescribeGroupResponse
+
+Full per-member detail for consumer group "analytics" at generation 7. Two members own 3 partitions between them on topics "events" + "audit".
+
+```
+00000000  00 00 00 09 61 6e 61 6c  79 74 69 63 73 00 00 00  |....analytics...|
+00000010  07 00 00 00 02 00 00 00  06 65 76 65 6e 74 73 00  |.........events.|
+00000020  00 00 05 61 75 64 69 74  00 00 00 02 00 00 00 03  |...audit........|
+00000030  6d 2d 31 00 00 00 02 00  00 00 06 65 76 65 6e 74  |m-1........event|
+00000040  73 00 00 00 00 00 00 00  06 65 76 65 6e 74 73 00  |s........events.|
+00000050  00 00 01 00 00 00 03 6d  2d 32 00 00 00 01 00 00  |.......m-2......|
+00000060  00 05 61 75 64 69 74 00  00 00 00                 |..audit....|
+```
+
 ## ListGroupsResponse
 
 Two groups: "analytics" (gen 7, 3 members, subscribed to "events" + "audit") and "backfill" (gen 1, 1 member, subscribed to "events" only).
