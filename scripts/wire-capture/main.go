@@ -436,6 +436,33 @@ func buildExamples() []example {
 			},
 		},
 		{
+			name:  "ListSegmentsRequest",
+			about: "Operator asks broker for the segment manifest of topic \"events\", partition 0. Used by mirroring / backup tools to enumerate segment files before pulling bytes via FetchSegmentChunk.",
+			bytes: proto.ListSegmentsRequest{Topic: "events", Partition: 0}.Encode(),
+			fields: map[string]any{
+				"Topic":     "events",
+				"Partition": 0,
+			},
+		},
+		{
+			name:  "ListSegmentsResponse",
+			about: "Three segments in ascending base-offset order; the highest-base is the broker's currently active segment (base=2000, 32 KiB written so far). Earlier two are sealed at 1 MiB apiece. Each entry is (base (i64), logSize (i64), idxSize (i64)).",
+			bytes: proto.ListSegmentsResponse{
+				Segments: []proto.SegmentInfo{
+					{Base: 0, LogSize: 1024 * 1024, IdxSize: 4096},
+					{Base: 1000, LogSize: 1024 * 1024, IdxSize: 4096},
+					{Base: 2000, LogSize: 32 * 1024, IdxSize: 512},
+				},
+			}.Encode(),
+			fields: map[string]any{
+				"Segments": []any{
+					map[string]any{"Base": 0, "LogSize": 1024 * 1024, "IdxSize": 4096},
+					map[string]any{"Base": 1000, "LogSize": 1024 * 1024, "IdxSize": 4096},
+					map[string]any{"Base": 2000, "LogSize": 32 * 1024, "IdxSize": 512},
+				},
+			},
+		},
+		{
 			name:  "AddVoterRequest",
 			about: "Operator asks the leader to admit node-4 at 10.0.0.4:9094 as a voter. Leader-only — followers respond StatusNotLeader. Response body is a bare Status byte via the frame layer.",
 			bytes: proto.AddVoterRequest{ID: "node-4", Addr: "10.0.0.4:9094"}.Encode(),

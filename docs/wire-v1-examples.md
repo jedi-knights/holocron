@@ -259,6 +259,26 @@ Admin drops consumer group "backfill" from the broker's registry. Response is a 
 00000000  00 00 00 08 62 61 63 6b  66 69 6c 6c              |....backfill|
 ```
 
+## ListSegmentsRequest
+
+Operator asks broker for the segment manifest of topic "events", partition 0. Used by mirroring / backup tools to enumerate segment files before pulling bytes via FetchSegmentChunk.
+
+```
+00000000  00 00 00 06 65 76 65 6e  74 73 00 00 00 00        |....events....|
+```
+
+## ListSegmentsResponse
+
+Three segments in ascending base-offset order; the highest-base is the broker's currently active segment (base=2000, 32 KiB written so far). Earlier two are sealed at 1 MiB apiece. Each entry is (base (i64), logSize (i64), idxSize (i64)).
+
+```
+00000000  00 00 00 03 00 00 00 00  00 00 00 00 00 00 00 00  |................|
+00000010  00 10 00 00 00 00 00 00  00 00 10 00 00 00 00 00  |................|
+00000020  00 00 03 e8 00 00 00 00  00 10 00 00 00 00 00 00  |................|
+00000030  00 00 10 00 00 00 00 00  00 00 07 d0 00 00 00 00  |................|
+00000040  00 00 80 00 00 00 00 00  00 00 02 00              |............|
+```
+
 ## AddVoterRequest
 
 Operator asks the leader to admit node-4 at 10.0.0.4:9094 as a voter. Leader-only — followers respond StatusNotLeader. Response body is a bare Status byte via the frame layer.
