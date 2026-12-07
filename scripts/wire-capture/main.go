@@ -367,6 +367,52 @@ func buildExamples() []example {
 				"MemberID": "m1",
 			},
 		},
+		{
+			name:   "ListTopicsRequest",
+			about:  "Admin lists every topic the broker knows about. The request body is empty.",
+			bytes:  proto.ListTopicsRequest{}.Encode(),
+			fields: map[string]any{},
+		},
+		{
+			name:  "ListTopicsResponse",
+			about: "Two topics: \"events\" (4 partitions, 7d retention, 128 MiB segments, owned by tenant \"team-a\") and \"audit\" (1 partition, 30d retention, 64 MiB segments, unowned/operator-visible).",
+			bytes: proto.ListTopicsResponse{
+				Topics: []proto.TopicConfig{
+					{
+						Name:           "events",
+						PartitionCount: 4,
+						RetentionMs:    7 * 24 * 60 * 60 * 1000,
+						SegmentBytes:   128 * 1024 * 1024,
+						Account:        "team-a",
+					},
+					{
+						Name:           "audit",
+						PartitionCount: 1,
+						RetentionMs:    30 * 24 * 60 * 60 * 1000,
+						SegmentBytes:   64 * 1024 * 1024,
+						Account:        "",
+					},
+				},
+			}.Encode(),
+			fields: map[string]any{
+				"Topics": []any{
+					map[string]any{
+						"Name":           "events",
+						"PartitionCount": 4,
+						"RetentionMs":    7 * 24 * 60 * 60 * 1000,
+						"SegmentBytes":   128 * 1024 * 1024,
+						"Account":        "team-a",
+					},
+					map[string]any{
+						"Name":           "audit",
+						"PartitionCount": 1,
+						"RetentionMs":    30 * 24 * 60 * 60 * 1000,
+						"SegmentBytes":   64 * 1024 * 1024,
+						"Account":        "",
+					},
+				},
+			},
+		},
 	}
 }
 

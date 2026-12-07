@@ -255,6 +255,35 @@
         "MemberID": "m1"
       },
       "hex": "00000009616e616c7974696373000000026d31"
+    },
+    {
+      "name": "ListTopicsRequest",
+      "about": "Admin lists every topic the broker knows about. The request body is empty.",
+      "struct": {},
+      "hex": ""
+    },
+    {
+      "name": "ListTopicsResponse",
+      "about": "Two topics: \"events\" (4 partitions, 7d retention, 128 MiB segments, owned by tenant \"team-a\") and \"audit\" (1 partition, 30d retention, 64 MiB segments, unowned/operator-visible).",
+      "struct": {
+        "Topics": [
+          {
+            "Account": "team-a",
+            "Name": "events",
+            "PartitionCount": 4,
+            "RetentionMs": 604800000,
+            "SegmentBytes": 134217728
+          },
+          {
+            "Account": "",
+            "Name": "audit",
+            "PartitionCount": 1,
+            "RetentionMs": 2592000000,
+            "SegmentBytes": 67108864
+          }
+        ]
+      },
+      "hex": "00000002000000066576656e74730000000400000000240c84000000000008000000000000067465616d2d6100000005617564697400000001000000009a7ec800000000000400000000000000"
     }
   ]
 }
