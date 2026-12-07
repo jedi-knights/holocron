@@ -204,6 +204,36 @@ func buildExamples() []example {
 			},
 		},
 		{
+			name:  "FetchResponse_LZ4",
+			about: "Two records on topic \"events\", codec=LZ4. The payload (count u32 + framed records) is LZ4-block compressed; the wire layout is [codec=1][uncompressedLen u32][compressed bytes]. Values are intentionally repetitive so the compressor emits LZ4 rather than falling back to codec=None.",
+			bytes: proto.FetchResponse{
+				Codec: proto.CodecLZ4,
+				Records: []proto.Record{
+					{Offset: 200, Timestamp: 1700000002000, Key: []byte("k1"), Value: []byte("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")},
+					{Offset: 201, Timestamp: 1700000003000, Key: []byte("k2"), Value: []byte("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")},
+				},
+			}.Encode(),
+			fields: map[string]any{
+				"Codec": int(proto.CodecLZ4),
+				"Records": []any{
+					map[string]any{
+						"Offset":     200,
+						"Timestamp":  1700000002000,
+						"Key_b64":    base64.StdEncoding.EncodeToString([]byte("k1")),
+						"Value_b64":  base64.StdEncoding.EncodeToString([]byte("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")),
+						"HeaderKeys": []any{},
+					},
+					map[string]any{
+						"Offset":     201,
+						"Timestamp":  1700000003000,
+						"Key_b64":    base64.StdEncoding.EncodeToString([]byte("k2")),
+						"Value_b64":  base64.StdEncoding.EncodeToString([]byte("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")),
+						"HeaderKeys": []any{},
+					},
+				},
+			},
+		},
+		{
 			name:  "ProduceBatchRequest",
 			about: "Append three inline records to topic \"events\", partition 0, codec=None. Records are inline (no framing / no CRC) — the CRC framing only applies on the Fetch response side.",
 			bytes: proto.ProduceBatchRequest{

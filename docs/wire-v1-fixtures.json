@@ -119,6 +119,30 @@
       "hex": "00000000020000002000000000000000640000018bcfe56800000000026b310000000276310000000009c4d2290000002000000000000000650000018bcfe56be8000000026b32000000027632000000002c475716"
     },
     {
+      "name": "FetchResponse_LZ4",
+      "about": "Two records on topic \"events\", codec=LZ4. The payload (count u32 + framed records) is LZ4-block compressed; the wire layout is [codec=1][uncompressedLen u32][compressed bytes]. Values are intentionally repetitive so the compressor emits LZ4 rather than falling back to codec=None.",
+      "struct": {
+        "Codec": 1,
+        "Records": [
+          {
+            "HeaderKeys": [],
+            "Key_b64": "azE=",
+            "Offset": 200,
+            "Timestamp": 1700000002000,
+            "Value_b64": "YWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWE="
+          },
+          {
+            "HeaderKeys": [],
+            "Key_b64": "azI=",
+            "Offset": 201,
+            "Timestamp": 1700000003000,
+            "Value_b64": "YWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWE="
+          }
+        ]
+      },
+      "hex": "0100000090f009000000020000003e00000000000000c80000018bcfe56fd018008f6b3100000020616102000b87000000001f690469460012c946002073b85e002f6b32460009000200c0616161610000000076383b2d"
+    },
+    {
       "name": "ProduceBatchRequest",
       "about": "Append three inline records to topic \"events\", partition 0, codec=None. Records are inline (no framing / no CRC) — the CRC framing only applies on the Fetch response side.",
       "struct": {
