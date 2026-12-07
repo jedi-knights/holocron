@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.108.0 (2026-12-07)
+
+### Features
+
+- **metrics:** per-reason produce/fetch error counters + alerts (60921f9)
+
 ## 0.107.0 (2026-12-07)
 
 ### Features
