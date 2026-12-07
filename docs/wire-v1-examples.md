@@ -221,6 +221,27 @@ Admin lists every consumer group the manager knows about. Request body is empty.
 
 ```
 
+## ListGroupOffsetsRequest
+
+Admin asks the manager for group "analytics"'s committed cursor on every (topic, partition) it has touched.
+
+```
+00000000  00 00 00 09 61 6e 61 6c  79 74 69 63 73           |....analytics|
+```
+
+## ListGroupOffsetsResponse
+
+Group "analytics" cursors on 3 (topic, partition) pairs. events/0 is caught up (committed=HighWater=1000). events/1 has lag=50. audit/0 is assigned but never committed (Committed=NoOffset=-1).
+
+```
+00000000  00 00 00 03 00 00 00 06  65 76 65 6e 74 73 00 00  |........events..|
+00000010  00 00 00 00 00 00 00 00  03 e8 00 00 00 00 00 00  |................|
+00000020  03 e8 00 00 00 06 65 76  65 6e 74 73 00 00 00 01  |......events....|
+00000030  00 00 00 00 00 00 03 b6  00 00 00 00 00 00 03 e8  |................|
+00000040  00 00 00 05 61 75 64 69  74 00 00 00 00 ff ff ff  |....audit.......|
+00000050  ff ff ff ff ff 00 00 00  00 00 00 00 2a           |............*|
+```
+
 ## DeleteGroupRequest
 
 Admin drops consumer group "backfill" from the broker's registry. Response is a bare Status byte via the frame layer.

@@ -277,6 +277,41 @@
       "hex": ""
     },
     {
+      "name": "ListGroupOffsetsRequest",
+      "about": "Admin asks the manager for group \"analytics\"'s committed cursor on every (topic, partition) it has touched.",
+      "struct": {
+        "Group": "analytics"
+      },
+      "hex": "00000009616e616c7974696373"
+    },
+    {
+      "name": "ListGroupOffsetsResponse",
+      "about": "Group \"analytics\" cursors on 3 (topic, partition) pairs. events/0 is caught up (committed=HighWater=1000). events/1 has lag=50. audit/0 is assigned but never committed (Committed=NoOffset=-1).",
+      "struct": {
+        "Entries": [
+          {
+            "Committed": 1000,
+            "HighWater": 1000,
+            "Partition": 0,
+            "Topic": "events"
+          },
+          {
+            "Committed": 950,
+            "HighWater": 1000,
+            "Partition": 1,
+            "Topic": "events"
+          },
+          {
+            "Committed": -1,
+            "HighWater": 42,
+            "Partition": 0,
+            "Topic": "audit"
+          }
+        ]
+      },
+      "hex": "00000003000000066576656e74730000000000000000000003e800000000000003e8000000066576656e74730000000100000000000003b600000000000003e800000005617564697400000000ffffffffffffffff000000000000002a"
+    },
+    {
       "name": "DeleteGroupRequest",
       "about": "Admin drops consumer group \"backfill\" from the broker's registry. Response is a bare Status byte via the frame layer.",
       "struct": {

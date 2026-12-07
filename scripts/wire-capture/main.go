@@ -388,6 +388,32 @@ func buildExamples() []example {
 			fields: map[string]any{},
 		},
 		{
+			name:  "ListGroupOffsetsRequest",
+			about: "Admin asks the manager for group \"analytics\"'s committed cursor on every (topic, partition) it has touched.",
+			bytes: proto.ListGroupOffsetsRequest{Group: "analytics"}.Encode(),
+			fields: map[string]any{
+				"Group": "analytics",
+			},
+		},
+		{
+			name:  "ListGroupOffsetsResponse",
+			about: "Group \"analytics\" cursors on 3 (topic, partition) pairs. events/0 is caught up (committed=HighWater=1000). events/1 has lag=50. audit/0 is assigned but never committed (Committed=NoOffset=-1).",
+			bytes: proto.ListGroupOffsetsResponse{
+				Entries: []proto.GroupOffsetEntry{
+					{Topic: "events", Partition: 0, Committed: 1000, HighWater: 1000},
+					{Topic: "events", Partition: 1, Committed: 950, HighWater: 1000},
+					{Topic: "audit", Partition: 0, Committed: -1, HighWater: 42},
+				},
+			}.Encode(),
+			fields: map[string]any{
+				"Entries": []any{
+					map[string]any{"Topic": "events", "Partition": 0, "Committed": 1000, "HighWater": 1000},
+					map[string]any{"Topic": "events", "Partition": 1, "Committed": 950, "HighWater": 1000},
+					map[string]any{"Topic": "audit", "Partition": 0, "Committed": -1, "HighWater": 42},
+				},
+			},
+		},
+		{
 			name:  "DeleteGroupRequest",
 			about: "Admin drops consumer group \"backfill\" from the broker's registry. Response is a bare Status byte via the frame layer.",
 			bytes: proto.DeleteGroupRequest{Group: "backfill"}.Encode(),
