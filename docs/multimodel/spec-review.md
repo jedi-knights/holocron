@@ -1,6 +1,6 @@
 # Spec review — multi-model broker
 
-Phase 1 of the multi-model design task. The question this document answers:
+**Status: Accepted 2026-12-06 — reference material for the shipped M1–M4 surface.** This was the spec-research phase of the original design task; the adoption decisions it fed are now **Accepted** in [`decisions/`](decisions/), and the queue + pub/sub + MQTT surfaces that drew from it have shipped. Kept as reference for the specs each decision was weighed against. The question this document answers:
 *for each design concern a broker has to solve, what does each spec say,
 which semantics are worth adopting in Holocron's multi-model expansion,
 and which are worth avoiding?*

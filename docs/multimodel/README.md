@@ -1,9 +1,6 @@
-# Multi-model broker — design proposal
+# Multi-model broker — design record
 
-**Status: Proposed. Awaiting user approval.** Produced in response to
-the spec-review-and-architecture task. **No production code lands until
-the user approves the architecture** (per the original task's ground
-rules).
+**Status: Accepted 2026-12-06.** The 12 ADRs under [`decisions/`](decisions/) are all **Accepted**, and milestones **M1 (queue), M2 (pub/sub), M3 (QoS / sessions), and M4 (MQTT 5.0 wire adapter)** have shipped. **M5+ remain open** on [`roadmap.md`](roadmap.md). This directory is now the design record for the shipped multi-model surface, not an approval-gated proposal.
 
 The question this package answers:
 
@@ -14,9 +11,7 @@ The question this package answers:
 > semantics per model, and what is the smallest-useful-slice path to
 > ship it?*
 
-This directory is self-contained. It does not modify the existing
-log-only operating contracts in [`docs/architecture.md`](../architecture.md)
-or [`docs/roadmap.md`](../roadmap.md).
+The log-only operating contracts in [`docs/architecture.md`](../architecture.md) and [`docs/roadmap.md`](../roadmap.md) are still authoritative for the log tier; this directory documents the queue and pub/sub tiers that were layered on top.
 
 ## Read in this order
 
@@ -32,7 +27,7 @@ or [`docs/roadmap.md`](../roadmap.md).
 4. **[`roadmap.md`](roadmap.md)** — eight milestones from
    "architecture approval" through "replicated queue/pubsub",
    each shippable as a developer tool.
-5. **[`decisions/`](decisions/)** — twelve ADRs, each marked **Proposed**:
+5. **[`decisions/`](decisions/)** — twelve ADRs, all **Accepted 2026-12-06**:
 
    | ADR | Decision |
    |---|---|
@@ -63,14 +58,9 @@ an overlay on the existing log**. It validates the tiered bet without
 introducing a second engine, and lands something a developer could use
 to replace a local RabbitMQ in CI.
 
-## Next action
+## What's shipped vs. open
 
-User reviews these documents and either:
+- **Shipped:** M1 (queue overlay on log), M2 (pub/sub subject router + wildcards + wire v12 opcodes), M3 (session primitive + QoS 1 + retained + credit flow + persistence), M4 (MQTT 5.0 wire adapter, WebSocket, Paho conformance gate).
+- **Open:** M5 (STOMP 1.2 + HTTP data plane), M6 (fault-injection + inspector TUI + developer-mode polish), M7 (OTel + CloudEvents + AsyncAPI), M8 (queue + pubsub clustering). See [`roadmap.md`](roadmap.md) for scope per milestone.
 
-1. Approves the architecture + answers the 8 questions in
-   [`architecture.md`](architecture.md#questions-for-the-user-block-before-implementation),
-   at which point the ADRs flip from **Proposed** to **Accepted** and
-   Milestone 1 implementation begins, **or**
-2. Requests revisions, naming specifically which parts to rework.
-
-No implementation code lands before that decision.
+Design answers for the eight questions that gated approval are recorded in [`questions-answered.md`](questions-answered.md).
