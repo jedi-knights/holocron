@@ -196,7 +196,7 @@ Background, design, integration, and operations docs all live in [`docs/`](docs/
 - [**Data model**](docs/data-model.md) — records, segments, indexes, retention
 - [**Roadmap**](docs/roadmap.md) — what's coming next
 
-Per-stage design notes for the foundational work live in [`docs/stage-N.md`](docs/) and [`docs/sustaining.md`](docs/sustaining.md).
+Topic-specific design notes live in [`docs/stage-6.md`](docs/stage-6.md) (Connect framework), [`docs/stage-8.md`](docs/stage-8.md) (streams DSL), [`docs/stage-9.md`](docs/stage-9.md) (fresh-follower record catch-up), and [`docs/sustaining.md`](docs/sustaining.md) (the post-foundation polish era).
 
 ## Contributing
 
