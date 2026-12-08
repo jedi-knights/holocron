@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.112.0 (2026-12-08)
+
+### Features
+
+- **jepsen:** follower-crash nemesis (5614fd2)
+
 ## 0.111.0 (2026-12-08)
 
 ### Features
