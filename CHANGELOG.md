@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.129.0 (2026-12-08)
+
+### Features
+
+- **proto:** optional clientID on HandshakeRequest (871f360)
+
 ## 0.128.0 (2026-12-08)
 
 ### Features
