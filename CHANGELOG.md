@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.113.0 (2026-12-08)
+
+### Features
+
+- **jepsen:** minority-partition nemesis (a9ad7a1)
+
 ## 0.112.0 (2026-12-08)
 
 ### Features
