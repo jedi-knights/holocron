@@ -195,6 +195,82 @@ curl -N http://broker:9093/events
 
 Back-pressure: a slow subscriber drops events rather than stalling the publisher. The 15-second keepalive comment line catches silent drops on idle connections.
 
+### Inspection API
+
+A read-only JSON API over HTTP, served on its own listener, under
+`/api/v1`. It answers the questions `/metrics` cannot: which topics
+exist and where their watermarks are, what a partition's recent
+messages actually contain, which consumer groups are behind and by how
+much, and which clients are connected right now.
+
+> **Status:** the Go surface (`embed.ListenAdmin`) ships today. The
+> `holocrond --admin-listen` flag lands in a follow-up change; until
+> then the API is reachable only from an embedded broker.
+
+```go
+addr, err := b.ListenAdmin("127.0.0.1:9094",
+    embed.WithAdminAuthVerifier(auth.NewEd25519Verifier(pub)),
+)
+```
+
+| Route | Returns |
+|---|---|
+| `GET /api/v1/health` | `status`, `node_id`, `is_leader`, `wire_version`, `capabilities` |
+| `GET /api/v1/overview` | topic + partition counts, open connections, event-bus health |
+| `GET /api/v1/topics` | every visible topic with retention, segment size, compaction |
+| `GET /api/v1/topics/{topic}` | the above plus per-partition high water |
+| `GET /api/v1/topics/{topic}/partitions/{p}/records` | a page of records (`?from=`, `?limit=`) |
+| `GET /api/v1/groups` | consumer groups with generation and member count |
+| `GET /api/v1/groups/{group}` | member assignments plus committed offsets and lag |
+| `GET /api/v1/lag` | one lag sample per (group, topic, partition) |
+| `GET /api/v1/clients` | connected wire clients, their identity and request counters |
+
+**Why a separate port from `/metrics`.** The records route returns
+message payloads. Port 9093 is by convention an unauthenticated scrape
+endpoint that operators have already firewalled open; serving a
+payload-reading surface there would hand every existing deployment an
+exfiltration path without any config change on their side. The two
+listeners never share a mux.
+
+**Authorization.** With `WithAdminAuthVerifier` set, every request needs
+`Authorization: Bearer <jwt>` and is gated on the `admin` scope.
+Per-topic routes pass the topic as the authorization resource, so a
+token scoped `admin:orders` reaches `orders` and is refused on every
+other topic. Issue one with `holocronctl auth issue --scope 'admin:*'` (see
+[Authorization](authorization.md) for the full command and the scope grammar).
+
+Without a verifier the API is unauthenticated and every account is
+visible — acceptable only on a loopback bind or a closed network.
+
+**Known gap:** one `admin` scope gates both topology and message
+payloads. A separable `read:records` would be better, since payload
+access is strictly more sensitive than topology, but it needs a
+scope-grammar change and therefore SDK coordination. Scope tokens to
+specific topics in the meantime.
+
+**Multi-tenancy.** Topics and clients are filtered by the caller's
+account. An operator token (no account claim) sees everything; a tenant
+token sees only its own account, and a request for another account's
+topic answers `404`, not `403` — the status code must not become a
+cross-account existence oracle.
+
+**Paging.** `?limit=` defaults to 50 and clamps to 1000. The effective
+value is echoed back in the response so a client can tell its request
+was capped. There is no `earliest` offset field: the broker tracks no
+low watermark, so infer the retained floor from the offset of the first
+record a `from=0` read actually returns.
+
+**Clustered brokers.** `/clients` and `/overview` describe the node you
+asked, not the cluster. Target the leader (`b.LeaderAddr()`) or
+aggregate deliberately. MQTT and MQTT-WebSocket connections terminate in
+a different listener and do not appear in `/clients`.
+
+```bash
+curl -fsS -H "Authorization: Bearer $TOKEN" http://broker:9094/api/v1/topics
+curl -fsS -H "Authorization: Bearer $TOKEN" \
+  'http://broker:9094/api/v1/topics/orders/partitions/0/records?limit=10'
+```
+
 A ready-to-import [**Grafana dashboard**](grafana/holocron-overview.json) covers throughput rates, request rates, average records per RPC (batching indicator), and cumulative totals. Import instructions are in [`docs/grafana/README.md`](grafana/README.md).
 
 The SDK's `Producer.Stats()` and `Consumer.Stats()` return point-in-time snapshots of in-flight batches, lag, and per-partition state — see the SDK reference in [`integration-go.md`](integration-go.md).
