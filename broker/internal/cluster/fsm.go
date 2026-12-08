@@ -148,6 +148,7 @@ func (f *FSM) applyUpdateTopicConfig(body []byte) any {
 		Topic:        cmd.Name,
 		RetentionMs:  cmd.RetentionMs,
 		SegmentBytes: cmd.SegmentBytes,
+		Account:      f.topicAccount(cmd.Name),
 	})
 	return nil
 }
@@ -158,6 +159,10 @@ func (f *FSM) applyDeleteTopic(body []byte) any {
 		f.recordApplyError(metrics.ErrReasonValidation)
 		return err
 	}
+	// Read the account before deleting: afterwards the registry entry
+	// is gone and the owner cannot be recovered, so an account-scoped
+	// subscriber would never see the deletion.
+	account := f.topicAccount(cmd.Name)
 	// Idempotent: if the topic is already gone (e.g. snapshot
 	// restored a state that already lacks it), the registry returns
 	// ErrTopicNotFound and we treat it as success.
@@ -166,7 +171,7 @@ func (f *FSM) applyDeleteTopic(body []byte) any {
 		f.recordApplyError(metrics.ErrReasonStorage)
 		return err
 	}
-	f.loadEvents().Publish(events.Event{Kind: events.KindTopicDeleted, Topic: cmd.Name})
+	f.loadEvents().Publish(events.Event{Kind: events.KindTopicDeleted, Topic: cmd.Name, Account: account})
 	return nil
 }
 
@@ -297,3 +302,14 @@ func (s *fsmSnapshot) Persist(sink raft.SnapshotSink) error {
 }
 
 func (s *fsmSnapshot) Release() {}
+
+// topicAccount returns the account owning name, or "" when the topic
+// is unknown. Lifecycle events carry it so account-scoped subscribers
+// can filter them.
+func (f *FSM) topicAccount(name string) string {
+	cfg, err := f.registry.Get(name)
+	if err != nil {
+		return ""
+	}
+	return cfg.Account
+}

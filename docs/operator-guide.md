@@ -176,10 +176,14 @@ The daemon exposes the endpoint when `--metrics-listen <addr>` (or `HOLOCRON_MET
 
 The same HTTP listener serves `GET /events` — a Server-Sent Events stream of broker lifecycle and activity events. Each event is a JSON payload inside an SSE `data:` line. Kinds:
 
-- `topic.created` — new topic (payload includes `partitions`, `retention_ms`, `segment_bytes`, `account`)
+- `topic.created` — new topic (payload includes `partitions`, `retention_ms`, `segment_bytes`)
 - `topic.updated` — retention or segment-size change
 - `topic.deleted` — topic removed
 - `topic.activity` — per-topic produce/consume rollup emitted every 1 s (default). Payload: `records_produced`, `records_consumed`, `bytes_produced`, `bytes_consumed`, `window_ms`. Topics with zero activity in a window emit nothing.
+
+Every kind carries the owning `account` when the topic has one. That field
+is what the inspection API's account-scoped stream filters on — see
+[Inspection API](#inspection-api).
 
 On a clustered broker every node emits its own stream when the FSM applies the change, so you can subscribe to any node and see the state move.
 
@@ -195,6 +199,14 @@ curl -N http://broker:9093/events
 ```
 
 Back-pressure: a slow subscriber drops events rather than stalling the publisher. The 15-second keepalive comment line catches silent drops on idle connections.
+
+**This stream is unfiltered, by design.** The metrics listener has no
+authentication boundary — there is no caller identity to scope to — and it
+already exposes per-topic data through the consumer-lag gauge on
+`/metrics`. Filtering here would break `holocronctl watch` without closing
+anything. Treat `:9093` as an operator-only port and firewall it
+accordingly. For a stream a tenant may safely reach, use the
+account-scoped `/api/v1/events` on the inspection API.
 
 ### Inspection API
 
@@ -256,6 +268,7 @@ is not worth issuing a token for. Bind it to `127.0.0.1` when you do.
 | `GET /api/v1/groups/{group}` | member assignments plus committed offsets and lag |
 | `GET /api/v1/lag` | one lag sample per (group, topic, partition) |
 | `GET /api/v1/clients` | connected wire clients, their identity and request counters |
+| `GET /api/v1/events` | live SSE stream, scoped to the caller's account |
 
 **Why a separate port from `/metrics`.** The records route returns
 message payloads. Port 9093 is by convention an unauthenticated scrape
@@ -293,6 +306,23 @@ value is echoed back in the response so a client can tell its request
 was capped. There is no `earliest` offset field: the broker tracks no
 low watermark, so infer the retained floor from the offset of the first
 record a `from=0` read actually returns.
+
+**Live event stream.** `GET /api/v1/events` serves the same Server-Sent
+Events feed as the metrics port, filtered to what the caller may see: an
+operator token gets every account, a tenant token gets only its own. The
+filter is applied after the event is received from the bus, never inside
+the publish path — a per-subscriber predicate evaluated while publishing
+would put that work on the broker's hot path.
+
+It is advertised as the `events` capability on `/health`, and the route is
+absent when the broker has no event bus, so a client can hide its
+live-updates feature rather than retry a route that will never exist.
+
+**The stream is a refresh hint, not a data feed.** The bus drops events
+for any subscriber that falls behind, with no sequence numbers and no
+`Last-Event-ID` replay — a dropped event is undetectable. Use an event to
+decide *what to re-read*, never as the source of truth for state. Watch
+`events_dropped` on `/overview` to see whether it is happening.
 
 **Clustered brokers.** `/clients` and `/overview` describe the node you
 asked, not the cluster. Target the leader (`b.LeaderAddr()`) or

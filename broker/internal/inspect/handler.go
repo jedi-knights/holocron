@@ -60,6 +60,23 @@ func WithAuthorizer(a auth.Authorizer) Option {
 	return func(h *handler) { h.authorizer = a }
 }
 
+// WithEventStream registers GET /api/v1/events, served by fn behind
+// the same authentication and authorization gate as every other route.
+//
+// The handler lives outside this package because the SSE mechanics
+// (subscription lifecycle, keepalives, flushing) belong with the event
+// bus, but routing it here means there is exactly one auth gate on the
+// API — a second one would be a second thing to get wrong. fn receives
+// the authenticated Principal and is responsible for scoping the
+// stream to that caller's account.
+//
+// When unset, /api/v1/events is absent and /health does not advertise
+// the "events" capability, so a client hides the live-updates feature
+// rather than retrying a route that will never exist.
+func WithEventStream(fn func(http.ResponseWriter, *http.Request, auth.Principal)) Option {
+	return func(h *handler) { h.eventStream = principalFunc(fn) }
+}
+
 // WithLogger installs the logger used for request-level failures.
 // Internal error detail is logged here and never put in a response
 // body. Defaults to slog.Default().
@@ -75,6 +92,9 @@ type handler struct {
 	verifier   auth.TokenVerifier
 	authorizer auth.Authorizer
 	log        *slog.Logger
+	// eventStream, when non-nil, serves GET /api/v1/events. Nil keeps
+	// the route unregistered rather than answering it with an error.
+	eventStream principalFunc
 }
 
 // NewHandler returns the read-only inspection API rooted at /api/v1.
@@ -103,6 +123,9 @@ func NewHandler(src Source, opts ...Option) http.Handler {
 	mux.HandleFunc("GET "+apiPrefix+"/groups/{group}", h.guard(h.groupDetail))
 	mux.HandleFunc("GET "+apiPrefix+"/lag", h.guard(h.lag))
 	mux.HandleFunc("GET "+apiPrefix+"/clients", h.guard(h.clients))
+	if h.eventStream != nil {
+		mux.HandleFunc("GET "+apiPrefix+"/events", h.guard(h.eventStream))
+	}
 	return securityHeaders(mux)
 }
 
@@ -200,6 +223,9 @@ func (h *handler) health(w http.ResponseWriter, _ *http.Request, _ auth.Principa
 	// table.
 	if h.src.WireListener() {
 		caps = append(caps, CapabilityClients)
+	}
+	if h.eventStream != nil {
+		caps = append(caps, CapabilityEvents)
 	}
 	h.writeJSON(w, Health{
 		Status:       "ok",
