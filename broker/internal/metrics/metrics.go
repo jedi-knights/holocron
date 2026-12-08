@@ -148,6 +148,19 @@ type Registry struct {
 	BytesProduced   atomic.Int64
 	BytesFetched    atomic.Int64
 
+	// inFlightRequests is the current count of dispatched RPC
+	// handlers that have not yet produced their response frame.
+	// Exposes the multiplexing surface: one connection carrying N
+	// in-flight calls produces N here, regardless of how many TCP
+	// conns are open. Fluctuates at request granularity so a
+	// Prometheus gauge is the right shape.
+	inFlightRequests atomic.Int64
+
+	// openConnections is the current count of accepted-but-not-yet-
+	// closed wire TCP connections. Pair with inFlightRequests to
+	// see whether N clients each hold 1 call, or 1 client holds N.
+	openConnections atomic.Int64
+
 	produceErrors  errorCounters
 	fetchErrors    errorCounters
 	fsmApplyErrors errorCounters
@@ -237,6 +250,29 @@ func (r *Registry) FetchErrorCount(reason ErrorReason) int64 {
 	return r.fetchErrors.load(reason)
 }
 
+// IncInFlightRequests records one request entering dispatch. Pair
+// with DecInFlightRequests via defer so the counter balances on
+// every return path.
+func (r *Registry) IncInFlightRequests() { r.inFlightRequests.Add(1) }
+
+// DecInFlightRequests records one request leaving dispatch.
+func (r *Registry) DecInFlightRequests() { r.inFlightRequests.Add(-1) }
+
+// InFlightRequests returns the current in-flight count. Primary
+// surface is the Prometheus exposition; this accessor is for tests.
+func (r *Registry) InFlightRequests() int64 { return r.inFlightRequests.Load() }
+
+// IncOpenConnections records one accepted wire conn. Pair with
+// DecOpenConnections via defer.
+func (r *Registry) IncOpenConnections() { r.openConnections.Add(1) }
+
+// DecOpenConnections records one closed wire conn.
+func (r *Registry) DecOpenConnections() { r.openConnections.Add(-1) }
+
+// OpenConnections returns the current open-conn count. Primary
+// surface is the Prometheus exposition; this accessor is for tests.
+func (r *Registry) OpenConnections() int64 { return r.openConnections.Load() }
+
 // reasonLabels enumerates every reason in a deterministic order so
 // exposition is stable across scrapes. Order is the iota order.
 var reasonLabels = [...]struct {
@@ -301,12 +337,30 @@ func (r *Registry) WritePrometheus(w io.Writer) error {
 		&r.fetchDuration); err != nil {
 		return err
 	}
+	if err := writeInt64Gauge(w,
+		"holocron_broker_requests_in_flight",
+		"Current count of RPC handlers that have been dispatched but have not yet produced a response frame. Reflects multiplexed in-flight calls across all connections.",
+		r.inFlightRequests.Load()); err != nil {
+		return err
+	}
+	if err := writeInt64Gauge(w,
+		"holocron_broker_connections_open",
+		"Current count of accepted-but-not-yet-closed wire TCP connections.",
+		r.openConnections.Load()); err != nil {
+		return err
+	}
 	if fn := r.loadLagProvider(); fn != nil {
 		if err := writeLagGauge(w, fn()); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func writeInt64Gauge(w io.Writer, name, help string, v int64) error {
+	_, err := fmt.Fprintf(w, "# HELP %s %s\n# TYPE %s gauge\n%s %d\n",
+		name, help, name, name, v)
+	return err
 }
 
 func writeLagGauge(w io.Writer, samples []LagSample) error {

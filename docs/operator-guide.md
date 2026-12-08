@@ -164,6 +164,11 @@ The broker exposes six Prometheus-style counters covering record and byte throug
 - `holocron_bytes_produced_total`
 - `holocron_bytes_fetched_total`
 
+Two live-state gauges surface the multiplexing shape:
+
+- `holocron_broker_requests_in_flight` — RPC handlers that have been dispatched but have not yet produced a response frame. Pair with `holocron_broker_connections_open` to tell "N clients each with 1 call in flight" from "1 client holding N calls on one TCP conn."
+- `holocron_broker_connections_open` — accepted-but-not-yet-closed wire TCP connections.
+
 The daemon exposes the endpoint when `--metrics-listen <addr>` (or `HOLOCRON_METRICS_LISTEN`) is set — `holocrond --metrics-listen :9093` serves Prometheus text format at `GET /metrics`. Embedded brokers reach the same endpoint via `broker.ListenMetrics(addr)` on an `embed.Broker`.
 
 A ready-to-import [**Grafana dashboard**](grafana/holocron-overview.json) covers throughput rates, request rates, average records per RPC (batching indicator), and cumulative totals. Import instructions are in [`docs/grafana/README.md`](grafana/README.md).

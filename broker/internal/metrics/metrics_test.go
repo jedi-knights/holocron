@@ -223,3 +223,45 @@ func TestRegistry_PrometheusFormat_IncludesDurationHistograms(t *testing.T) {
 		}
 	}
 }
+
+// Gauges track live state (in-flight RPCs, open conns) — they go up
+// AND down, so the test exercises both directions and confirms the
+// scrape reflects the current value, not a cumulative total.
+func TestRegistry_InFlightAndConnectionGauges(t *testing.T) {
+	// Arrange
+	r := New()
+	r.IncOpenConnections()
+	r.IncOpenConnections()
+	r.IncOpenConnections()
+	r.DecOpenConnections()
+
+	r.IncInFlightRequests()
+	r.IncInFlightRequests()
+	r.DecInFlightRequests()
+
+	// Act
+	var buf bytes.Buffer
+	if err := r.WritePrometheus(&buf); err != nil {
+		t.Fatal(err)
+	}
+	out := buf.String()
+
+	// Assert — accessor values match, exposition carries the gauges
+	// as type gauge, current values reflect Inc/Dec balance.
+	if got := r.OpenConnections(); got != 2 {
+		t.Errorf("OpenConnections: got %d, want 2", got)
+	}
+	if got := r.InFlightRequests(); got != 1 {
+		t.Errorf("InFlightRequests: got %d, want 1", got)
+	}
+	for _, want := range []string{
+		"# TYPE holocron_broker_requests_in_flight gauge",
+		"holocron_broker_requests_in_flight 1",
+		"# TYPE holocron_broker_connections_open gauge",
+		"holocron_broker_connections_open 2",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q in output:\n%s", want, out)
+		}
+	}
+}
