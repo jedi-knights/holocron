@@ -9,6 +9,7 @@ import (
 
 	"github.com/hashicorp/raft"
 
+	"github.com/jedi-knights/holocron/broker/internal/events"
 	"github.com/jedi-knights/holocron/broker/internal/metrics"
 	"github.com/jedi-knights/holocron/broker/internal/storage"
 	"github.com/jedi-knights/holocron/broker/internal/topic"
@@ -40,6 +41,11 @@ type FSM struct {
 	// diverged from the committed log — raft does not retry.
 	// Nil-safe; set via SetMetrics after construction.
 	metrics *metrics.Registry
+	// events fires topic.created / topic.updated / topic.deleted
+	// on every node after the FSM applies the matching command.
+	// Followers emit alongside leaders so a /events subscriber on
+	// any node sees the state change. Nil-safe; set via SetEvents.
+	events *events.Bus
 }
 
 // AppendNotifier is implemented by the broker. The FSM calls
@@ -78,6 +84,21 @@ func (f *FSM) SetMetrics(m *metrics.Registry) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.metrics = m
+}
+
+// SetEvents wires a lifecycle-event bus so every node (including
+// followers) emits topic.created / topic.updated / topic.deleted
+// after the FSM applies the matching command. Nil clears.
+func (f *FSM) SetEvents(e *events.Bus) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.events = e
+}
+
+func (f *FSM) loadEvents() *events.Bus {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	return f.events
 }
 
 func (f *FSM) recordApplyError(reason metrics.ErrorReason) {
@@ -122,6 +143,12 @@ func (f *FSM) applyUpdateTopicConfig(body []byte) any {
 		f.recordApplyError(metrics.ErrReasonInternal)
 		return err
 	}
+	f.loadEvents().Publish(events.Event{
+		Kind:         events.KindTopicUpdated,
+		Topic:        cmd.Name,
+		RetentionMs:  cmd.RetentionMs,
+		SegmentBytes: cmd.SegmentBytes,
+	})
 	return nil
 }
 
@@ -139,6 +166,7 @@ func (f *FSM) applyDeleteTopic(body []byte) any {
 		f.recordApplyError(metrics.ErrReasonStorage)
 		return err
 	}
+	f.loadEvents().Publish(events.Event{Kind: events.KindTopicDeleted, Topic: cmd.Name})
 	return nil
 }
 
@@ -198,6 +226,14 @@ func (f *FSM) applyCreateTopic(body []byte) any {
 		f.recordApplyError(metrics.ErrReasonInternal)
 		return err
 	}
+	f.loadEvents().Publish(events.Event{
+		Kind:           events.KindTopicCreated,
+		Topic:          cmd.Name,
+		PartitionCount: cmd.PartitionCount,
+		RetentionMs:    cmd.RetentionMs,
+		SegmentBytes:   cmd.SegmentBytes,
+		Account:        cmd.Account,
+	})
 	return nil
 }
 

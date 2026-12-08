@@ -2840,3 +2840,100 @@ func TestBootstrap_PartitionFromPeerOverWire(t *testing.T) {
 		}
 	}
 }
+
+// TestListenMetrics_EventsStreamSurfacesTopicLifecycle: connect to
+// /events, create and delete a topic, verify the SSE stream emits
+// one topic.created frame followed by one topic.deleted frame with
+// the correct payload. Exercises the non-cluster path end-to-end:
+// Broker.CreateTopic → core.CreateTopic → events.Bus → HTTP SSE
+// handler → client.
+func TestListenMetrics_EventsStreamSurfacesTopicLifecycle(t *testing.T) {
+	// Arrange
+	b := embed.NewMemory()
+	defer b.Close()
+	addr, err := b.ListenMetrics("127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Subscribe to the SSE stream in the background. The handler
+	// writes an opening comment immediately so the test can wait
+	// until the connection is live before triggering events.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, "GET", "http://"+addr+"/events", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status: got %d, want 200", resp.StatusCode)
+	}
+
+	// Read lines on a goroutine, forward to a channel so the test
+	// can assert on specific frames with a timeout.
+	frames := make(chan string, 16)
+	go func() {
+		defer close(frames)
+		buf := make([]byte, 4096)
+		for {
+			n, err := resp.Body.Read(buf)
+			if n > 0 {
+				frames <- string(buf[:n])
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+	// Wait for the opening comment so we know the subscription is
+	// registered before we publish the first event. `seen`
+	// accumulates every frame read, so later assertions don't lose
+	// substrings consumed during an earlier wait.
+	seen := &bytes.Buffer{}
+	waitForFrame(t, frames, seen, ": holocron events stream opened")
+
+	// Act — create a topic, then delete it.
+	if err := b.CreateTopic(embed.TopicSpec{Name: "widgets", PartitionCount: 4}); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.DeleteTopic("widgets"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Assert — both events arrive, in order, carrying the right
+	// payload.
+	waitForFrame(t, frames, seen, `event: topic.created`)
+	waitForFrame(t, frames, seen, `"topic":"widgets"`)
+	waitForFrame(t, frames, seen, `"partitions":4`)
+	waitForFrame(t, frames, seen, `event: topic.deleted`)
+}
+
+// waitForFrame reads from the channel into seen until seen contains
+// substr. seen persists across calls so a substring already in the
+// buffer satisfies immediately.
+func waitForFrame(t *testing.T, frames <-chan string, seen *bytes.Buffer, substr string) {
+	t.Helper()
+	if strings.Contains(seen.String(), substr) {
+		return
+	}
+	deadline := time.After(3 * time.Second)
+	for {
+		select {
+		case f, ok := <-frames:
+			if !ok {
+				t.Fatalf("stream closed before frame containing %q arrived; saw:\n%s", substr, seen.String())
+			}
+			seen.WriteString(f)
+			if strings.Contains(seen.String(), substr) {
+				return
+			}
+		case <-deadline:
+			t.Fatalf("timed out waiting for frame containing %q; saw:\n%s", substr, seen.String())
+		}
+	}
+}

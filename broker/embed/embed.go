@@ -21,6 +21,7 @@ import (
 	"github.com/jedi-knights/holocron/broker/internal/auth"
 	"github.com/jedi-knights/holocron/broker/internal/broker"
 	"github.com/jedi-knights/holocron/broker/internal/cluster"
+	"github.com/jedi-knights/holocron/broker/internal/events"
 	"github.com/jedi-knights/holocron/broker/internal/groups"
 	"github.com/jedi-knights/holocron/broker/internal/metrics"
 	"github.com/jedi-knights/holocron/broker/internal/mqtt"
@@ -194,6 +195,7 @@ type Broker struct {
 	transport    *inproc.Transport
 	cluster      *cluster.Cluster
 	metrics      *metrics.Registry
+	eventBus     *events.Bus
 	queues       *brokerqueue.Manager
 	pubsub       *pubsub.Router
 	sessions     *session.Store
@@ -257,7 +259,12 @@ func NewMemory() *Broker {
 	registry := topic.NewRegistry()
 	gm := groups.NewManager(groups.NewMemoryOffsetStore(), registry.PartitionsFor)
 	m := metrics.New()
-	core := broker.New(store, registry, broker.WithGroupManager(gm), broker.WithMetrics(m))
+	eventBus := events.NewBus()
+	core := broker.New(store, registry,
+		broker.WithGroupManager(gm),
+		broker.WithMetrics(m),
+		broker.WithEventBus(eventBus),
+	)
 	m.SetLagProvider(func() []metrics.LagSample { return core.LagSnapshot(context.Background()) })
 	queues := brokerqueue.NewManager(
 		brokerqueue.WithNameExistsChecker(topicNameExistsIn(registry)),
@@ -273,6 +280,7 @@ func NewMemory() *Broker {
 		core:                 core,
 		transport:            tr,
 		metrics:              m,
+		eventBus:             eventBus,
 		pubsub:               router,
 		sessions:             sessions,
 		queues:               queues,
@@ -422,9 +430,11 @@ func NewDisk(dir string, opts ...DiskOption) (*Broker, error) {
 	}
 
 	m := metrics.New()
+	eventBus := events.NewBus()
 	brokerOpts := []broker.Option{
 		broker.WithGroupManager(gm),
 		broker.WithMetrics(m),
+		broker.WithEventBus(eventBus),
 		broker.WithDedupTopic(dedupTopic),
 	}
 	var cl *cluster.Cluster
@@ -462,6 +472,7 @@ func NewDisk(dir string, opts ...DiskOption) (*Broker, error) {
 	if fsm != nil {
 		fsm.SetAppendNotifier(core)
 		fsm.SetMetrics(m)
+		fsm.SetEvents(eventBus)
 	}
 	if err := hydrateDedupFromTopic(store, core); err != nil {
 		return nil, fmt.Errorf("hydrate dedup: %w", err)
@@ -489,6 +500,7 @@ func NewDisk(dir string, opts ...DiskOption) (*Broker, error) {
 		transport:            tr,
 		cluster:              cl,
 		metrics:              m,
+		eventBus:             eventBus,
 		pubsub:               router,
 		sessions:             sessions,
 		queues:               queues,
@@ -600,7 +612,7 @@ func (b *Broker) CreateTopic(spec TopicSpec) error {
 	if b.queues != nil && !isReservedInternalName(spec.Name) && b.queues.HasQueue(spec.Name) {
 		return fmt.Errorf("%w: %q already registered as a queue", ErrNameConflict, spec.Name)
 	}
-	return b.registry.Create(spec)
+	return b.core.CreateTopic(spec)
 }
 
 // ErrNameConflict is returned by CreateTopic when the supplied name is
@@ -747,6 +759,7 @@ func (b *Broker) ListenMetrics(addr string) (string, error) {
 		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
 		_ = b.metrics.WritePrometheus(w)
 	})
+	mux.HandleFunc("/events", b.eventsHandler)
 	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
 
 	b.mu.Lock()
