@@ -94,7 +94,7 @@ type Server struct {
 
 	mu                   sync.Mutex
 	listener             net.Listener
-	conns                map[net.Conn]struct{}
+	conns                map[net.Conn]*connState
 	closing              bool
 	wg                   sync.WaitGroup
 	verifier             auth.TokenVerifier       // produces a Principal at handshake; defaults to AnonymousVerifier
@@ -413,7 +413,7 @@ func New(b *broker.Broker) *Server {
 		core:       b,
 		ctx:        ctx,
 		cancelCtx:  cancel,
-		conns:      make(map[net.Conn]struct{}),
+		conns:      make(map[net.Conn]*connState),
 		verifier:   auth.AnonymousVerifier{},
 		authorizer: auth.AllowAllAuthorizer{},
 	}
@@ -483,10 +483,11 @@ func (s *Server) acceptLoop(ln net.Listener) {
 			_ = conn.Close()
 			return
 		}
-		s.conns[conn] = struct{}{}
+		cs := newConnState(s.nextConnID.Add(1), conn)
+		s.conns[conn] = cs
 		s.mu.Unlock()
 		s.wg.Add(1)
-		go s.serveConn(conn)
+		go s.serveConn(conn, cs)
 	}
 }
 
@@ -541,9 +542,9 @@ func isLongPollOp(op proto.OpCode) bool {
 // serializes response frames to the real conn — wire v11's per-frame
 // reqID lets the client correlate interleaved responses back to
 // requests.
-func (s *Server) serveConn(conn net.Conn) {
+func (s *Server) serveConn(conn net.Conn, cs *connState) {
 	defer s.wg.Done()
-	connID := s.nextConnID.Add(1)
+	connID := cs.id
 	defer s.releaseConnPubSub(connID)
 	m := serverMetrics{r: s.core.Metrics()}
 	m.openedConn()
@@ -558,10 +559,11 @@ func (s *Server) serveConn(conn net.Conn) {
 	r := bufio.NewReader(conn)
 	w := bufio.NewWriter(conn)
 
-	principal, err := s.handshake(r, w)
+	principal, hs, err := s.handshake(r, w)
 	if err != nil {
 		return
 	}
+	cs.identify(principal, hs.ClientID)
 	if err := w.Flush(); err != nil {
 		return
 	}
@@ -609,6 +611,7 @@ readLoop:
 			}
 			break
 		}
+		cs.touch(op)
 		if isLongPollOp(op) {
 			// Long-poll ops (Fetch, Heartbeat) must run off the
 			// reader goroutine so one blocked handler doesn't stall
@@ -662,19 +665,19 @@ readLoop:
 // per-op handler so the authorizer can gate by Subject, Account, and
 // Scopes. Anonymous deployments (default AnonymousVerifier) yield the
 // Anonymous principal; the AllowAllAuthorizer admits it everywhere.
-func (s *Server) handshake(r io.Reader, w io.Writer) (auth.Principal, error) {
+func (s *Server) handshake(r io.Reader, w io.Writer) (auth.Principal, proto.HandshakeRequest, error) {
 	op, reqID, body, err := proto.ReadFrame(r)
 	if err != nil {
-		return auth.Principal{}, err
+		return auth.Principal{}, proto.HandshakeRequest{}, err
 	}
 	if op != proto.OpHandshake {
 		_ = proto.WriteErrorResponse(w, op, reqID, proto.StatusInvalidRequest, "expected handshake")
-		return auth.Principal{}, errors.New("handshake: wrong opcode")
+		return auth.Principal{}, proto.HandshakeRequest{}, errors.New("handshake: wrong opcode")
 	}
 	hs, err := proto.DecodeHandshakeRequest(body)
 	if err != nil {
 		_ = proto.WriteErrorResponse(w, op, reqID, proto.StatusInvalidRequest, err.Error())
-		return auth.Principal{}, err
+		return auth.Principal{}, proto.HandshakeRequest{}, err
 	}
 	// Accept any version in the range [MinSupportedWireVersion,
 	// WireVersion] inclusive. An older-version handshake proceeds,
@@ -686,7 +689,7 @@ func (s *Server) handshake(r io.Reader, w io.Writer) (auth.Principal, error) {
 	if hs.Version < proto.MinSupportedWireVersion || hs.Version > proto.WireVersion {
 		_ = proto.WriteErrorResponse(w, op, reqID, proto.StatusVersionMismatch,
 			fmt.Sprintf("server speaks v%d..v%d, client v%d", proto.MinSupportedWireVersion, proto.WireVersion, hs.Version))
-		return auth.Principal{}, errors.New("handshake: version mismatch")
+		return auth.Principal{}, proto.HandshakeRequest{}, errors.New("handshake: version mismatch")
 	}
 	s.mu.Lock()
 	verifier := s.verifier
@@ -698,9 +701,9 @@ func (s *Server) handshake(r io.Reader, w io.Writer) (auth.Principal, error) {
 	principal, err := verifier.Verify(cred)
 	if err != nil {
 		_ = proto.WriteErrorResponse(w, op, reqID, proto.StatusUnauthorized, err.Error())
-		return auth.Principal{}, fmt.Errorf("handshake: %w", err)
+		return auth.Principal{}, proto.HandshakeRequest{}, fmt.Errorf("handshake: %w", err)
 	}
-	return principal, proto.WriteResponse(w, op, reqID, proto.StatusOK, []byte{hs.Version})
+	return principal, hs, proto.WriteResponse(w, op, reqID, proto.StatusOK, []byte{hs.Version})
 }
 
 func (s *Server) dispatch(op proto.OpCode, reqID uint32, p auth.Principal, body []byte, w io.Writer, connID uint64) error {
