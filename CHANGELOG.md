@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.110.0 (2026-12-08)
+
+### Features
+
+- **metrics:** per-RPC duration histograms + p95 latency alerts (bb1a640)
+
 ## 0.109.0 (2026-12-08)
 
 ### Features
