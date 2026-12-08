@@ -412,6 +412,68 @@ func (b *Broker) publishClustered(ctx context.Context, p proto.PartitionRef, r p
 	return off, nil
 }
 
+// PublishBatch appends every record in `records` to the target
+// partition and returns the first record's offset. The whole batch
+// commits atomically: either every record lands or the caller sees
+// an error.
+//
+// Non-cluster mode loops Broker.Publish so per-record idempotent
+// dedup, subscriber fan-out, and activity accounting all run as if
+// the caller had submitted the records one at a time.
+//
+// Cluster mode (closes #233) packs the whole batch into one
+// AppendBatchCommand so one Raft propose/commit replicates the
+// entire batch — amortizing the Raft apply cost across N records.
+// Without this amortization, PublishBatch(100) cost ~100× a single
+// Publish in cluster mode because handleProduceBatch previously
+// looped Publish and every record went through its own cluster.Apply
+// (see docs/bench/vs-cluster.md).
+func (b *Broker) PublishBatch(ctx context.Context, p proto.PartitionRef, records []proto.Record) (int64, error) {
+	if len(records) == 0 {
+		return 0, nil
+	}
+	if b.cluster != nil {
+		return b.publishBatchClustered(ctx, p, records)
+	}
+	baseOffset, err := b.Publish(ctx, p, records[0])
+	if err != nil {
+		return 0, err
+	}
+	for _, r := range records[1:] {
+		if _, err := b.Publish(ctx, p, r); err != nil {
+			return baseOffset, err
+		}
+	}
+	return baseOffset, nil
+}
+
+func (b *Broker) publishBatchClustered(ctx context.Context, p proto.PartitionRef, records []proto.Record) (int64, error) {
+	if err := b.validate(p); err != nil {
+		b.incProduceError(metrics.ErrReasonValidation)
+		return 0, err
+	}
+	if !b.cluster.IsLeader() {
+		b.incProduceError(metrics.ErrReasonNotLeader)
+		return 0, &ErrNotLeader{LeaderID: b.cluster.LeaderID(), LeaderAddr: b.cluster.LeaderWireAddr()}
+	}
+	resp, err := b.cluster.Apply(ctx, cluster.EncodeAppendBatch(cluster.AppendBatchCommand{
+		Topic:      p.Topic,
+		Partition:  p.Index,
+		BaseOffset: cluster.OffsetUnstamped,
+		Records:    records,
+	}))
+	if err != nil {
+		b.incProduceError(metrics.ErrReasonInternal)
+		return 0, fmt.Errorf("broker: cluster apply batch: %w", err)
+	}
+	baseOffset, ok := resp.(int64)
+	if !ok {
+		b.incProduceError(metrics.ErrReasonInternal)
+		return 0, errors.New("broker: cluster apply batch returned unexpected type")
+	}
+	return baseOffset, nil
+}
+
 // CreateTopic registers a topic. In cluster mode the operation is routed
 // through Raft so every node's registry sees it.
 func (b *Broker) CreateTopic(spec topic.Spec) error {

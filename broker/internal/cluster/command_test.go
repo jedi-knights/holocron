@@ -100,3 +100,77 @@ func TestDecodeRejectsEmpty(t *testing.T) {
 		t.Fatal("expected error on empty input")
 	}
 }
+
+// TestEncodeDecodeAppendBatchRoundTrip proves N records survive the
+// cluster-log encoding without reordering or data loss. The point of
+// CmdAppendBatch is one Raft log entry per PublishBatch RPC (see #233)
+// — if encoding corrupts the batch, we'd rather fail here than have
+// a follower diverge silently.
+func TestEncodeDecodeAppendBatchRoundTrip(t *testing.T) {
+	cmd := AppendBatchCommand{
+		Topic:      "events",
+		Partition:  3,
+		BaseOffset: 42,
+		Records: []proto.Record{
+			{Timestamp: 1234, Key: []byte("k0"), Value: []byte("v0"), Headers: []proto.Header{{Key: "h", Value: []byte("hv")}}},
+			{Timestamp: 1235, Key: []byte("k1"), Value: []byte("v1")},
+			{Timestamp: 1236, Key: nil, Value: []byte("v2-no-key")},
+		},
+	}
+	enc := EncodeAppendBatch(cmd)
+	kind, body, err := Decode(enc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if kind != CmdAppendBatch {
+		t.Fatalf("kind: got 0x%02x, want CmdAppendBatch (0x%02x)", byte(kind), byte(CmdAppendBatch))
+	}
+	got, err := DecodeAppendBatch(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Topic != cmd.Topic || got.Partition != cmd.Partition {
+		t.Fatalf("metadata mismatch: got %+v, want %+v", got, cmd)
+	}
+	if got.BaseOffset != cmd.BaseOffset {
+		t.Errorf("BaseOffset: got %d, want %d", got.BaseOffset, cmd.BaseOffset)
+	}
+	if len(got.Records) != len(cmd.Records) {
+		t.Fatalf("record count: got %d, want %d", len(got.Records), len(cmd.Records))
+	}
+	for i := range cmd.Records {
+		if !bytes.Equal(got.Records[i].Value, cmd.Records[i].Value) {
+			t.Errorf("records[%d].Value: got %q, want %q", i, got.Records[i].Value, cmd.Records[i].Value)
+		}
+		if !bytes.Equal(got.Records[i].Key, cmd.Records[i].Key) {
+			t.Errorf("records[%d].Key: got %q, want %q", i, got.Records[i].Key, cmd.Records[i].Key)
+		}
+		if got.Records[i].Timestamp != cmd.Records[i].Timestamp {
+			t.Errorf("records[%d].Timestamp: got %d, want %d", i, got.Records[i].Timestamp, cmd.Records[i].Timestamp)
+		}
+	}
+}
+
+// TestEncodeAppendBatch_EmptyRecordsIsValid guards against the easy
+// footgun of a batch command that encodes record count but no records.
+// Zero-record batches are not normally produced by the server (see
+// handleProduceBatch's early return), but the encoding must not
+// corrupt the format if a future caller passes one.
+func TestEncodeAppendBatch_EmptyRecordsIsValid(t *testing.T) {
+	cmd := AppendBatchCommand{Topic: "t", Partition: 0, BaseOffset: OffsetUnstamped, Records: nil}
+	enc := EncodeAppendBatch(cmd)
+	_, body, err := Decode(enc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := DecodeAppendBatch(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Records) != 0 {
+		t.Errorf("records: got %d, want 0", len(got.Records))
+	}
+	if got.Topic != "t" || got.Partition != 0 || got.BaseOffset != OffsetUnstamped {
+		t.Errorf("metadata: got %+v", got)
+	}
+}

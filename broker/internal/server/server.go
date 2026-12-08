@@ -1373,14 +1373,9 @@ func (s *Server) handleProduceBatch(p auth.Principal, reqID uint32, body []byte,
 	}
 	pref := proto.PartitionRef{Topic: req.Topic, Index: req.Partition}
 	ctx := auth.WithPrincipal(context.Background(), p)
-	baseOffset, err := s.core.Publish(ctx, pref, req.Records[0])
+	baseOffset, err := s.core.PublishBatch(ctx, pref, req.Records)
 	if err != nil {
 		return s.respondError(w, proto.OpProduceBatch, reqID, err)
-	}
-	for i := 1; i < len(req.Records); i++ {
-		if _, err := s.core.Publish(ctx, pref, req.Records[i]); err != nil {
-			return s.respondError(w, proto.OpProduceBatch, reqID, err)
-		}
 	}
 	return proto.WriteResponse(w, proto.OpProduceBatch, reqID, proto.StatusOK,
 		proto.ProduceBatchResponse{BaseOffset: baseOffset, Count: int32(len(req.Records))}.Encode())

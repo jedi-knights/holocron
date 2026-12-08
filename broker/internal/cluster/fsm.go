@@ -121,6 +121,8 @@ func (f *FSM) Apply(rl *raft.Log) any {
 	switch kind {
 	case CmdAppend:
 		return f.applyAppend(body)
+	case CmdAppendBatch:
+		return f.applyAppendBatch(body)
 	case CmdCreateTopic:
 		return f.applyCreateTopic(body)
 	case CmdDeleteTopic:
@@ -202,6 +204,58 @@ func (f *FSM) applyAppend(body []byte) any {
 		n.NotifyAppend(pref)
 	}
 	return off
+}
+
+// applyAppendBatch appends every record in the batch to the target
+// partition, returning the first record's assigned offset so the
+// leader can respond with BaseOffset. The whole batch is applied
+// under the store's per-partition lock (each store.Append call
+// acquires it), so this is correct against concurrent appends on
+// other partitions but serial against appends on the same partition
+// — same semantics as calling applyAppend N times in a row, just
+// with one Raft log entry instead of N.
+//
+// Dedup guard: a stamped BaseOffset at or below the local store's
+// high-water means this batch's first record is already on disk
+// (replay after restart or Stage-9 segment-sync caught up past it).
+// Skip the whole batch; the Raft log advances via the returned
+// non-error. Intermediate overlap (BaseOffset below hw but
+// BaseOffset+len(Records) above it) is deliberately not supported:
+// either the batch is fully redundant or it's fully new. Stage 9
+// milestone 3 can add per-record partial-overlap handling if it
+// becomes a real case; today's segment-sync is whole-segment so
+// the fast path covers it.
+func (f *FSM) applyAppendBatch(body []byte) any {
+	cmd, err := DecodeAppendBatch(body)
+	if err != nil {
+		f.recordApplyError(metrics.ErrReasonValidation)
+		return err
+	}
+	pref := proto.PartitionRef{Topic: cmd.Topic, Index: cmd.Partition}
+	if cmd.BaseOffset != OffsetUnstamped {
+		hw, hwErr := f.store.HighWater(context.Background(), pref)
+		if hwErr == nil && cmd.BaseOffset < hw {
+			return cmd.BaseOffset
+		}
+	}
+	if len(cmd.Records) == 0 {
+		return int64(OffsetUnstamped)
+	}
+	var baseOffset int64
+	for i, rec := range cmd.Records {
+		off, err := f.store.Append(context.Background(), pref, rec)
+		if err != nil {
+			f.recordApplyError(metrics.ErrReasonStorage)
+			return err
+		}
+		if i == 0 {
+			baseOffset = off
+		}
+	}
+	if n := f.loadNotifier(); n != nil {
+		n.NotifyAppend(pref)
+	}
+	return baseOffset
 }
 
 func (f *FSM) applyCreateTopic(body []byte) any {
