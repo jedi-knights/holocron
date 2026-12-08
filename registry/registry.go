@@ -12,6 +12,7 @@ import (
 
 	"github.com/jedi-knights/holocron/proto"
 	"github.com/jedi-knights/holocron/registry/avro"
+	"github.com/jedi-knights/holocron/registry/protobuf"
 	"github.com/jedi-knights/holocron/sdk"
 )
 
@@ -398,6 +399,14 @@ func (s *Service) Register(ctx context.Context, subject, schemaText string) (int
 	// Protobuf schemas pass through untouched. See avro.Looks.
 	if avro.Looks(schemaText) {
 		if _, err := avro.Parse(schemaText); err != nil {
+			return 0, fmt.Errorf("registry: %w", err)
+		}
+	}
+	// Reject structurally invalid Protobuf the same way. The
+	// detectors are disjoint (Avro top-level is JSON; Protobuf is
+	// textual .proto), so at most one path parses.
+	if protobuf.Looks(schemaText) {
+		if _, err := protobuf.Parse(schemaText); err != nil {
 			return 0, fmt.Errorf("registry: %w", err)
 		}
 	}
