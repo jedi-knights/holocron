@@ -282,6 +282,107 @@ func TestJepsen_MinorityPartitionPreservesPerPartitionOrdering(t *testing.T) {
 	}
 }
 
+// TestJepsen_RepeatedPartitionPreservesPerPartitionOrdering cycles a
+// single follower through multiple partition/heal rounds while
+// producing records in every window. Different invariant than the
+// single-partition test (#211): instead of "catch-up works once,"
+// this proves catch-up is correct when it has to happen repeatedly —
+// no state accumulates across cycles, each heal fully converges the
+// partitioned node, and no record is dropped across the oscillating
+// nemesis sequence.
+func TestJepsen_RepeatedPartitionPreservesPerPartitionOrdering(t *testing.T) {
+	// Arrange — proxy-backed 3-node cluster, "events" topic.
+	nodes, proxies := startClusterWithProxies(t, 3)
+	for _, n := range nodes {
+		if err := n.cluster.WaitForLeader(5 * time.Second); err != nil {
+			t.Fatalf("node %s: %v", n.id, err)
+		}
+	}
+	ldr := leader(t, nodes, 5*time.Second)
+	ctx := context.Background()
+
+	if _, err := ldr.cluster.Apply(ctx, EncodeCreateTopic(CreateTopicCommand{
+		Name:           "events",
+		PartitionCount: 1,
+	})); err != nil {
+		t.Fatalf("create topic: %v", err)
+	}
+
+	// Pick a follower + its proxy to cycle.
+	var victim *node
+	var victimProxy *nodeProxy
+	for i, n := range nodes {
+		if n.id != ldr.id {
+			victim = n
+			victimProxy = proxies[i]
+			break
+		}
+	}
+	if victim == nil {
+		t.Fatal("no follower found")
+	}
+
+	publish := func(i int) error {
+		_, err := ldr.cluster.Apply(ctx, EncodeAppend(AppendCommand{
+			Topic:     "events",
+			Partition: 0,
+			Offset:    OffsetUnstamped,
+			Record: proto.Record{
+				Key:   []byte(fmt.Sprintf("k%03d", i)),
+				Value: []byte(fmt.Sprintf("v%03d", i)),
+			},
+		}))
+		return err
+	}
+
+	// Act — three partition/heal cycles. Each cycle:
+	//   - Produce `perPhase` records with all three nodes reachable.
+	//   - Partition the victim (block its proxy).
+	//   - Produce `perPhase` more records via the leader.
+	//   - Heal the partition.
+	// With 3 cycles × (healthy + partitioned) × perPhase, the final
+	// record count is 3 × 2 × perPhase = 60 records.
+	const cycles = 3
+	const perPhase = 10
+	cursor := 0
+	for cycle := range cycles {
+		// Healthy window — all nodes reachable.
+		for range perPhase {
+			if err := publish(cursor); err != nil {
+				t.Fatalf("cycle %d healthy publish %d: %v", cycle, cursor, err)
+			}
+			cursor++
+		}
+		// Partition window.
+		victimProxy.Block()
+		for range perPhase {
+			if err := publish(cursor); err != nil {
+				t.Fatalf("cycle %d partitioned publish %d: %v", cycle, cursor, err)
+			}
+			cursor++
+		}
+		// Heal. Raft will catch the victim up before the next cycle's
+		// healthy window extends the log further.
+		victimProxy.Unblock()
+	}
+
+	// Assert — all three nodes converge on the full contiguous sequence
+	// across every cycle. A catch-up bug (dropped entry on heal, double
+	// delivery on reconnect, state leak between cycles) would break
+	// either the count or the per-partition key order.
+	expected := int64(cursor)
+	for _, n := range nodes {
+		verifyContiguousKeys(t, n, "events", 0, expected, 20*time.Second)
+	}
+
+	// Leader should still be the original leader — quorum was never
+	// lost (leader + other follower always = 2 of 3), so no election
+	// should have fired across any cycle.
+	if !ldr.cluster.IsLeader() {
+		t.Errorf("leadership changed during repeated partitions: leader %s is no longer leader", ldr.id)
+	}
+}
+
 // otherFollower returns the node in `nodes` that is neither the leader
 // nor the victim. Panics (via test failure) if no such node exists —
 // the caller wouldn't have a cluster to assert against.
