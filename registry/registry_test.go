@@ -773,3 +773,80 @@ func TestRegister_IgnoresNonAvroSchemas(t *testing.T) {
 		t.Fatalf("opaque text rejected (should pass through): %v", err)
 	}
 }
+
+// Avro fast path in CheckCompatibility: when both the stored and
+// candidate schemas parse as Avro, resolution rules apply instead
+// of the generic required-field heuristic. The four tests below
+// cover the core shapes.
+
+func TestCheckCompatibility_Avro_BackwardAcceptsFieldWithDefault(t *testing.T) {
+	svc, _ := newServiceForTest(t)
+	ctx := context.Background()
+	v1 := `{"type":"record","name":"User","fields":[{"name":"id","type":"long"}]}`
+	if _, err := svc.Register(ctx, "users-value", v1); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.SetCompatibility(ctx, "users-value", registry.CompatibilityBackward); err != nil {
+		t.Fatal(err)
+	}
+	v2 := `{"type":"record","name":"User","fields":[{"name":"id","type":"long"},{"name":"email","type":"string","default":""}]}`
+	if _, err := svc.Register(ctx, "users-value", v2); err != nil {
+		t.Errorf("Register with field+default should be BACKWARD compatible: %v", err)
+	}
+}
+
+func TestCheckCompatibility_Avro_BackwardRejectsFieldWithoutDefault(t *testing.T) {
+	svc, _ := newServiceForTest(t)
+	ctx := context.Background()
+	v1 := `{"type":"record","name":"User","fields":[{"name":"id","type":"long"}]}`
+	if _, err := svc.Register(ctx, "users-value", v1); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.SetCompatibility(ctx, "users-value", registry.CompatibilityBackward); err != nil {
+		t.Fatal(err)
+	}
+	v2 := `{"type":"record","name":"User","fields":[{"name":"id","type":"long"},{"name":"email","type":"string"}]}`
+	_, err := svc.Register(ctx, "users-value", v2)
+	if err == nil {
+		t.Fatal("Register with required-field-added should fail BACKWARD")
+	}
+	if !strings.Contains(err.Error(), "BACKWARD") {
+		t.Errorf("error should mention BACKWARD: %v", err)
+	}
+}
+
+func TestCheckCompatibility_Avro_ForwardRejectsFieldRemoval(t *testing.T) {
+	svc, _ := newServiceForTest(t)
+	ctx := context.Background()
+	v1 := `{"type":"record","name":"User","fields":[{"name":"id","type":"long"},{"name":"email","type":"string"}]}`
+	if _, err := svc.Register(ctx, "users-value", v1); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.SetCompatibility(ctx, "users-value", registry.CompatibilityForward); err != nil {
+		t.Fatal(err)
+	}
+	v2 := `{"type":"record","name":"User","fields":[{"name":"id","type":"long"}]}`
+	_, err := svc.Register(ctx, "users-value", v2)
+	if err == nil {
+		t.Fatal("Register with field-removed should fail FORWARD")
+	}
+	if !strings.Contains(err.Error(), "FORWARD") {
+		t.Errorf("error should mention FORWARD: %v", err)
+	}
+}
+
+func TestCheckCompatibility_Avro_PromotionIsBackwardCompatible(t *testing.T) {
+	svc, _ := newServiceForTest(t)
+	ctx := context.Background()
+	v1 := `{"type":"record","name":"Event","fields":[{"name":"ts","type":"int"}]}`
+	if _, err := svc.Register(ctx, "events-value", v1); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.SetCompatibility(ctx, "events-value", registry.CompatibilityBackward); err != nil {
+		t.Fatal(err)
+	}
+	v2 := `{"type":"record","name":"Event","fields":[{"name":"ts","type":"long"}]}`
+	if _, err := svc.Register(ctx, "events-value", v2); err != nil {
+		t.Errorf("int→long promotion should be BACKWARD compatible: %v", err)
+	}
+}
