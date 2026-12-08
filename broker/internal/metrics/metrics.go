@@ -43,6 +43,30 @@ func (r *Registry) loadLagProvider() LagProvider {
 	return r.lagProvider
 }
 
+// EventBusProvider reports the lifecycle event bus's current health at
+// scrape time: how many SSE subscribers are attached, and how many
+// events the bus has dropped because a subscriber fell behind.
+type EventBusProvider func() (subscribers int, dropped int64)
+
+// SetEventBusProvider installs the scrape-time event-bus source. Pass
+// nil to disable; with no provider wired both series are absent, which
+// is how an operator tells "this broker has no event bus" from "the bus
+// is healthy and idle".
+//
+// When a provider IS wired, both series are emitted unconditionally —
+// including zeros. See WritePrometheus for why that matters.
+func (r *Registry) SetEventBusProvider(fn EventBusProvider) {
+	r.eventBusMu.Lock()
+	defer r.eventBusMu.Unlock()
+	r.eventBusProvider = fn
+}
+
+func (r *Registry) loadEventBusProvider() EventBusProvider {
+	r.eventBusMu.RLock()
+	defer r.eventBusMu.RUnlock()
+	return r.eventBusProvider
+}
+
 // numLatencyBuckets is the count of upper bounds in latencyBuckets.
 // Kept as a const so the histogram's atomic array can be inline.
 const numLatencyBuckets = 11
@@ -179,6 +203,9 @@ type Registry struct {
 
 	lagMu       sync.RWMutex
 	lagProvider LagProvider
+
+	eventBusMu       sync.RWMutex
+	eventBusProvider EventBusProvider
 }
 
 // New returns a fresh Registry. Equivalent to &Registry{}; provided so
@@ -391,6 +418,28 @@ func (r *Registry) WritePrometheus(w io.Writer) error {
 	}
 	if fn := r.loadLagProvider(); fn != nil {
 		if err := writeLagGauge(w, fn()); err != nil {
+			return err
+		}
+	}
+	// Both series are emitted even when zero, deliberately unlike the
+	// lag gauge above. A counter that first appears when drops begin
+	// is nearly useless for alerting: the first drop creates the series
+	// with no prior sample, so rate() has nothing to difference against
+	// and the alert meant to catch the incident fires late or not at
+	// all. Emitting zero keeps
+	// `rate(holocron_events_dropped_total[5m]) > 0` armed in advance.
+	if fn := r.loadEventBusProvider(); fn != nil {
+		subscribers, dropped := fn()
+		if err := writeInt64Gauge(w,
+			"holocron_events_subscribers",
+			"Current count of subscribers attached to the lifecycle event bus (one per open /events SSE stream).",
+			int64(subscribers)); err != nil {
+			return err
+		}
+		if err := writeUint64Counter(w,
+			"holocron_events_dropped_total",
+			"Total lifecycle events dropped because a subscriber's buffer was full. The bus is lossy by design; a non-zero rate means watchers are missing events and should re-read state rather than trust the stream.",
+			uint64(dropped)); err != nil {
 			return err
 		}
 	}

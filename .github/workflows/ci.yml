@@ -350,17 +350,22 @@ jobs:
         run: |
           set -e
           ./bin/holocrond --memory --listen 127.0.0.1:9092 \
+            --metrics-listen 127.0.0.1:9093 \
             --admin-listen 127.0.0.1:9094 \
             --admin-allow-anonymous > /tmp/holocrond-admin.log 2>&1 &
           echo "HOLOCROND_PID=$!" >> "$GITHUB_ENV"
+          # Wait for both listeners. They are bound in sequence, so a
+          # check that only polls the inspection port can return while
+          # the metrics port is still unbound — the health-scrape step
+          # below would then race it.
           for i in $(seq 1 50); do
-            if nc -z 127.0.0.1 9094 2>/dev/null; then
-              echo "inspection API up after ${i}00ms"
+            if nc -z 127.0.0.1 9094 2>/dev/null && nc -z 127.0.0.1 9093 2>/dev/null; then
+              echo "inspection API and metrics up after ${i}00ms"
               exit 0
             fi
             sleep 0.1
           done
-          echo "::error::inspection API did not come up within 5 s"
+          echo "::error::listeners did not come up within 5 s"
           cat /tmp/holocrond-admin.log || true
           exit 1
 
@@ -405,8 +410,6 @@ jobs:
           set -e
           code() { curl -s -o /dev/null -w '%{http_code}' "$@"; }
 
-          # This job runs no metrics listener, so /api/v1/events on the
-          # inspection port is the only stream to exercise here.
           events=http://127.0.0.1:9094/api/v1/events
 
           # A bad filter is rejected before the stream opens, so an
@@ -465,6 +468,36 @@ jobs:
           }
           cat /tmp/churn.sse
           echo "client.activity ok"
+
+      - name: Assert event-bus health is scrapeable
+        run: |
+          set -e
+          metrics=http://127.0.0.1:9093/metrics
+
+          # Both series must exist on a healthy broker. A dropped-events
+          # counter that only appears after the first drop leaves
+          # rate() with no prior sample, so the alert it is supposed to
+          # arm fires late or not at all.
+          curl -fsS "$metrics" | grep -q '^# TYPE holocron_events_subscribers gauge$'
+          curl -fsS "$metrics" | grep -q '^# TYPE holocron_events_dropped_total counter$'
+          curl -fsS "$metrics" | grep -qE '^holocron_events_dropped_total 0$'
+
+          # The subscriber gauge must reflect a live stream, not sit at
+          # a hardcoded zero.
+          curl -sN --max-time 4 "http://127.0.0.1:9094/api/v1/events" >/dev/null &
+          sse_pid=$!
+          for i in $(seq 1 40); do
+            n=$(curl -fsS "$metrics" | sed -n 's/^holocron_events_subscribers //p')
+            [ "$n" = "1" ] && break
+            sleep 0.1
+          done
+          wait $sse_pid || true
+          test "$n" = "1" || {
+            echo "::error::holocron_events_subscribers = $n with one open stream, want 1"
+            exit 1
+          }
+
+          echo "event-bus health ok"
 
       - name: Assert error codes and GET-only routing
         run: |

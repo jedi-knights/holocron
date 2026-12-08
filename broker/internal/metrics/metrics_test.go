@@ -265,3 +265,90 @@ func TestRegistry_InFlightAndConnectionGauges(t *testing.T) {
 		}
 	}
 }
+
+// Event-bus health. The bus already counts subscribers and drops; it
+// reported them nowhere a scrape could reach, so a lossy stream was
+// invisible to monitoring.
+
+func TestRegistry_PrometheusFormat_IncludesEventBusHealth(t *testing.T) {
+	// Arrange
+	r := New()
+	r.SetEventBusProvider(func() (subscribers int, dropped int64) { return 3, 17 })
+
+	// Act
+	var buf bytes.Buffer
+	if err := r.WritePrometheus(&buf); err != nil {
+		t.Fatal(err)
+	}
+	out := buf.String()
+
+	// Assert — dropped is a counter so rate() is meaningful over it;
+	// subscribers is a gauge because it moves both ways.
+	for _, want := range []string{
+		"# TYPE holocron_events_subscribers gauge",
+		"holocron_events_subscribers 3",
+		"# TYPE holocron_events_dropped_total counter",
+		"holocron_events_dropped_total 17",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q in output:\n%s", want, out)
+		}
+	}
+}
+
+// TestRegistry_PrometheusFormat_EventBusZerosAreEmitted is the reason
+// this metric is not modelled on the lag provider's absent-when-empty
+// behaviour.
+//
+// A counter that only appears once drops begin is close to useless for
+// alerting: the first drop creates the series with no prior sample, so
+// rate() has nothing to difference against and the alert that was
+// supposed to catch the incident fires late or not at all. The series
+// must exist at zero so `rate(holocron_events_dropped_total[5m]) > 0`
+// is armed before anything goes wrong.
+func TestRegistry_PrometheusFormat_EventBusZerosAreEmitted(t *testing.T) {
+	// Arrange — a healthy broker: nobody watching, nothing dropped.
+	r := New()
+	r.SetEventBusProvider(func() (int, int64) { return 0, 0 })
+
+	// Act
+	var buf bytes.Buffer
+	if err := r.WritePrometheus(&buf); err != nil {
+		t.Fatal(err)
+	}
+	out := buf.String()
+
+	// Assert
+	for _, want := range []string{
+		"holocron_events_subscribers 0",
+		"holocron_events_dropped_total 0",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q; a zero-valued series must still be emitted:\n%s", want, out)
+		}
+	}
+}
+
+func TestRegistry_PrometheusFormat_NoEventBusProviderEmitsNoSeries(t *testing.T) {
+	// A broker built without an event bus has no subscriber count to
+	// report, which is different from reporting zero.
+	// Arrange
+	r := New()
+
+	// Act
+	var buf bytes.Buffer
+	if err := r.WritePrometheus(&buf); err != nil {
+		t.Fatal(err)
+	}
+	out := buf.String()
+
+	// Assert
+	for _, unwanted := range []string{
+		"holocron_events_subscribers",
+		"holocron_events_dropped_total",
+	} {
+		if strings.Contains(out, unwanted) {
+			t.Errorf("unexpected %q with no provider wired:\n%s", unwanted, out)
+		}
+	}
+}

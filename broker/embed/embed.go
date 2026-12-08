@@ -284,6 +284,12 @@ func NewMemory() *Broker {
 		broker.WithActivityTracker(activityTracker),
 	)
 	m.SetLagProvider(func() []metrics.LagSample { return core.LagSnapshot(context.Background()) })
+	// The bus already counted subscribers and drops; nothing a scrape
+	// could reach reported them, so a lossy event stream was invisible
+	// to monitoring.
+	m.SetEventBusProvider(func() (int, int64) {
+		return eventBus.SubscriberCount(), eventBus.DroppedEvents()
+	})
 	queues := brokerqueue.NewManager(
 		brokerqueue.WithNameExistsChecker(topicNameExistsIn(registry)),
 	)
@@ -490,6 +496,12 @@ func NewDisk(dir string, opts ...DiskOption) (*Broker, error) {
 
 	core := broker.New(store, registry, brokerOpts...)
 	m.SetLagProvider(func() []metrics.LagSample { return core.LagSnapshot(context.Background()) })
+	// The bus already counted subscribers and drops; nothing a scrape
+	// could reach reported them, so a lossy event stream was invisible
+	// to monitoring.
+	m.SetEventBusProvider(func() (int, int64) {
+		return eventBus.SubscriberCount(), eventBus.DroppedEvents()
+	})
 	// Broker exists now — wire its NotifyAppend back into the FSM so
 	// Raft-applied appends wake long-poll Fetch waiters on this node
 	// (leader and followers both). Also give the FSM the metrics
