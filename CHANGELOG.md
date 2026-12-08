@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.132.0 (2026-12-08)
+
+### Features
+
+- **broker:** read-only JSON inspection API (64c1cbf)
+
 ## 0.131.0 (2026-12-08)
 
 ### Features
