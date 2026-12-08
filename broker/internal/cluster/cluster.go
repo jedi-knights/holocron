@@ -51,6 +51,13 @@ type Config struct {
 	// captured logger to assert audit content; production passes the
 	// daemon's structured logger.
 	Logger *slog.Logger
+	// StreamLayer overrides the Raft inter-node transport. Non-nil
+	// takes precedence over the default TCP transport and over
+	// TLSConfig — if you set both, StreamLayer wins. Intended for
+	// Jepsen-style fault-injection tests that need to intercept
+	// Accept and Dial (e.g. simulating a true bidirectional network
+	// partition); do not set in production.
+	StreamLayer raft.StreamLayer
 }
 
 // Cluster is a Raft-replicated wrapper around an FSM. It exposes Apply
@@ -103,7 +110,15 @@ func New(cfg Config, fsm *FSM) (*Cluster, error) {
 		return nil, fmt.Errorf("cluster: resolve advertise %s: %w", advertise, err)
 	}
 	var transport *raft.NetworkTransport
-	if cfg.TLSConfig != nil {
+	switch {
+	case cfg.StreamLayer != nil:
+		transport = raft.NewNetworkTransportWithConfig(&raft.NetworkTransportConfig{
+			Stream:  cfg.StreamLayer,
+			MaxPool: 3,
+			Timeout: defaultRaftTimeout,
+			Logger:  nil,
+		})
+	case cfg.TLSConfig != nil:
 		stream, err := newTLSStreamLayer(addr.String(), advAddr, cfg.TLSConfig)
 		if err != nil {
 			return nil, fmt.Errorf("cluster: tls transport: %w", err)
@@ -114,7 +129,7 @@ func New(cfg Config, fsm *FSM) (*Cluster, error) {
 			Timeout: defaultRaftTimeout,
 			Logger:  nil,
 		})
-	} else {
+	default:
 		var err error
 		transport, err = raft.NewTCPTransport(addr.String(), advAddr, 3, defaultRaftTimeout, os.Stderr)
 		if err != nil {
