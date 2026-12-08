@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.122.0 (2026-12-08)
+
+### Features
+
+- **registry:** Avro compat checker (BACKWARD / FORWARD / FULL) (e6e254a)
+
 ## 0.121.0 (2026-12-08)
 
 ### Features
