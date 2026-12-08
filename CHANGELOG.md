@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.123.0 (2026-12-08)
+
+### Features
+
+- **registry:** Avro named-type and field aliases (20c39e8)
+
 ## 0.122.0 (2026-12-08)
 
 ### Features
