@@ -78,6 +78,32 @@ groups:
             Investigate client-side partition/offset state or the
             underlying store.
 
+  - name: holocron.fsm
+    rules:
+      # Any sustained FSM-apply error is a correctness alert, not an
+      # availability one: raft committed the command (quorum ack) but
+      # one node's local state failed to apply. On followers, raft
+      # silently drops the error — this counter is the only surface
+      # that reveals the divergence. Firing on reason="storage" is
+      # the classic disk-fault signature; reason="internal" usually
+      # means a programming bug.
+      - alert: HolocronFSMApplyErrors
+        expr: sum by (instance, reason) (rate(holocron_fsm_apply_errors_total{job="holocron"}[5m])) > 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Holocron FSM apply errors on {{ $labels.instance }} ({{ $labels.reason }})"
+          description: |
+            {{ $labels.instance }} has non-zero FSM-apply error rate
+            for reason `{{ $labels.reason }}` over 5 minutes. The
+            raft log committed the command cluster-wide but this
+            node's local state did not apply it — follower-side
+            errors are silently dropped by raft with no automatic
+            repair. Investigate the local storage layer. For
+            `reason="storage"` on a single node, consider replacing
+            the node (drain, wipe, rejoin).
+
   - name: holocron.lag
     rules:
       # 10_000 records is a reasonable "something is wrong" threshold for a

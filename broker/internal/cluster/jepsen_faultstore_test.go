@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/jedi-knights/holocron/broker/internal/metrics"
 	"github.com/jedi-knights/holocron/broker/internal/storage"
 	"github.com/jedi-knights/holocron/broker/internal/topic"
 	"github.com/jedi-knights/holocron/proto"
@@ -18,7 +19,12 @@ import (
 // disk-fault test can toggle one node's write path. The inner store
 // may be anything satisfying storage.Store — the fault-injection
 // behaviour is layered on by the caller (wrap with newFaultStore).
-func startClusterWithStores(t *testing.T, stores []*faultStore) []*node {
+//
+// Each node gets its own metrics.Registry wired into the FSM so
+// follower-side apply errors surface via holocron_fsm_apply_errors_total.
+// The returned metrics slice is in parallel to nodes: metrics[i] is
+// the registry for nodes[i].
+func startClusterWithStores(t *testing.T, stores []*faultStore) ([]*node, []*metrics.Registry) {
 	t.Helper()
 	n := len(stores)
 	addrs := make([]string, n)
@@ -30,10 +36,13 @@ func startClusterWithStores(t *testing.T, stores []*faultStore) []*node {
 		peers[i] = Peer{ID: fmt.Sprintf("n%d", i+1), Addr: addrs[i]}
 	}
 	nodes := make([]*node, n)
+	regs := make([]*metrics.Registry, n)
 	for i := range n {
 		dir := filepath.Join(t.TempDir(), peers[i].ID)
 		registry := topic.NewRegistry()
 		fsm := NewFSM(stores[i], registry)
+		regs[i] = metrics.New()
+		fsm.SetMetrics(regs[i])
 		cl, err := New(Config{
 			NodeID:    peers[i].ID,
 			BindAddr:  addrs[i],
@@ -67,7 +76,7 @@ func startClusterWithStores(t *testing.T, stores []*faultStore) []*node {
 			_ = n.cluster.Close()
 		}
 	})
-	return nodes
+	return nodes, regs
 }
 
 // faultStore wraps a storage.Store with a toggleable error gate on
