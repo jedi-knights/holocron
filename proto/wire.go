@@ -404,6 +404,13 @@ const (
 	CredentialJWT CredentialKind = 2
 )
 
+// MaxClientIDLen bounds the optional ClientID carried on a handshake.
+// The value is client-asserted and therefore attacker-controlled, so
+// the cap keeps an unbounded label out of the broker's connection
+// registry. Decoders drop a longer ID rather than rejecting the
+// connection; see decodeTrailingClientID.
+const MaxClientIDLen = 128
+
 // HandshakeRequest is the first message on every connection. Beyond
 // the wire version (used for compatibility checking), it carries the
 // client's authentication credential — a kind-tagged byte slice the
@@ -412,12 +419,57 @@ type HandshakeRequest struct {
 	Version        uint8
 	CredentialKind CredentialKind
 	Credential     []byte
+
+	// ClientID is an optional, advisory label the client chooses for
+	// itself, surfaced on the broker's inspection API so operators can
+	// tell connections apart. It is client-asserted and unverified:
+	// never use it for an authorization decision, as a map key, or as
+	// a metrics label. The trustworthy identity is the Principal
+	// derived from Credential. Empty means "not supplied", which is
+	// valid forever — the three sibling SDKs do not send it.
+	ClientID string
 }
 
 func (h HandshakeRequest) Encode() []byte {
 	b := []byte{h.Version, byte(h.CredentialKind)}
 	b = encodeBytes(b, h.Credential)
+	// Omitting the field when empty is load-bearing, not an
+	// optimization: appending unconditionally would change the
+	// canonical v1 handshake byte stream that all four SDKs have
+	// captured as fixtures, for no benefit. Guarded by
+	// TestHandshakeRequest_EmptyClientIDIsByteIdenticalToV1.
+	if h.ClientID != "" {
+		b = encodeString(b, h.ClientID)
+	}
 	return b
+}
+
+// decodeTrailingClientID reads the optional ClientID that follows the
+// credential.
+//
+// Anything unparseable — or longer than MaxClientIDLen — is reported as
+// "no client ID" rather than an error. That tolerance is deliberate and
+// required by two separate contracts: wire v1 promises trailing bytes
+// are ignored (docs/wire-v1.md), so a future SDK appending a different
+// field here must not break this decoder; and ClientID is advisory
+// metadata that never participates in an authorization decision, so
+// dropping it is safe where failing closed would be a self-inflicted
+// outage. Validation of untrusted input, so it returns a value rather
+// than panicking.
+func decodeTrailingClientID(b []byte) string {
+	if len(b) < 4 {
+		return ""
+	}
+	// Check the declared length before decodeString materializes the
+	// string, so a bogus prefix cannot allocate up to the frame cap.
+	if binary.BigEndian.Uint32(b[:4]) > MaxClientIDLen {
+		return ""
+	}
+	id, _, err := decodeString(b)
+	if err != nil {
+		return ""
+	}
+	return id
 }
 
 func DecodeHandshakeRequest(b []byte) (HandshakeRequest, error) {
@@ -435,7 +487,7 @@ func DecodeHandshakeRequest(b []byte) (HandshakeRequest, error) {
 	}
 	kind := CredentialKind(rest[0])
 	rest = rest[1:]
-	cred, _, err := decodeBytes(rest)
+	cred, n, err := decodeBytes(rest)
 	if err != nil {
 		return HandshakeRequest{}, fmt.Errorf("proto: handshake credential: %w", err)
 	}
@@ -443,6 +495,7 @@ func DecodeHandshakeRequest(b []byte) (HandshakeRequest, error) {
 		Version:        version,
 		CredentialKind: kind,
 		Credential:     cred,
+		ClientID:       decodeTrailingClientID(rest[n:]),
 	}, nil
 }
 

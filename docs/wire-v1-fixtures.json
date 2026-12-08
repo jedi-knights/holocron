@@ -13,6 +13,17 @@
       "hex": "0c010000000f6578616d706c652d6170692d6b6579"
     },
     {
+      "name": "HandshakeRequest+ClientID",
+      "about": "Same handshake carrying the optional trailing clientID. Omitted when empty, so the entry above is byte-identical to a pre-clientID client.",
+      "struct": {
+        "ClientID": "orders-ingest-7",
+        "CredentialKind": 1,
+        "Credential_b64": "ZXhhbXBsZS1hcGkta2V5",
+        "Version": 12
+      },
+      "hex": "0c010000000f6578616d706c652d6170692d6b65790000000f6f72646572732d696e676573742d37"
+    },
+    {
       "name": "ProduceRequest",
       "about": "Single record append to topic \"events\", partition 0.",
       "struct": {

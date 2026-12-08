@@ -2,7 +2,9 @@ package proto
 
 import (
 	"bytes"
+	"encoding/hex"
 	"errors"
+	"strings"
 	"testing"
 )
 
@@ -457,5 +459,130 @@ func TestDecodeHandshakeRequest_RejectsTruncated(t *testing.T) {
 	// version byte.
 	if _, err := DecodeHandshakeRequest(nil); err == nil {
 		t.Fatal("expected error for empty handshake buffer")
+	}
+}
+
+// --- clientID on the handshake -----------------------------------------
+//
+// clientID is an optional, advisory, client-asserted label carried as a
+// trailing field on HandshakeRequest. It is never an authorization
+// input — the trustworthy identity is the Principal derived from the
+// credential. The tests below pin the three properties the wire-v1
+// freeze depends on: round-trip, byte-identity when empty, and
+// tolerant decoding of anything unparseable in the trailing region.
+
+func TestHandshakeRequest_RoundTripClientID(t *testing.T) {
+	// Arrange
+	req := HandshakeRequest{
+		Version:        WireVersion,
+		Credential:     []byte("example-api-key"),
+		CredentialKind: CredentialAPIKey,
+		ClientID:       "orders-ingest-7",
+	}
+
+	// Act
+	got, err := DecodeHandshakeRequest(req.Encode())
+	if err != nil {
+		t.Fatalf("DecodeHandshakeRequest: %v", err)
+	}
+
+	// Assert
+	if got.ClientID != "orders-ingest-7" {
+		t.Errorf("ClientID: got %q, want %q", got.ClientID, "orders-ingest-7")
+	}
+	if !bytes.Equal(got.Credential, req.Credential) {
+		t.Errorf("Credential: got %q, want %q", got.Credential, req.Credential)
+	}
+	if got.CredentialKind != CredentialAPIKey {
+		t.Errorf("CredentialKind: got %d, want CredentialAPIKey", got.CredentialKind)
+	}
+}
+
+func TestHandshakeRequest_EmptyClientIDIsByteIdenticalToV1(t *testing.T) {
+	// Arrange: the canonical wire-v1 fixture from
+	// docs/wire-v1-fixtures.json — version 12, API-key credential
+	// "example-api-key". Every sibling SDK has this exact byte string
+	// captured as an expectation, so an empty ClientID MUST NOT append
+	// anything.
+	const goldenHex = "0c010000000f6578616d706c652d6170692d6b6579"
+	req := HandshakeRequest{
+		Version:        12,
+		Credential:     []byte("example-api-key"),
+		CredentialKind: CredentialAPIKey,
+	}
+
+	// Act
+	got := hex.EncodeToString(req.Encode())
+
+	// Assert
+	if got != goldenHex {
+		t.Errorf("Encode with empty ClientID changed the v1 byte stream:\n got %s\nwant %s", got, goldenHex)
+	}
+}
+
+func TestDecodeHandshakeRequest_UnparseableTrailerYieldsNoClientID(t *testing.T) {
+	// Arrange: a future SDK appends some *other* trailing field. The
+	// broker must read it as "no client ID" rather than refusing the
+	// connection — wire v1 promises trailing bytes are ignored, and
+	// clientID is advisory, so failing closed here would break
+	// forward compatibility for every client.
+	base := HandshakeRequest{
+		Version:        WireVersion,
+		Credential:     []byte("k"),
+		CredentialKind: CredentialAPIKey,
+	}.Encode()
+	trailer := []byte{0xde, 0xad, 0xbe, 0xef, 0x01, 0x02}
+
+	// Act
+	got, err := DecodeHandshakeRequest(append(base, trailer...))
+
+	// Assert
+	if err != nil {
+		t.Fatalf("unparseable trailer must not fail the handshake: %v", err)
+	}
+	if got.ClientID != "" {
+		t.Errorf("ClientID: got %q, want empty", got.ClientID)
+	}
+	if got.CredentialKind != CredentialAPIKey {
+		t.Errorf("CredentialKind: got %d, want CredentialAPIKey", got.CredentialKind)
+	}
+}
+
+func TestDecodeHandshakeRequest_ClientIDLengthBoundary(t *testing.T) {
+	tests := []struct {
+		name string
+		n    int
+		want bool // whether the ClientID survives decoding
+	}{
+		{name: "one below cap", n: MaxClientIDLen - 1, want: true},
+		{name: "exactly at cap", n: MaxClientIDLen, want: true},
+		{name: "one above cap", n: MaxClientIDLen + 1, want: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// Arrange
+			id := strings.Repeat("c", tt.n)
+			req := HandshakeRequest{
+				Version:        WireVersion,
+				Credential:     []byte("k"),
+				CredentialKind: CredentialAPIKey,
+				ClientID:       id,
+			}
+
+			// Act
+			got, err := DecodeHandshakeRequest(req.Encode())
+
+			// Assert
+			if err != nil {
+				t.Fatalf("over-long ClientID must not fail the handshake: %v", err)
+			}
+			if tt.want && got.ClientID != id {
+				t.Errorf("ClientID: got %d bytes, want %d", len(got.ClientID), tt.n)
+			}
+			if !tt.want && got.ClientID != "" {
+				t.Errorf("ClientID: got %d bytes, want it dropped", len(got.ClientID))
+			}
+		})
 	}
 }

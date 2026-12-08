@@ -80,7 +80,7 @@ func TestWireV1_ConformanceFixtures_RoundTripThroughGoEncoders(t *testing.T) {
 // is the desired signal.
 func roundTripForType(name string, raw []byte) ([]byte, error) {
 	switch name {
-	case "HandshakeRequest":
+	case "HandshakeRequest", "HandshakeRequest+ClientID":
 		v, err := DecodeHandshakeRequest(raw)
 		if err != nil {
 			return nil, err
