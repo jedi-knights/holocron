@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jedi-knights/holocron/broker/internal/storage"
 	"github.com/jedi-knights/holocron/proto"
 )
 
@@ -582,7 +583,6 @@ func assertCrossNodeLogEquality(t *testing.T, nodes []*node, topic string, parti
 	}
 }
 
-
 // TestJepsen_RollingFollowerRestartPreservesPerPartitionOrdering
 // proves that each follower can be taken offline and brought back —
 // as during a rolling maintenance restart — without losing or
@@ -734,6 +734,125 @@ func verifyContiguousKeysDisk(t *testing.T, n *diskNode, topic string, partition
 	}
 }
 
+// TestJepsen_DiskFaultDoesNotStallCluster proves cluster-level stall
+// tolerance when one follower's storage layer starts returning write
+// errors. The leader still has quorum (leader + one healthy
+// follower), so commits continue; the fault-injected follower's FSM
+// errors on every applyAppend during the fault window but raft
+// doesn't retry or repair — the follower develops store-level gaps.
+//
+// Invariant checked: the two healthy nodes stay in sync and keep
+// committing. Invariant NOT checked: cross-node convergence on the
+// fault-injected follower. The FSM's current applyAppend silently
+// drops storage errors (see fsm.go), so a fault-injected follower's
+// log has entries that aren't in its store, and no repair mechanism
+// fills them on heal. That's a separate design gap documented in
+// docs/jepsen/README.md — fixing it is out of scope for the fault
+// nemesis itself; the test documents the current contract.
+func TestJepsen_DiskFaultDoesNotStallCluster(t *testing.T) {
+	// Arrange — 3-node cluster, but the first follower (whichever
+	// node is not elected leader) wraps its store in a faultStore
+	// so we can toggle its write path.
+	store0 := storage.NewMemoryStore()
+	store1 := storage.NewMemoryStore()
+	store2 := storage.NewMemoryStore()
+	// Deliberately wrap all three stores so we can fault-inject any
+	// of them regardless of which node ends up leader. Only one gets
+	// Faulted during the test.
+	fstore0 := newFaultStore(store0)
+	fstore1 := newFaultStore(store1)
+	fstore2 := newFaultStore(store2)
+	stores := []*faultStore{fstore0, fstore1, fstore2}
+
+	nodes := startClusterWithStores(t, stores)
+	for _, n := range nodes {
+		if err := n.cluster.WaitForLeader(5 * time.Second); err != nil {
+			t.Fatalf("node %s: %v", n.id, err)
+		}
+	}
+	ldr := leader(t, nodes, 5*time.Second)
+	ctx := context.Background()
+
+	if _, err := ldr.cluster.Apply(ctx, EncodeCreateTopic(CreateTopicCommand{
+		Name:           "events",
+		PartitionCount: 1,
+	})); err != nil {
+		t.Fatalf("create topic: %v", err)
+	}
+
+	publish := func(i int) error {
+		_, err := ldr.cluster.Apply(ctx, EncodeAppend(AppendCommand{
+			Topic:     "events",
+			Partition: 0,
+			Offset:    OffsetUnstamped,
+			Record: proto.Record{
+				Key:   []byte(fmt.Sprintf("k%03d", i)),
+				Value: []byte(fmt.Sprintf("v%03d", i)),
+			},
+		}))
+		return err
+	}
+
+	// Act 1 — produce `beforeFault` records with every store healthy.
+	const beforeFault = 20
+	for i := range beforeFault {
+		if err := publish(i); err != nil {
+			t.Fatalf("pre-fault publish %d: %v", i, err)
+		}
+	}
+
+	// Pick a follower + its faultStore.
+	var victimIdx = -1
+	for i, n := range nodes {
+		if n.id != ldr.id {
+			victimIdx = i
+			break
+		}
+	}
+	if victimIdx < 0 {
+		t.Fatal("no follower found")
+	}
+	survivor := otherFollower(nodes, ldr.id, nodes[victimIdx].id)
+
+	// Nemesis — inject a write fault on the chosen follower's store.
+	stores[victimIdx].FailWrites(true)
+
+	// Act 2 — continue producing. Leader + healthy follower still
+	// hold quorum (2 of 3); writes must keep committing from the
+	// cluster's perspective. The fault-injected follower's FSM
+	// calls applyAppend → store.Append → errFaultInjected on each
+	// replicated entry; the error is logged and dropped.
+	const duringFault = 20
+	for i := beforeFault; i < beforeFault+duringFault; i++ {
+		if err := publish(i); err != nil {
+			t.Fatalf("during-fault publish %d: %v", i, err)
+		}
+	}
+
+	// Heal — restore the fault-injected follower's write path.
+	stores[victimIdx].FailWrites(false)
+
+	// Act 3 — post-heal producing continues to succeed.
+	const afterHeal = 10
+	for i := beforeFault + duringFault; i < beforeFault+duringFault+afterHeal; i++ {
+		if err := publish(i); err != nil {
+			t.Fatalf("post-heal publish %d: %v", i, err)
+		}
+	}
+
+	// Assert — the two healthy nodes stay in sync and hold every
+	// acked record. Leader stability is required (no election
+	// should have fired — quorum was preserved).
+	if !ldr.cluster.IsLeader() {
+		t.Errorf("leadership changed during disk fault on follower: leader %s is no longer leader", ldr.id)
+	}
+	expected := int64(beforeFault + duringFault + afterHeal)
+	verifyContiguousKeys(t, ldr, "events", 0, expected, 10*time.Second)
+	verifyContiguousKeys(t, survivor, "events", 0, expected, 10*time.Second)
+
+	// Note: no assertion on the fault-injected node's log — see
+	// docstring. The FSM doesn't repair silent storage-error gaps.
+}
 
 // otherFollower returns the node in `nodes` that is neither the leader
 // nor the victim. Panics (via test failure) if no such node exists —
