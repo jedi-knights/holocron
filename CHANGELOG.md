@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.136.0 (2026-12-08)
+
+### Features
+
+- **broker:** client.activity + group.rebalanced event kinds (992c39c)
+
 ## 0.135.0 (2026-12-08)
 
 ### Features
