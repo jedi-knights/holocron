@@ -44,6 +44,7 @@ type Transport struct {
 	dialTimeout time.Duration
 	tlsConfig   *tls.Config
 	credential  sdk.Credential
+	clientID    string
 
 	mu         sync.Mutex
 	rpc        *connection // shared connection for unary RPCs (produce, metadata, commit, create)
@@ -108,6 +109,21 @@ func WithCredential(cred sdk.Credential) Option {
 	return func(t *Transport) { t.credential = cred }
 }
 
+// WithClientID labels this Transport's connections with an advisory
+// name the broker surfaces on its inspection API, so an operator
+// looking at a list of connections can tell which service each one
+// belongs to. A service name is the useful value: "orders-ingest",
+// "billing-reconciler".
+//
+// It is not a credential and not an identity. The broker treats it as
+// unverified client-asserted metadata and never uses it for an
+// authorization decision — use WithCredential for that. Dial rejects a
+// value longer than proto.MaxClientIDLen; leaving it unset sends a
+// byte-identical handshake to one from an SDK that predates the field.
+func WithClientID(id string) Option {
+	return func(t *Transport) { t.clientID = id }
+}
+
 // Dial opens a network Transport to addr. The returned Transport is ready
 // for use; the underlying connection is established lazily on the first
 // RPC and reconnected on transport-level errors.
@@ -118,6 +134,12 @@ func Dial(addr string, opts ...Option) (*Transport, error) {
 	}
 	for _, opt := range opts {
 		opt(t)
+	}
+	// Fail loudly here rather than letting the broker drop an
+	// over-long clientID on decode: a silently-missing label is far
+	// harder to diagnose from the operator's side than a dial error.
+	if len(t.clientID) > proto.MaxClientIDLen {
+		return nil, fmt.Errorf("net: clientID is %d bytes, max %d", len(t.clientID), proto.MaxClientIDLen)
 	}
 	return t, nil
 }
@@ -875,7 +897,7 @@ func (t *Transport) dialAndHandshake(ctx context.Context) (*connection, error) {
 	if err != nil {
 		return nil, fmt.Errorf("net: dial %s: %w", t.addr, err)
 	}
-	c := newConnection(raw, t.credential)
+	c := newConnection(raw, t.credential, t.clientID)
 	if err := c.handshake(); err != nil {
 		_ = c.close()
 		return nil, err
@@ -895,6 +917,10 @@ type connection struct {
 	r          *bufio.Reader
 	w          *bufio.Writer
 	credential sdk.Credential
+	// clientID is the advisory label sent on the handshake. Immutable
+	// for the connection's lifetime; empty means "not supplied", which
+	// omits the field from the encoded handshake entirely.
+	clientID string
 
 	// writeMu serializes writes to w AND the nextReqID counter so
 	// that each caller gets a unique monotonic reqID and the write
@@ -941,12 +967,13 @@ type responseResult struct {
 	err  error
 }
 
-func newConnection(raw stdnet.Conn, credential sdk.Credential) *connection {
+func newConnection(raw stdnet.Conn, credential sdk.Credential, clientID string) *connection {
 	return &connection{
 		conn:       raw,
 		r:          bufio.NewReader(raw),
 		w:          bufio.NewWriter(raw),
 		credential: credential,
+		clientID:   clientID,
 		pending:    make(map[uint32]*pendingCall),
 		readerDone: make(chan struct{}),
 	}
@@ -961,6 +988,7 @@ func (c *connection) handshake() error {
 		Version:        proto.WireVersion,
 		CredentialKind: c.credential.Kind,
 		Credential:     c.credential.Bytes,
+		ClientID:       c.clientID,
 	}
 	body := hs.Encode()
 	// Handshake uses reqID=0 by convention — the broker doesn't echo
