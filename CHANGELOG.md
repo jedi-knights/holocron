@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.115.0 (2026-12-08)
+
+### Features
+
+- **jepsen:** majority-partition nemesis (86b13ed)
+
 ## 0.114.0 (2026-12-08)
 
 ### Features
