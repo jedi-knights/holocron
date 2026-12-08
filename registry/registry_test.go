@@ -723,3 +723,53 @@ func TestCheckCompatibility_RejectsUnknownMode(t *testing.T) {
 		t.Fatal("expected error for unknown compatibility mode")
 	}
 }
+
+// TestRegister_RejectsMalformedAvro — when the schema text
+// structurally signals Avro (top-level "type":"record" etc.),
+// Register runs it through the avro parser and rejects malformed
+// input before it lands on the schemas topic. Previously garbage
+// Avro slipped through as opaque text and would fail downstream at
+// every consumer that tried to use it.
+func TestRegister_RejectsMalformedAvro(t *testing.T) {
+	svc, _ := newServiceForTest(t)
+	ctx := context.Background()
+
+	// Record missing its required "name" field — valid JSON,
+	// invalid Avro.
+	_, err := svc.Register(ctx, "bad-avro", `{"type":"record","fields":[]}`)
+	if err == nil {
+		t.Fatal("expected error registering malformed Avro record (missing name)")
+	}
+	if !strings.Contains(err.Error(), "avro:") {
+		t.Errorf("error should mention avro: %v", err)
+	}
+}
+
+func TestRegister_AcceptsValidAvro(t *testing.T) {
+	svc, _ := newServiceForTest(t)
+	ctx := context.Background()
+
+	valid := `{"type":"record","name":"User","fields":[{"name":"id","type":"long"}]}`
+	if _, err := svc.Register(ctx, "users-value", valid); err != nil {
+		t.Fatalf("valid Avro rejected: %v", err)
+	}
+}
+
+// Non-Avro schemas (JSON Schema, Protobuf text, opaque strings)
+// pass through the detector untouched. Avro.Looks only trips on
+// "type":"record"/"enum"/"fixed"/"map" — JSON Schema's typical
+// "type":"object" does not match.
+func TestRegister_IgnoresNonAvroSchemas(t *testing.T) {
+	svc, _ := newServiceForTest(t)
+	ctx := context.Background()
+
+	jsonSchema := `{"type":"object","properties":{"id":{"type":"integer"}}}`
+	if _, err := svc.Register(ctx, "json-schema-subject", jsonSchema); err != nil {
+		t.Fatalf("JSON Schema rejected (should pass through): %v", err)
+	}
+
+	opaque := `arbitrary protobuf text or anything`
+	if _, err := svc.Register(ctx, "opaque-subject", opaque); err != nil {
+		t.Fatalf("opaque text rejected (should pass through): %v", err)
+	}
+}
