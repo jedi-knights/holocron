@@ -923,3 +923,79 @@ func TestCheckCompatibility_Avro_RenamedFieldWithAlias(t *testing.T) {
 		t.Errorf("field rename with alias pointing at V1's name should be BACKWARD compatible: %v", err)
 	}
 }
+
+// Protobuf fast path in CheckCompatibility — same shape as the Avro
+// tests. A shared tag that keeps the same wire group is compatible;
+// a wire-group change is not.
+
+func TestCheckCompatibility_Protobuf_BackwardAcceptsPromotion(t *testing.T) {
+	svc, _ := newServiceForTest(t)
+	ctx := context.Background()
+	v1 := `syntax = "proto3"; message User { int32 id = 1; }`
+	if _, err := svc.Register(ctx, "users-proto", v1); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.SetCompatibility(ctx, "users-proto", registry.CompatibilityBackward); err != nil {
+		t.Fatal(err)
+	}
+	v2 := `syntax = "proto3"; message User { int64 id = 1; }`
+	if _, err := svc.Register(ctx, "users-proto", v2); err != nil {
+		t.Errorf("int32 → int64 at same tag should be BACKWARD compatible: %v", err)
+	}
+}
+
+func TestCheckCompatibility_Protobuf_BackwardAcceptsNewFieldAtNewTag(t *testing.T) {
+	svc, _ := newServiceForTest(t)
+	ctx := context.Background()
+	v1 := `syntax = "proto3"; message User { int32 id = 1; }`
+	if _, err := svc.Register(ctx, "users-proto", v1); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.SetCompatibility(ctx, "users-proto", registry.CompatibilityBackward); err != nil {
+		t.Fatal(err)
+	}
+	v2 := `syntax = "proto3"; message User { int32 id = 1; string email = 2; }`
+	if _, err := svc.Register(ctx, "users-proto", v2); err != nil {
+		t.Errorf("new field at new tag should be BACKWARD compatible: %v", err)
+	}
+}
+
+func TestCheckCompatibility_Protobuf_BackwardRejectsWireGroupChange(t *testing.T) {
+	svc, _ := newServiceForTest(t)
+	ctx := context.Background()
+	v1 := `syntax = "proto3"; message User { int32 id = 1; }`
+	if _, err := svc.Register(ctx, "users-proto", v1); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.SetCompatibility(ctx, "users-proto", registry.CompatibilityBackward); err != nil {
+		t.Fatal(err)
+	}
+	v2 := `syntax = "proto3"; message User { string id = 1; }`
+	_, err := svc.Register(ctx, "users-proto", v2)
+	if err == nil {
+		t.Fatal("int32 → string at same tag should fail BACKWARD")
+	}
+	if !strings.Contains(err.Error(), "BACKWARD") {
+		t.Errorf("error should mention BACKWARD: %v", err)
+	}
+}
+
+func TestCheckCompatibility_Protobuf_ForwardRejectsEnumTagShift(t *testing.T) {
+	svc, _ := newServiceForTest(t)
+	ctx := context.Background()
+	v1 := `syntax = "proto3"; enum Status { UNKNOWN = 0; ACTIVE = 1; }`
+	if _, err := svc.Register(ctx, "status-proto", v1); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.SetCompatibility(ctx, "status-proto", registry.CompatibilityForward); err != nil {
+		t.Fatal(err)
+	}
+	v2 := `syntax = "proto3"; enum Status { UNKNOWN = 0; ACTIVE = 2; }`
+	_, err := svc.Register(ctx, "status-proto", v2)
+	if err == nil {
+		t.Fatal("enum tag shift under same name should fail FORWARD")
+	}
+	if !strings.Contains(err.Error(), "FORWARD") {
+		t.Errorf("error should mention FORWARD: %v", err)
+	}
+}
