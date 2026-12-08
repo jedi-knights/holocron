@@ -417,7 +417,12 @@ jobs:
           test "$(code "$events?account=")" = 400
 
           # The rejection names the offending value and the real kinds.
+          # Checking a newer kind too catches a Kind that was declared
+          # but never added to events.AllKinds, which would make it
+          # unfilterable on the real binary.
           curl -s "$events?kind=bogus" | grep -q 'topic.created'
+          curl -s "$events?kind=bogus" | grep -q 'client.activity'
+          curl -s "$events?kind=bogus" | grep -q 'group.rebalanced'
 
           # A valid filter still opens a stream. curl exits 28 on
           # --max-time against a stream that never ends, which is the
@@ -428,6 +433,38 @@ jobs:
           set -e
 
           echo "event-stream filters ok"
+
+      - name: Assert client.activity reports connection churn
+        run: |
+          set -e
+          events=http://127.0.0.1:9094/api/v1/events
+
+          # Subscribe first: the rollup reports churn per window, so a
+          # connection opened before the stream exists is accounted for
+          # in a window nobody was listening to.
+          curl -sN --max-time 6 "$events?kind=client.activity" > /tmp/churn.sse &
+          sse_pid=$!
+          sleep 1
+
+          # Each holocronctl invocation opens and closes one wire
+          # connection, which is exactly the churn being measured.
+          ./bin/holocronctl topic list --addr 127.0.0.1:9092 >/dev/null
+          ./bin/holocronctl topic list --addr 127.0.0.1:9092 >/dev/null
+
+          wait $sse_pid || true
+          if ! grep -q '"kind":"client.activity"' /tmp/churn.sse; then
+            echo "::error::no client.activity frame after two connections"
+            cat /tmp/churn.sse
+            exit 1
+          fi
+          # connected must be a real count, not a zero placeholder.
+          grep -q '"connected":[1-9]' /tmp/churn.sse || {
+            echo "::error::client.activity reported no connections"
+            cat /tmp/churn.sse
+            exit 1
+          }
+          cat /tmp/churn.sse
+          echo "client.activity ok"
 
       - name: Assert error codes and GET-only routing
         run: |

@@ -161,6 +161,15 @@ type Registry struct {
 	// see whether N clients each hold 1 call, or 1 client holds N.
 	openConnections atomic.Int64
 
+	// connectionsAccepted / connectionsClosed are the monotonic
+	// lifetime totals behind openConnections, which as a gauge cannot
+	// show churn: a broker that accepted and dropped ten thousand
+	// connections in a second looks identical to an idle one. The
+	// invariant open == accepted - closed holds by construction, since
+	// both are maintained by the Inc/Dec pair below.
+	connectionsAccepted atomic.Uint64
+	connectionsClosed   atomic.Uint64
+
 	produceErrors  errorCounters
 	fetchErrors    errorCounters
 	fsmApplyErrors errorCounters
@@ -264,10 +273,29 @@ func (r *Registry) InFlightRequests() int64 { return r.inFlightRequests.Load() }
 
 // IncOpenConnections records one accepted wire conn. Pair with
 // DecOpenConnections via defer.
-func (r *Registry) IncOpenConnections() { r.openConnections.Add(1) }
+func (r *Registry) IncOpenConnections() {
+	r.openConnections.Add(1)
+	r.connectionsAccepted.Add(1)
+}
 
 // DecOpenConnections records one closed wire conn.
-func (r *Registry) DecOpenConnections() { r.openConnections.Add(-1) }
+func (r *Registry) DecOpenConnections() {
+	r.openConnections.Add(-1)
+	r.connectionsClosed.Add(1)
+}
+
+// ConnectionTotals returns the lifetime accepted and closed counts.
+// Callers wanting per-window churn difference two reads; the counters
+// are monotonic so a missed read loses resolution, never events.
+func (r *Registry) ConnectionTotals() (accepted, closed uint64) {
+	// Read accepted first. Both counters only rise, so this ordering
+	// can momentarily under-report accepted relative to closed but
+	// never the reverse — a transiently negative "open" derived from
+	// the pair would be far more confusing than a transiently low one.
+	accepted = r.connectionsAccepted.Load()
+	closed = r.connectionsClosed.Load()
+	return accepted, closed
+}
 
 // OpenConnections returns the current open-conn count. Primary
 // surface is the Prometheus exposition; this accessor is for tests.
@@ -349,6 +377,18 @@ func (r *Registry) WritePrometheus(w io.Writer) error {
 		r.openConnections.Load()); err != nil {
 		return err
 	}
+	if err := writeUint64Counter(w,
+		"holocron_broker_connections_accepted_total",
+		"Total wire TCP connections accepted since this broker started.",
+		r.connectionsAccepted.Load()); err != nil {
+		return err
+	}
+	if err := writeUint64Counter(w,
+		"holocron_broker_connections_closed_total",
+		"Total wire TCP connections closed since this broker started.",
+		r.connectionsClosed.Load()); err != nil {
+		return err
+	}
 	if fn := r.loadLagProvider(); fn != nil {
 		if err := writeLagGauge(w, fn()); err != nil {
 			return err
@@ -359,6 +399,15 @@ func (r *Registry) WritePrometheus(w io.Writer) error {
 
 func writeInt64Gauge(w io.Writer, name, help string, v int64) error {
 	_, err := fmt.Fprintf(w, "# HELP %s %s\n# TYPE %s gauge\n%s %d\n",
+		name, help, name, name, v)
+	return err
+}
+
+// writeUint64Counter emits a monotonic counter. Distinct from
+// writeInt64Gauge only in the TYPE line, which is what tells Prometheus
+// rate() is meaningful over this series.
+func writeUint64Counter(w io.Writer, name, help string, v uint64) error {
+	_, err := fmt.Fprintf(w, "# HELP %s %s\n# TYPE %s counter\n%s %d\n",
 		name, help, name, name, v)
 	return err
 }

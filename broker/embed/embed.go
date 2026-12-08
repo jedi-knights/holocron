@@ -203,10 +203,14 @@ type Broker struct {
 	stopActivityEmit   context.CancelFunc
 	activityEmitDoneCh chan struct{}
 	activityInterval   time.Duration
-	queues             *brokerqueue.Manager
-	pubsub             *pubsub.Router
-	sessions           *session.Store
-	mqttListener       *mqtt.Listener
+	// clientChurn turns the metrics registry's monotonic connection
+	// totals into the per-window deltas client.activity reports. Zero
+	// value is ready to use.
+	clientChurn  clientChurn
+	queues       *brokerqueue.Manager
+	pubsub       *pubsub.Router
+	sessions     *session.Store
+	mqttListener *mqtt.Listener
 	// pubsubDropped is the broker-global pub/sub drop metric.
 	// Incremented every time a slow subscriber's buffer overflows
 	// (ADR-0011). Exposed via SweepPubSubDropped for tests.
@@ -268,9 +272,10 @@ type ClusterConfig struct {
 func NewMemory() *Broker {
 	store := storage.NewMemoryStore()
 	registry := topic.NewRegistry()
-	gm := groups.NewManager(groups.NewMemoryOffsetStore(), registry.PartitionsFor)
 	m := metrics.New()
 	eventBus := events.NewBus()
+	gm := groups.NewManager(groups.NewMemoryOffsetStore(), registry.PartitionsFor,
+		groups.WithRebalanceObserver(publishRebalance(eventBus)))
 	activityTracker := events.NewActivityTracker()
 	core := broker.New(store, registry,
 		broker.WithGroupManager(gm),
@@ -433,7 +438,12 @@ func NewDisk(dir string, opts ...DiskOption) (*Broker, error) {
 	if err != nil {
 		return nil, fmt.Errorf("offsets store: %w", err)
 	}
-	gm := groups.NewManager(offsetsStore, registry.PartitionsFor)
+	// Constructed ahead of the group manager, which notifies it on
+	// every rebalance. The bus has no dependencies of its own, so
+	// hoisting it is the smallest way to satisfy that ordering.
+	eventBus := events.NewBus()
+	gm := groups.NewManager(offsetsStore, registry.PartitionsFor,
+		groups.WithRebalanceObserver(publishRebalance(eventBus)))
 
 	// Persist producer-idempotency dedup checkpoints to a single-
 	// partition `__holocron_dedup` topic so retries that span a
@@ -446,7 +456,6 @@ func NewDisk(dir string, opts ...DiskOption) (*Broker, error) {
 	}
 
 	m := metrics.New()
-	eventBus := events.NewBus()
 	activityTracker := events.NewActivityTracker()
 	brokerOpts := []broker.Option{
 		broker.WithGroupManager(gm),

@@ -44,6 +44,34 @@ const (
 	// emit nothing so the stream stays quiet when the broker is
 	// quiet.
 	KindTopicActivity Kind = "topic.activity"
+
+	// KindClientActivity fires on the same background tick as
+	// KindTopicActivity, reporting wire-connection churn for the
+	// window: how many opened, how many closed, and how many are
+	// open now.
+	//
+	// It is deliberately a rollup rather than one event per
+	// connection. The bus holds a fixed buffer per subscriber and
+	// drops on full, so a reconnect storm emitting per-connection
+	// events would evict every other kind for every subscriber
+	// exactly when an operator most needs to see them. One event
+	// per tick is bounded no matter how violent the churn, and a
+	// dashboard renders a count regardless.
+	//
+	// The counts are broker-wide and span every account, so the
+	// event carries no Account and is therefore invisible to an
+	// account-scoped subscriber. Connection totals are operator
+	// information.
+	KindClientActivity Kind = "client.activity"
+
+	// KindGroupRebalanced fires when a consumer group's generation
+	// advances — a member joined, a member was evicted as stale, or
+	// the subscribed topic set grew. It is the one state change a
+	// dashboard cannot poll fast enough to feel live, and it is
+	// naturally rate-limited by the rebalance itself.
+	//
+	// A group spans topics, so the event carries no Topic.
+	KindGroupRebalanced Kind = "group.rebalanced"
 )
 
 // AllKinds lists every Kind the broker publishes. Code that validates
@@ -59,14 +87,21 @@ var AllKinds = []Kind{
 	KindTopicUpdated,
 	KindTopicDeleted,
 	KindTopicActivity,
+	KindClientActivity,
+	KindGroupRebalanced,
 }
 
 // Event is one lifecycle fact. Timestamp is UTC. Kind-specific
 // fields are optional and `omitempty` — the JSON a watcher sees
 // contains only the fields relevant to that kind.
 type Event struct {
-	Kind      Kind      `json:"kind"`
-	Topic     string    `json:"topic"`
+	Kind Kind `json:"kind"`
+	// Topic is omitted when empty. Every topic.* kind always sets it,
+	// so their payloads are unchanged; the broker-wide kinds
+	// (client.activity) and the group-scoped ones (group.rebalanced)
+	// have no single topic and must not report a blank one — a client
+	// keying rows on topic would otherwise render an empty row.
+	Topic     string    `json:"topic,omitempty"`
 	Timestamp time.Time `json:"at"`
 
 	// PartitionCount is set on KindTopicCreated.
@@ -82,6 +117,18 @@ type Event struct {
 
 	// Account is the owning tenant account, empty for anonymous.
 	Account string `json:"account,omitempty"`
+
+	// Clients is set only on KindClientActivity. A pointer so the
+	// whole object is absent on other kinds while its own fields stay
+	// present-and-zero when they are genuinely zero — `omitempty` on
+	// the counts themselves would make "nothing connected" and "this
+	// kind does not report connections" the same JSON.
+	Clients *ClientActivity `json:"clients,omitempty"`
+
+	// Rebalance is set only on KindGroupRebalanced, and is a pointer
+	// for the same reason as Clients: generation and member count are
+	// meaningful at zero.
+	Rebalance *GroupRebalance `json:"rebalance,omitempty"`
 
 	// WindowMs is the width of the aggregation window in
 	// milliseconds, set only on KindTopicActivity.
@@ -104,6 +151,27 @@ type Event struct {
 // up and drops; 64 fits bursts of a few dozen topic ops without
 // stalling.
 const subscriberBuffer = 64
+
+// ClientActivity reports wire-connection churn over one activity
+// window. Connected and Disconnected are deltas for the window; Open is
+// a level read at the end of it, so Open is not a running total of the
+// other two.
+//
+// MQTT and MQTT-WebSocket connections terminate in a different listener
+// and are not counted here.
+type ClientActivity struct {
+	Connected    int64 `json:"connected"`
+	Disconnected int64 `json:"disconnected"`
+	Open         int64 `json:"open"`
+}
+
+// GroupRebalance reports a consumer group's new generation and the
+// member count it was computed for.
+type GroupRebalance struct {
+	Group       string `json:"group"`
+	Generation  int32  `json:"generation"`
+	MemberCount int    `json:"member_count"`
+}
 
 // Bus is the fan-out point. Zero value is ready — nil receiver
 // methods on *Bus are no-ops so callers can hold *Bus without

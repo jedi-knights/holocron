@@ -45,12 +45,14 @@ func (b *Broker) startActivityEmitter() {
 // topic with activity in the window. Exported-but-unexported — the
 // test helper FlushActivity drives this synchronously.
 func (b *Broker) emitActivity() {
+	windowMs := b.activityInterval.Milliseconds()
+	now := time.Now().UTC()
+	b.emitClientActivity(now, windowMs)
+
 	samples := b.activityTracker.SnapshotAndReset()
 	if len(samples) == 0 {
 		return
 	}
-	windowMs := b.activityInterval.Milliseconds()
-	now := time.Now().UTC()
 	for _, s := range samples {
 		// Stamp the owning account so account-scoped subscribers can
 		// filter. One registry read per active topic per tick — the
@@ -72,6 +74,36 @@ func (b *Broker) emitActivity() {
 			Account:         account,
 		})
 	}
+}
+
+// emitClientActivity publishes one client.activity rollup when wire
+// connections opened or closed during the window. A quiet broker emits
+// nothing, matching topic.activity — otherwise every idle deployment
+// ships an event every second forever.
+//
+// The event carries no Account deliberately: the counts aggregate every
+// tenant on the broker, so there is no account they belong to, and the
+// empty value is what keeps them out of an account-scoped subscriber's
+// stream. Connection totals are operator information.
+func (b *Broker) emitClientActivity(now time.Time, windowMs int64) {
+	if b.metrics == nil || b.eventBus == nil {
+		return
+	}
+	accepted, closed := b.metrics.ConnectionTotals()
+	connected, disconnected, open := b.clientChurn.drain(accepted, closed)
+	if connected == 0 && disconnected == 0 {
+		return
+	}
+	b.eventBus.Publish(events.Event{
+		Kind:      events.KindClientActivity,
+		Timestamp: now,
+		WindowMs:  windowMs,
+		Clients: &events.ClientActivity{
+			Connected:    connected,
+			Disconnected: disconnected,
+			Open:         open,
+		},
+	})
 }
 
 // FlushActivity drains the activity tracker and emits events
