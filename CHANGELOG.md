@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.125.0 (2026-12-08)
+
+### Features
+
+- **registry:** Protobuf compat checker (BACKWARD / FORWARD / FULL) (250f5a1)
+
 ## 0.124.0 (2026-12-08)
 
 ### Features
