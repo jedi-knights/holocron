@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.126.0 (2026-12-08)
+
+### Features
+
+- **broker:** expose in-flight-request + open-connection gauges (7d15898)
+
 ## 0.125.0 (2026-12-08)
 
 ### Features
