@@ -67,6 +67,7 @@ What's shipped today:
 - Optional schema registry (Confluent-shape HTTP API)
 - Stream-processing DSL with stateful operators, windows, joins
 - `holocronctl` operator CLI with full inspection + management surface, `--json` everywhere
+- **Read-only inspection API** (`holocrond --admin-listen :9094`) — JSON over HTTP under `/api/v1`: topics and watermarks, message pages, consumer groups with lag, and connected clients. GET-only by construction, account-scoped, and gated on the `admin` JWT scope; it refuses to start unauthenticated unless you say so explicitly. Built for out-of-tree dashboards — see the [operator guide](docs/operator-guide.md#inspection-api).
 - MQTT 5.0 wire adapter (`holocrond --mqtt-listen :1883`): QoS 0/1/2, retained messages, shared subscriptions, session takeover, Will messages (with delay), topic alias, property pass-through, `$SYS/broker/*` observability per Section 4.7.2, TLS, `UserName`/`Password` auth via `--mqtt-credentials-file` — compliant client libraries (Paho, mosquitto's clients, HiveMQ) connect without translation. See [docs/multimodel/roadmap.md](docs/multimodel/roadmap.md#milestone-4--mqtt-50-wire-adapter) for the slice-by-slice compliance surface.
 - SDKs beyond Go — hand-written against the stable v1 wire protocol, same semantics as the in-tree Go SDK:
   - [**holocron-python**](https://github.com/jedi-knights/holocron-python) — Python
