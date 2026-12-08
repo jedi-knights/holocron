@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/jedi-knights/holocron/proto"
+	"github.com/jedi-knights/holocron/registry/avro"
 	"github.com/jedi-knights/holocron/sdk"
 )
 
@@ -391,6 +392,16 @@ func (s *Service) applyRecord(r proto.Record) error {
 // across instances may still produce duplicate records, which the
 // replay path will deduplicate by offset).
 func (s *Service) Register(ctx context.Context, subject, schemaText string) (int, error) {
+	// Reject structurally invalid Avro at register time. Detection is
+	// narrow — only unambiguous Avro signals (record/enum/fixed/map
+	// at the top level) trigger the parse — so JSON Schema and
+	// Protobuf schemas pass through untouched. See avro.Looks.
+	if avro.Looks(schemaText) {
+		if _, err := avro.Parse(schemaText); err != nil {
+			return 0, fmt.Errorf("registry: %w", err)
+		}
+	}
+
 	s.mu.RLock()
 	versions := s.bySubject[subject]
 	if n := len(versions); n > 0 && versions[n-1].Schema == schemaText {
