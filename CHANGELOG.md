@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.116.0 (2026-12-08)
+
+### Features
+
+- **jepsen:** rolling follower-restart nemesis (2fc7945)
+
 ## 0.115.0 (2026-12-08)
 
 ### Features
