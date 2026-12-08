@@ -583,6 +583,158 @@ func assertCrossNodeLogEquality(t *testing.T, nodes []*node, topic string, parti
 }
 
 
+// TestJepsen_RollingFollowerRestartPreservesPerPartitionOrdering
+// proves that each follower can be taken offline and brought back —
+// as during a rolling maintenance restart — without losing or
+// duplicating records on the restarted node. Uses the disk-backed
+// harness so state actually survives a close/reopen cycle (the
+// in-memory harness used by the other Jepsen tests loses records
+// on Close).
+//
+// Depends on stamped offsets: each AppendCommand carries a specific
+// offset so the FSM's Stage 9 dedup guard skips duplicate re-applies
+// on raft log replay. OffsetUnstamped would duplicate records on
+// every restart.
+//
+// Only followers restart. Rolling the leader into a restart adds
+// election dynamics that belong to a separate slice.
+func TestJepsen_RollingFollowerRestartPreservesPerPartitionOrdering(t *testing.T) {
+	// Arrange — disk-backed 3-node cluster.
+	nodes := startDiskCluster(t, 3)
+	for _, n := range nodes {
+		if err := n.cluster.WaitForLeader(5 * time.Second); err != nil {
+			t.Fatalf("node %s: %v", n.id, err)
+		}
+	}
+	ldr := leaderDisk(t, nodes, 5*time.Second)
+	ctx := context.Background()
+
+	if _, err := ldr.cluster.Apply(ctx, EncodeCreateTopic(CreateTopicCommand{
+		Name:           "events",
+		PartitionCount: 1,
+	})); err != nil {
+		t.Fatalf("create topic: %v", err)
+	}
+
+	// publish stamps the offset explicitly so FSM dedup fires on
+	// raft log replay after a node restart. nextOffset tracks the
+	// next slot — raft serializes applies so leader-side stamping
+	// matches the committed order.
+	var nextOffset int64
+	publish := func(i int) error {
+		off := nextOffset
+		_, err := ldr.cluster.Apply(ctx, EncodeAppend(AppendCommand{
+			Topic:     "events",
+			Partition: 0,
+			Offset:    off,
+			Record: proto.Record{
+				Key:   []byte(fmt.Sprintf("k%03d", i)),
+				Value: []byte(fmt.Sprintf("v%03d", i)),
+			},
+		}))
+		if err == nil {
+			nextOffset++
+		}
+		return err
+	}
+
+	// Act 1 — produce initial records with all nodes healthy.
+	const initial = 20
+	for i := range initial {
+		if err := publish(i); err != nil {
+			t.Fatalf("initial publish %d: %v", i, err)
+		}
+	}
+
+	// Act 2 — roll each follower through a close+reopen cycle,
+	// producing between cycles so each restarted node has non-zero
+	// catch-up on rejoin.
+	cursor := initial
+	const perRoll = 10
+	for _, target := range nodes {
+		if target.id == ldr.id {
+			continue
+		}
+
+		// Close the follower.
+		if err := target.cluster.Close(); err != nil {
+			t.Fatalf("close %s: %v", target.id, err)
+		}
+		target.cluster = nil
+
+		// Produce during the outage. Leader + surviving follower
+		// hold quorum (2 of 3) — writes must commit.
+		for i := cursor; i < cursor+perRoll; i++ {
+			if err := publish(i); err != nil {
+				t.Fatalf("during-restart publish %d (node %s down): %v", i, target.id, err)
+			}
+		}
+		cursor += perRoll
+
+		// Reopen the follower — raft log replay through the FSM
+		// rebuilds the on-disk FileStore via the dedup guard.
+		reopenDiskNode(t, target)
+	}
+
+	// Act 3 — one more healthy batch so the test asserts on a
+	// post-rejoin workload too.
+	for i := cursor; i < cursor+perRoll; i++ {
+		if err := publish(i); err != nil {
+			t.Fatalf("final publish %d: %v", i, err)
+		}
+	}
+	cursor += perRoll
+
+	// Assert — all three nodes converge on `cursor` records with
+	// contiguous offsets starting at 0 and keys in production order.
+	expected := int64(cursor)
+	for _, n := range nodes {
+		verifyContiguousKeysDisk(t, n, "events", 0, expected, 20*time.Second)
+	}
+}
+
+// verifyContiguousKeysDisk is verifyContiguousKeys for diskNode.
+// Factored out because node and diskNode have different concrete
+// types; refactoring to a shared interface is premature with just
+// two shapes.
+func verifyContiguousKeysDisk(t *testing.T, n *diskNode, topic string, partition int32, want int64, timeout time.Duration) {
+	t.Helper()
+	p := proto.PartitionRef{Topic: topic, Index: partition}
+	ctx := context.Background()
+	deadline := time.Now().Add(timeout)
+	var hw int64
+	for time.Now().Before(deadline) {
+		hw, _ = n.store.HighWater(ctx, p)
+		if hw >= want {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if hw < want {
+		t.Errorf("node %s high water = %d, want %d (replay did not settle)", n.id, hw, want)
+		return
+	}
+	records, err := n.store.Read(ctx, p, 0, int(want))
+	if err != nil {
+		t.Errorf("node %s read: %v", n.id, err)
+		return
+	}
+	if int64(len(records)) != want {
+		t.Errorf("node %s read returned %d records, want %d", n.id, len(records), want)
+		return
+	}
+	for i, r := range records {
+		if r.Offset != int64(i) {
+			t.Errorf("node %s record %d: offset=%d, want %d (contiguity violated)", n.id, i, r.Offset, i)
+		}
+		wantKey := fmt.Sprintf("k%03d", i)
+		if string(r.Key) != wantKey {
+			t.Errorf("node %s record %d: key=%q, want %q (production order violated)", n.id, i, r.Key, wantKey)
+		}
+	}
+}
+
+
 // otherFollower returns the node in `nodes` that is neither the leader
 // nor the victim. Panics (via test failure) if no such node exists —
 // the caller wouldn't have a cluster to assert against.

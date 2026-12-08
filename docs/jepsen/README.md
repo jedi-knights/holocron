@@ -30,21 +30,25 @@ We do **not** test:
 
 The first wave of tests lives in-tree as Go tests under
 [`broker/internal/cluster/`](../../broker/internal/cluster/),
-using three harnesses, each suited to a class of nemesis:
+using one of four harnesses, each suited to a class of nemesis:
 
 - `startCluster(t, 3)` — plain 3-node raft cluster for crash
-  nemeses. Nemesis = `cluster.Close()`.
+  nemeses. Nemesis = `cluster.Close()`. In-memory storage; state
+  does not survive restart.
 - `startClusterWithProxies(t, 3)` — adds a per-node TCP proxy in
   front of each raft listener, for minority-partition nemeses.
   Asymmetric: blocks peer→node inbound only.
 - `startClusterWithStreamLayers(t, 3)` — injects a custom
-  `raft.StreamLayer` into the raft transport (via the new
-  `cluster.Config.StreamLayer` seam) so Accept AND Dial both run
-  through controllable glue. Bidirectional: fully isolates a node
-  in both directions, needed for majority-partition nemeses where
-  asymmetric isolation lets nodes chain via unblocked intermediaries.
+  `raft.StreamLayer` via the `cluster.Config.StreamLayer` seam so
+  Accept AND Dial both run through controllable glue. Bidirectional
+  isolation, needed for majority-partition nemeses.
+- `startDiskCluster(t, 3)` — disk-backed `storage.FileStore` per
+  node so records survive a close/reopen cycle. Required for
+  rolling-restart nemeses; tests must stamp offsets so the FSM's
+  Stage 9 dedup guard fires on replay (OffsetUnstamped would
+  duplicate records).
 
-All three harnesses boot a real `hashicorp/raft` cluster on loopback
+All four harnesses boot a real `hashicorp/raft` cluster on loopback
 TCP with real replication and real leader election.
 
 **Why not Clojure Jepsen framework?** Jepsen (the framework) adds a
@@ -92,10 +96,10 @@ Each report includes:
 | Follower crash (single-node loss, no election) | #210 | shipped |
 | Network partition (minority, reversible) | #211 | shipped |
 | Repeated partition (oscillating fault) | #212 | shipped |
-| Majority partition (2 of 3 isolated, bidirectional) | this PR | in flight |
+| Majority partition (2 of 3 isolated, bidirectional) | #213 | shipped |
+| Rolling follower restart (disk-backed, state survives) | this PR | in flight |
 | Clock skew | TBD | planned — needs raft clock-injection seam |
-| Disk-full / slow-disk | TBD | planned — needs disk-backed harness |
-| Rolling restart across all nodes | TBD | planned — needs disk-backed harness |
+| Disk-full / slow-disk | TBD | planned — needs fault-injecting FileStore wrapper |
 
 ## Running
 
