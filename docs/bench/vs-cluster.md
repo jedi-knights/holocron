@@ -215,6 +215,9 @@ Fixes map cleanly:
 
 None of the three are speculative for this codebase — they are the
 standard knobs for `hashicorp/raft`-based brokers at this stage.
+Tracked in [#233](https://github.com/jedi-knights/holocron/issues/233)
+(batched apply) and [#236](https://github.com/jedi-knights/holocron/issues/236)
+(timeouts + fsync).
 
 ## What this means
 
@@ -294,17 +297,18 @@ Redpanda R=3 is to be a fair fight.
 
 Directly actionable from this snapshot:
 
-1. **Batched Raft apply** — add an `AppendBatchCommand` variant and
-   wire `handleProduceBatch` and `publishClustered` to apply N
-   records in one Raft log entry. Expected to flip the batched-row
-   ratios from 24,000× / 6,830× / 1,278× / 215× toward the single-
-   record row's 773× / 667× / 467× / 191× (and better, since the
-   bytes-per-entry amortization kicks in too).
-2. **Raft tuning for sustained-load stability** — raise
-   `HeartbeatTimeout` and `ElectionTimeout` to 2-3 s from the 1 s
-   default, and move `raft-boltdb` fsync off the hot Apply path.
-   The 10 KiB percentile size that failed with "leadership lost"
-   is the direct symptom this addresses.
+1. **Batched Raft apply** ([#233](https://github.com/jedi-knights/holocron/issues/233)) —
+   add an `AppendBatchCommand` variant and wire `handleProduceBatch`
+   and `publishClustered` to apply N records in one Raft log entry.
+   Expected to flip the batched-row ratios from 24,000× / 6,830× /
+   1,278× / 215× toward the single-record row's 773× / 667× / 467× /
+   191× (and better, since the bytes-per-entry amortization kicks in
+   too).
+2. **Raft tuning for sustained-load stability** ([#236](https://github.com/jedi-knights/holocron/issues/236)) —
+   raise `HeartbeatTimeout` and `ElectionTimeout` to 2-3 s from the
+   1 s default, and move `raft-boltdb` fsync off the hot Apply path.
+   The 10 KiB percentile size that failed with "leadership lost" is
+   the direct symptom this addresses.
 3. **Linux bare-metal target** — removes the macOS APFS fsync
    latency on both sides. Absolute numbers should narrow toward
    lower-µs/lower-ms territory.
