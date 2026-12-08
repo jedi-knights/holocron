@@ -12,8 +12,7 @@
 #       static_configs:
 #         - targets: ["localhost:9093"]
 #
-# Scope: reachability + per-RPC error rate + consumer lag. Latency
-# alerts still need histogram instrumentation that doesn't exist yet.
+# Scope: reachability + per-RPC error rate + consumer lag + p95 latency.
 # See `docs/roadmap.md` for the widening plan.
 groups:
   - name: holocron.reachability
@@ -100,6 +99,45 @@ groups:
             producer throughput, or a slow handler on the hot partition.
             Tune the 10_000 threshold to match the workload before
             promoting to production.
+
+  - name: holocron.latency
+    rules:
+      # p95 produce latency over a 5m window. 50ms is a reasonable
+      # alert threshold for a healthy single-node broker on the wire
+      # (bench numbers put 1KiB network publish at ~30µs); tune per
+      # workload before promoting past alpha. histogram_quantile
+      # requires sum by (le) around a rate() of *_bucket.
+      - alert: HolocronProduceP95LatencyHigh
+        expr: |
+          histogram_quantile(0.95,
+            sum by (le) (rate(holocron_produce_duration_seconds_bucket{job="holocron"}[5m]))
+          ) > 0.05
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Holocron produce p95 latency > 50ms"
+          description: |
+            {{ $labels.instance }} has produce handler p95 latency over
+            50 ms for 10 minutes. Likely causes: storage backend slow
+            (disk stall, fsync cost), replication/Raft stalls in
+            cluster mode, or sustained GC pressure.
+
+      - alert: HolocronFetchP95LatencyHigh
+        expr: |
+          histogram_quantile(0.95,
+            sum by (le) (rate(holocron_fetch_duration_seconds_bucket{job="holocron"}[5m]))
+          ) > 0.05
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Holocron fetch p95 latency > 50ms"
+          description: |
+            {{ $labels.instance }} has fetch handler p95 latency over
+            50 ms for 10 minutes. Likely causes: cold-segment reads
+            (disk cache misses), large maxRecords batches, or GC
+            pressure.
 
   # Optional activity alert. Commented out by default because a broker
   # with no traffic is a valid state (dev, staging, cold-standby). Enable

@@ -161,6 +161,18 @@ func (b *Broker) incFetchError(reason metrics.ErrorReason) {
 	}
 }
 
+func (b *Broker) observeProduceDuration(start time.Time) {
+	if b.metrics != nil {
+		b.metrics.ObserveProduceDuration(time.Since(start))
+	}
+}
+
+func (b *Broker) observeFetchDuration(start time.Time) {
+	if b.metrics != nil {
+		b.metrics.ObserveFetchDuration(time.Since(start))
+	}
+}
+
 // New returns a Broker wired to the given Store and Registry.
 func New(store storage.Store, registry *topic.Registry, opts ...Option) *Broker {
 	b := &Broker{
@@ -252,6 +264,8 @@ func (b *Broker) AppendNotify(p proto.PartitionRef) <-chan struct{} {
 // Raft. Followers return ErrNotLeader; the network server translates this
 // into a wire-level redirect.
 func (b *Broker) Publish(ctx context.Context, p proto.PartitionRef, r proto.Record) (int64, error) {
+	start := time.Now()
+	defer b.observeProduceDuration(start)
 	if err := b.validate(p); err != nil {
 		b.incProduceError(metrics.ErrReasonValidation)
 		return 0, err
@@ -446,6 +460,8 @@ func (b *Broker) DeleteTopic(name string) error {
 // in-process Subscribe channel-fan-out is not the right shape over the
 // wire, where consumers control their own polling cadence.
 func (b *Broker) Read(ctx context.Context, p proto.PartitionRef, fromOffset int64, maxRecords int) ([]proto.Record, error) {
+	start := time.Now()
+	defer b.observeFetchDuration(start)
 	if err := b.validate(p); err != nil {
 		b.incFetchError(metrics.ErrReasonValidation)
 		return nil, err

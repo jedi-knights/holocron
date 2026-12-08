@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestRegistry_PrometheusFormat(t *testing.T) {
@@ -156,5 +157,69 @@ func TestRegistry_PrometheusFormat_NoLagProviderEmitsNoSeries(t *testing.T) {
 	// Assert — no gauge line at all when no provider is wired.
 	if strings.Contains(out, "holocron_consumer_lag") {
 		t.Errorf("unexpected holocron_consumer_lag in output when no provider set:\n%s", out)
+	}
+}
+
+// Histogram exposition is cumulative: each bucket counts observations
+// whose value is <= its upper bound, plus a trailing +Inf bucket equal
+// to the total count. The test observes four durations straddling
+// several buckets and asserts the cumulative counts, the _sum (in
+// seconds), and the _count.
+func TestRegistry_PrometheusFormat_IncludesDurationHistograms(t *testing.T) {
+	// Arrange — four produce observations: 10µs, 200µs, 3ms, 50ms.
+	// Expected cumulative bucket counts:
+	//   le=50µs    1 (just 10µs)
+	//   le=100µs   1
+	//   le=250µs   2 (10µs, 200µs)
+	//   le=500µs   2
+	//   le=1ms     2
+	//   le=5ms     3 (adds 3ms)
+	//   le=10ms    3
+	//   le=50ms    4 (adds 50ms exactly)
+	//   le=100ms   4
+	//   le=500ms   4
+	//   le=1s      4
+	//   le=+Inf    4
+	r := New()
+	for _, d := range []time.Duration{10 * time.Microsecond, 200 * time.Microsecond, 3 * time.Millisecond, 50 * time.Millisecond} {
+		r.ObserveProduceDuration(d)
+	}
+	// Two fetch observations: 1ms, 100ms.
+	r.ObserveFetchDuration(1 * time.Millisecond)
+	r.ObserveFetchDuration(100 * time.Millisecond)
+
+	// Act
+	var buf bytes.Buffer
+	if err := r.WritePrometheus(&buf); err != nil {
+		t.Fatal(err)
+	}
+	out := buf.String()
+
+	// Assert — produce histogram.
+	for _, want := range []string{
+		"# TYPE holocron_produce_duration_seconds histogram",
+		`holocron_produce_duration_seconds_bucket{le="5e-05"} 1`,
+		`holocron_produce_duration_seconds_bucket{le="0.00025"} 2`,
+		`holocron_produce_duration_seconds_bucket{le="0.005"} 3`,
+		`holocron_produce_duration_seconds_bucket{le="0.05"} 4`,
+		`holocron_produce_duration_seconds_bucket{le="+Inf"} 4`,
+		"holocron_produce_duration_seconds_count 4",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q in output:\n%s", want, out)
+		}
+	}
+
+	// Assert — fetch histogram.
+	for _, want := range []string{
+		"# TYPE holocron_fetch_duration_seconds histogram",
+		`holocron_fetch_duration_seconds_bucket{le="0.001"} 1`,
+		`holocron_fetch_duration_seconds_bucket{le="0.1"} 2`,
+		`holocron_fetch_duration_seconds_bucket{le="+Inf"} 2`,
+		"holocron_fetch_duration_seconds_count 2",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q in output:\n%s", want, out)
+		}
 	}
 }

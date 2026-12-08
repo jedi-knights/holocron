@@ -1,8 +1,10 @@
 package broker
 
 import (
+	"bytes"
 	"context"
 	"sort"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -625,5 +627,58 @@ func TestBroker_LagSnapshot_NoGroupManagerReturnsNil(t *testing.T) {
 	// Act + Assert
 	if got := b.LagSnapshot(context.Background()); got != nil {
 		t.Errorf("LagSnapshot without group manager: got %+v, want nil", got)
+	}
+}
+
+// Latency histograms observe every handler invocation — successes and
+// failures alike — so the histogram reflects the full workload shape.
+// Covered through the public Publish/Read surface against a broker
+// with a metrics registry attached; assertion is on the Prometheus
+// exposition (the same signal operators see).
+func TestBroker_PublishAndRead_ObserveDurationHistograms(t *testing.T) {
+	// Arrange
+	store := storage.NewMemoryStore()
+	registry := topic.NewRegistry()
+	if err := registry.Create(topic.Spec{Name: "t", PartitionCount: 1}); err != nil {
+		t.Fatal(err)
+	}
+	m := metrics.New()
+	b := New(store, registry, WithMetrics(m))
+	ctx := context.Background()
+	p := proto.PartitionRef{Topic: "t", Index: 0}
+
+	// Act — 3 publishes (success) + 1 publish (validation fail), then
+	// 2 reads (success). Histogram should show count=4 for produce,
+	// count=2 for fetch.
+	for range 3 {
+		if _, err := b.Publish(ctx, p, proto.Record{Value: []byte("x")}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := b.Publish(ctx, proto.PartitionRef{Topic: "nope", Index: 0}, proto.Record{Value: []byte("x")}); err == nil {
+		t.Fatal("expected error for unknown topic")
+	}
+	for range 2 {
+		if _, err := b.Read(ctx, p, 0, 10); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Assert — scrape the registry, check _count lines. Bucket values
+	// are host-dependent (actual durations), but _count is deterministic.
+	var buf bytes.Buffer
+	if err := m.WritePrometheus(&buf); err != nil {
+		t.Fatal(err)
+	}
+	out := buf.String()
+	for _, want := range []string{
+		"holocron_produce_duration_seconds_count 4",
+		"holocron_fetch_duration_seconds_count 2",
+		"# TYPE holocron_produce_duration_seconds histogram",
+		"# TYPE holocron_fetch_duration_seconds histogram",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q in exposition:\n%s", want, out)
+		}
 	}
 }
