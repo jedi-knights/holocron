@@ -4,6 +4,13 @@
 
 ### Features
 
+- **registry:** Protobuf reserved enforcement across schemas (8b6113f)
+- **broker:** expose in-flight-request + open-connection gauges (7d15898)
+
+## 0.126.0 (2026-12-08)
+
+### Features
+
 - **broker:** expose in-flight-request + open-connection gauges (7d15898)
 
 ## 0.125.0 (2026-12-08)
