@@ -768,9 +768,44 @@ func TestRegister_IgnoresNonAvroSchemas(t *testing.T) {
 		t.Fatalf("JSON Schema rejected (should pass through): %v", err)
 	}
 
-	opaque := `arbitrary protobuf text or anything`
+	opaque := `arbitrary opaque text or anything`
 	if _, err := svc.Register(ctx, "opaque-subject", opaque); err != nil {
 		t.Fatalf("opaque text rejected (should pass through): %v", err)
+	}
+}
+
+// TestRegister_RejectsMalformedProtobuf — when the schema text
+// structurally signals Protobuf (syntax statement or top-level
+// message/enum/service), Register runs it through the protobuf
+// parser and rejects malformed input before it lands on the
+// schemas topic.
+func TestRegister_RejectsMalformedProtobuf(t *testing.T) {
+	svc, _ := newServiceForTest(t)
+	ctx := context.Background()
+
+	// Message opened but never closed.
+	_, err := svc.Register(ctx, "bad-proto", `syntax = "proto3"; message M { string a = 1;`)
+	if err == nil {
+		t.Fatal("expected error registering malformed .proto (unterminated message)")
+	}
+	if !strings.Contains(err.Error(), "protobuf:") {
+		t.Errorf("error should mention protobuf: %v", err)
+	}
+}
+
+func TestRegister_AcceptsValidProtobuf(t *testing.T) {
+	svc, _ := newServiceForTest(t)
+	ctx := context.Background()
+
+	valid := `syntax = "proto3";
+package demo;
+message User {
+  string id = 1;
+  string email = 2;
+  repeated string tags = 3;
+}`
+	if _, err := svc.Register(ctx, "users-proto", valid); err != nil {
+		t.Fatalf("valid .proto rejected: %v", err)
 	}
 }
 
