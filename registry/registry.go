@@ -709,6 +709,20 @@ func (s *Service) CheckCompatibility(subject, schemaText string, mode Compatibil
 		return false, err
 	}
 
+	// Avro fast path: when both schemas are unambiguous Avro
+	// (top-level record / enum / fixed / map), apply the Avro
+	// resolution rules instead of the generic required-field
+	// heuristic. Parse errors fall back to the generic path — a
+	// caller that registered a misshapen schema under NONE shouldn't
+	// be blocked later when they flip modes.
+	if avro.Looks(latest.Schema) && avro.Looks(schemaText) {
+		oldAvro, oerr := avro.Parse(latest.Schema)
+		newAvro, nerr := avro.Parse(schemaText)
+		if oerr == nil && nerr == nil {
+			return checkAvroCompat(mode, oldAvro, newAvro)
+		}
+	}
+
 	oldRequired, err := requiredFields(latest.Schema)
 	if err != nil {
 		return false, fmt.Errorf("registry: parse existing schema: %w", err)
@@ -733,6 +747,38 @@ func (s *Service) CheckCompatibility(subject, schemaText string, mode Compatibil
 		}
 		if extra := setDiff(oldRequired, newRequired); len(extra) > 0 {
 			return false, fmt.Errorf("registry: FULL violation (FORWARD direction) — old schema requires fields absent from new: %v", extra)
+		}
+	}
+	return true, nil
+}
+
+// checkAvroCompat applies Avro's schema-resolution rules under the
+// requested compatibility mode. Direction mapping:
+//
+//   - BACKWARD: new schema reads old data — reader=new, writer=old.
+//   - FORWARD:  old schema reads new data — reader=old, writer=new.
+//   - FULL:     both directions must pass.
+//
+// The returned (false, err) pair carries the specific Avro-level
+// reason for the violation; (true, nil) means compatible under the
+// mode. Called only when Avro.Looks has already confirmed both
+// schemas are unambiguously Avro.
+func checkAvroCompat(mode Compatibility, oldAvro, newAvro *avro.Schema) (bool, error) {
+	switch mode {
+	case CompatibilityBackward:
+		if err := avro.CheckCompatible(newAvro, oldAvro); err != nil {
+			return false, fmt.Errorf("registry: BACKWARD violation — %w", err)
+		}
+	case CompatibilityForward:
+		if err := avro.CheckCompatible(oldAvro, newAvro); err != nil {
+			return false, fmt.Errorf("registry: FORWARD violation — %w", err)
+		}
+	case CompatibilityFull:
+		if err := avro.CheckCompatible(newAvro, oldAvro); err != nil {
+			return false, fmt.Errorf("registry: FULL violation (BACKWARD direction) — %w", err)
+		}
+		if err := avro.CheckCompatible(oldAvro, newAvro); err != nil {
+			return false, fmt.Errorf("registry: FULL violation (FORWARD direction) — %w", err)
 		}
 	}
 	return true, nil

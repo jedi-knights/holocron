@@ -178,7 +178,7 @@ of its own. They are documented in
 [`architecture.md#deferred-work`](architecture.md#deferred-work):
 
 1. Exactly-once across produce + commit-offset (needs broker txns)
-2. Avro / Protobuf schema parsing for richer registry compatibility — **Avro parser shipped** (`registry/avro/`, auto-detects + validates at register time); compat checking (backward/forward/full under Avro resolution rules) and Protobuf parser remain follow-on
+2. Avro / Protobuf schema parsing for richer registry compatibility — **Avro parser + compat checker shipped** (`registry/avro/`): auto-detects Avro at register time, validates on parse, applies spec-grounded resolution rules (primitive promotion, record-field defaults, enum symbol subset / default, array/map/union/fixed recursion) under BACKWARD / FORWARD / FULL. Named-type aliases and Protobuf parser remain follow-on.
 3. Linux `sendfile(2)` fast path for sealed-segment Fetch
 4. Per-partition Raft for write-throughput scaling
 5. Continuous cluster replication / fresh-follower record catch-up — **Stage 9 M1–M4 shipped foundation; M5+ paused** (see [`stage-9.md`](stage-9.md))
