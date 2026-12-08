@@ -37,12 +37,16 @@ import (
 //     readers that have already decoded the old tag.
 //   - Map fields require both sides to be maps with compatible key
 //     and value types.
+//   - `reserved` enforcement across schemas: a reader field or enum
+//     value that reuses a tag range or name the writer reserved is
+//     rejected. The hazard is historical wire data produced before
+//     the writer reserved — a reader reusing the slot would decode
+//     old bytes under a new field/value.
 //
 // Deliberately NOT covered yet:
 //
 //   - Field name changes. Protobuf's wire format is tag-based, so
 //     rename is wire-compatible; this checker follows that.
-//   - `reserved` enforcement across schemas.
 //   - Default-value changes (proto2 defaults; proto3 implicit).
 //   - Services / RPC compatibility.
 func CheckCompatible(reader, writer *Proto) error {
@@ -105,6 +109,15 @@ func checkMessageCompat(reader, writer *Message, path string) error {
 			return err
 		}
 	}
+	// Reserved enforcement: the writer declared these tags/names
+	// off-limits. A reader that reuses them would misinterpret any
+	// historical data produced before the writer reserved them —
+	// exactly the hazard reserved is meant to prevent. Fire this
+	// check only on reader-side usage, in both direction calls, so
+	// FULL catches reuse in either lineage.
+	if err := checkReservedNotReused(reader.Fields, writer.Reserved, path, "field"); err != nil {
+		return err
+	}
 	// Recurse into nested messages and enums that exist on both sides.
 	writerNested := indexMessages(writer.Nested)
 	for _, rn := range reader.Nested {
@@ -123,6 +136,73 @@ func checkMessageCompat(reader, writer *Message, path string) error {
 		}
 	}
 	return nil
+}
+
+// reservedItem is the tag-and-name view shared by Field and
+// EnumValue so the reserved check can iterate either without
+// duplicating the walk.
+type reservedItem struct {
+	Name   string
+	Number int
+}
+
+func fieldReservedItems(fs []Field) []reservedItem {
+	out := make([]reservedItem, len(fs))
+	for i, f := range fs {
+		out[i] = reservedItem{Name: f.Name, Number: f.Number}
+	}
+	return out
+}
+
+func enumValueReservedItems(vs []EnumValue) []reservedItem {
+	out := make([]reservedItem, len(vs))
+	for i, v := range vs {
+		out[i] = reservedItem{Name: v.Name, Number: v.Number}
+	}
+	return out
+}
+
+// checkReservedNotReused verifies no item in `items` collides with
+// a tag range or name in `reserved`. kind is "field" or "enum
+// value" and appears in the error text so operators can see what
+// shape of thing was rejected.
+func checkReservedNotReused(fields []Field, reserved []Reserved, path, kind string) error {
+	if len(reserved) == 0 || len(fields) == 0 {
+		return nil
+	}
+	return checkReservedForItems(fieldReservedItems(fields), reserved, path, kind)
+}
+
+func checkReservedForItems(items []reservedItem, reserved []Reserved, path, kind string) error {
+	for _, r := range reserved {
+		for _, it := range items {
+			for _, rng := range r.Numbers {
+				if tagInRange(it.Number, rng) {
+					return fmt.Errorf(
+						"protobuf: %s: %s %q reuses tag %d reserved by writer",
+						path, kind, it.Name, it.Number)
+				}
+			}
+			for _, n := range r.Names {
+				if it.Name == n {
+					return fmt.Errorf(
+						"protobuf: %s: %s %q reuses name reserved by writer",
+						path, kind, it.Name)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// tagInRange reports whether tag is inside the reserved range.
+// Range.Max=true means "End..max", where max is the protobuf
+// field-number ceiling (536_870_911).
+func tagInRange(tag int, r ReservedRange) bool {
+	if r.Max {
+		return tag >= r.Start
+	}
+	return tag >= r.Start && tag <= r.End
 }
 
 func checkFieldCompat(reader, writer Field, path string) error {
@@ -240,5 +320,8 @@ func checkEnumCompat(reader, writer *Enum, path string) error {
 				path, rv.Name, rv.Number, wn)
 		}
 	}
-	return nil
+	// Reserved enforcement — same hazard as messages. A reader enum
+	// value whose tag or name was reserved by the writer would
+	// decode old wire data under a new label.
+	return checkReservedForItems(enumValueReservedItems(reader.Values), writer.Reserved, path, "enum value")
 }
