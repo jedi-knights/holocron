@@ -187,10 +187,14 @@ Two items from the original six closed during the sustaining tail:
 - Avro / Protobuf schema parsing — **shipped** (`registry/avro/` and
   `registry/protobuf/`): spec-grounded parsers + wire-compat checkers
   under BACKWARD / FORWARD / FULL plus register-time validity
-  rejection. Protobuf's wire-level rules include `reserved`
-  enforcement across schemas — a reader that reuses a tag or name
-  the writer reserved is rejected, catching the historical-wire-data
-  hazard. Services/RPC compat remains the one minor follow-on.
+  rejection. Avro named-reference resolution lands via a root-level
+  symbol table so a ref on one side resolves against its defining
+  record and compat looks through to shape, not just the ref name,
+  with a pair-visited cycle guard for self-referential records.
+  Protobuf's wire-level rules include `reserved` enforcement across
+  schemas — a reader that reuses a tag or name the writer reserved
+  is rejected, catching the historical-wire-data hazard. Services/RPC
+  compat remains the one minor follow-on.
 - Multiplexed connections with correlation IDs — **shipped**: wire
   v11's per-frame `reqID`, the broker's pipelined-dispatch `serveConn`
   (long-poll ops off the reader goroutine; writer-serialized response

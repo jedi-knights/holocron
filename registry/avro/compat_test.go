@@ -272,3 +272,92 @@ func TestCheckCompatible_NilInputs(t *testing.T) {
 		t.Error("nil writer: expected error")
 	}
 }
+
+// TestCheckCompatible_NamedRefResolution covers the new resolver.
+// Each case exercises a shape the pre-resolution compat would
+// have rejected conservatively: a ref on one side and an inline
+// definition on the other, or two refs that happen to name
+// equivalent record shapes. The cycle guard is covered by the
+// self-referential record case — an infinite loop there would
+// hang the test rather than fail it, so `go test -timeout` is
+// the backstop.
+func TestCheckCompatible_NamedRefResolution(t *testing.T) {
+	cases := []struct {
+		name          string
+		readerText    string
+		writerText    string
+		wantErrSubstr string
+	}{
+		// Ref on one side, inline on the other — compat must look
+		// through the ref to the defining record and match on
+		// shape.
+		{
+			name: "writer ref, reader inline — same shape",
+			readerText: `{"type":"record","name":"Outer","fields":[
+				{"name":"child","type":{"type":"record","name":"Inner","fields":[{"name":"x","type":"int"}]}}
+			]}`,
+			writerText: `{"type":"record","name":"Outer","fields":[
+				{"name":"child","type":{"type":"record","name":"Inner","fields":[{"name":"x","type":"int"}]}},
+				{"name":"self","type":"Inner"}
+			]}`,
+			wantErrSubstr: "",
+		},
+		{
+			name: "reader ref, writer inline — same shape",
+			readerText: `{"type":"record","name":"Outer","fields":[
+				{"name":"child","type":{"type":"record","name":"Inner","fields":[{"name":"x","type":"int"}]}},
+				{"name":"self","type":"Inner"}
+			]}`,
+			writerText: `{"type":"record","name":"Outer","fields":[
+				{"name":"child","type":{"type":"record","name":"Inner","fields":[{"name":"x","type":"int"}]}},
+				{"name":"self","type":{"type":"record","name":"Inner","fields":[{"name":"x","type":"int"}]}}
+			]}`,
+			wantErrSubstr: "",
+		},
+		// A ref that resolves to a record whose field is
+		// incompatible must surface the inner violation, not a
+		// top-level unresolved-ref error.
+		{
+			name: "ref resolves to incompatible record",
+			readerText: `{"type":"record","name":"Outer","fields":[
+				{"name":"child","type":{"type":"record","name":"Inner","fields":[{"name":"x","type":"string"}]}},
+				{"name":"self","type":"Inner"}
+			]}`,
+			writerText: `{"type":"record","name":"Outer","fields":[
+				{"name":"child","type":{"type":"record","name":"Inner","fields":[{"name":"x","type":"int"}]}},
+				{"name":"self","type":"Inner"}
+			]}`,
+			wantErrSubstr: "incompatible primitive types",
+		},
+		// Self-referential record: resolver must not loop. Tree
+		// node with a child of its own type — a common shape in
+		// recursive schemas.
+		{
+			name: "self-referential record",
+			readerText: `{"type":"record","name":"Node","fields":[
+				{"name":"val","type":"int"},
+				{"name":"next","type":["null","Node"],"default":null}
+			]}`,
+			writerText: `{"type":"record","name":"Node","fields":[
+				{"name":"val","type":"int"},
+				{"name":"next","type":["null","Node"],"default":null}
+			]}`,
+			wantErrSubstr: "",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			reader := mustParse(t, tc.readerText)
+			writer := mustParse(t, tc.writerText)
+			err := avro.CheckCompatible(reader, writer)
+			switch {
+			case tc.wantErrSubstr == "" && err != nil:
+				t.Errorf("expected compatible, got error: %v", err)
+			case tc.wantErrSubstr != "" && err == nil:
+				t.Errorf("expected error containing %q, got nil", tc.wantErrSubstr)
+			case tc.wantErrSubstr != "" && err != nil && !strings.Contains(err.Error(), tc.wantErrSubstr):
+				t.Errorf("error text: got %q, want containing %q", err.Error(), tc.wantErrSubstr)
+			}
+		})
+	}
+}

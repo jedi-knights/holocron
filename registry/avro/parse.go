@@ -31,19 +31,25 @@ func Parse(text string) (*Schema, error) {
 	if err := json.Unmarshal([]byte(text), &raw); err != nil {
 		return nil, fmt.Errorf("avro: not valid JSON: %w", err)
 	}
-	p := &parser{names: make(map[string]struct{})}
+	p := &parser{names: make(map[string]*Schema)}
 	s, err := p.parse(raw, "")
 	if err != nil {
 		return nil, err
 	}
+	// Expose the symbol table on the root so compat / consumers
+	// can resolve KindRef nodes without re-walking. Only the root
+	// carries Names; nested Schemas defer to it.
+	s.Names = p.names
 	return s, nil
 }
 
 // parser carries the symbol table of named types seen so far so a
 // field or branch can legally reference a record/enum/fixed defined
-// earlier in the schema.
+// earlier in the schema. The map stores the defining *Schema so
+// callers that resolve refs can recover the full type, not just
+// the fact that it was declared.
 type parser struct {
-	names map[string]struct{}
+	names map[string]*Schema
 }
 
 func (p *parser) parse(raw any, path string) (*Schema, error) {
@@ -159,9 +165,9 @@ func (p *parser) parseRecord(obj map[string]any, path string) (*Schema, error) {
 	// Register the name BEFORE parsing fields so a record can
 	// reference itself (e.g., a tree node with a child of its own
 	// type).
-	p.names[name] = struct{}{}
+	p.names[name] = s
 	if s.Namespace != "" {
-		p.names[s.Namespace+"."+name] = struct{}{}
+		p.names[s.Namespace+"."+name] = s
 	}
 
 	fieldsRaw, ok := obj["fields"].([]any)
@@ -239,9 +245,9 @@ func (p *parser) parseEnum(obj map[string]any, path string) (*Schema, error) {
 		}
 		s.Default = def
 	}
-	p.names[name] = struct{}{}
+	p.names[name] = s
 	if s.Namespace != "" {
-		p.names[s.Namespace+"."+name] = struct{}{}
+		p.names[s.Namespace+"."+name] = s
 	}
 	return s, nil
 }
@@ -292,9 +298,9 @@ func (p *parser) parseFixed(obj map[string]any, path string) (*Schema, error) {
 		return nil, fmt.Errorf("avro: %s: fixed %q size must be a non-negative integer", pathOrRoot(path), name)
 	}
 	s.Size = size
-	p.names[name] = struct{}{}
+	p.names[name] = s
 	if s.Namespace != "" {
-		p.names[s.Namespace+"."+name] = struct{}{}
+		p.names[s.Namespace+"."+name] = s
 	}
 	return s, nil
 }

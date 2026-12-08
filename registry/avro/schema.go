@@ -113,8 +113,17 @@ type Schema struct {
 
 	// Unresolved named reference — set when Kind is Ref. Name holds
 	// the referenced type name verbatim as it appeared in the JSON.
-	// (Callers that need resolution should walk the tree building a
-	// symbol table from the named-type nodes.)
+	// Callers that need resolution read Names from the root schema
+	// (populated by Parse).
+
+	// Names is the schema's symbol table — every named type
+	// defined inside the schema, keyed by its bare name and its
+	// fully-qualified `namespace.name` form (when a namespace was
+	// declared). Populated only on the root Schema returned by
+	// Parse; nested Schemas carry a nil Names and defer to the
+	// root. Callers walking the tree pass the root's Names down to
+	// resolve KindRef nodes.
+	Names map[string]*Schema
 }
 
 // Field is one record field.

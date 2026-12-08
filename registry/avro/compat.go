@@ -22,47 +22,96 @@ import (
 //   - Primitive types match exactly, OR writer promotes to reader
 //     (int → long/float/double; long → float/double; float → double;
 //     string ↔ bytes).
+//
 //   - Record field matching by name: writer fields not in reader are
 //     ignored; reader fields not in writer must declare a default.
+//
 //   - Enum: every writer symbol must appear in reader, UNLESS reader
 //     declares a default symbol (then unknown writer symbols resolve
 //     to the default).
+//
 //   - Array / map: element type recurses.
+//
 //   - Union writer: every writer branch must match some reader
 //     position (reader union: any branch; reader non-union: the
 //     reader schema itself).
+//
 //   - Union reader + non-union writer: the writer type must match
 //     one reader branch.
+//
 //   - Fixed: same name, same size.
+//
 //   - Type-level aliases on record / enum / fixed: a reader named
 //     "UserV2" with aliases ["User"] accepts a writer named "User".
 //     The reader declares what old names it will answer to.
+//
 //   - Field-level aliases: a reader field named "email" with
 //     aliases ["email_addr"] matches a writer field named
 //     "email_addr". Alias lookup is strict literal — namespace-
 //     qualified vs. unqualified names must match exactly.
 //
+//   - Named-reference resolution. KindRef nodes resolve against the
+//     root schema's Names symbol table before comparison, so a
+//     writer field whose type is the string "User" and a reader
+//     field whose type is the inline {"type":"record","name":"User",
+//     ...} compare equal when both resolve to the same record
+//     shape. Cycle guard: pairs of (reader, writer) already in-flight
+//     short-circuit as compatible so self-referential records don't
+//     loop.
+//
 // Deliberately NOT covered yet (follow-on slices):
 //
-//   - Named-reference resolution. KindRef nodes compare only by
-//     reference name; if two refs on opposite sides name the same
-//     type the match passes, but a ref vs. inline mismatch is
-//     flagged conservatively. Full resolution would need a two-pass
-//     parser; that lands when the registry needs it.
 //   - Default-value validation against the field type. Avro allows
 //     any JSON for Default; this checker trusts the parser caller.
 func CheckCompatible(reader, writer *Schema) error {
 	if reader == nil || writer == nil {
 		return errors.New("avro: CheckCompatible: nil schema")
 	}
-	return compat(reader, writer, "")
+	st := &compatState{
+		readerNames: reader.Names,
+		writerNames: writer.Names,
+		visited:     make(map[visitedPair]struct{}),
+	}
+	return st.compat(reader, writer, "")
 }
 
-func compat(reader, writer *Schema, path string) error {
+// compatState carries the symbol tables of the two schemas under
+// comparison plus a cycle-guard set. Threading it through the
+// recursion lets ref resolution land without reshuffling the call
+// graph at every site.
+type compatState struct {
+	readerNames map[string]*Schema
+	writerNames map[string]*Schema
+	visited     map[visitedPair]struct{}
+}
+
+type visitedPair struct{ reader, writer *Schema }
+
+// resolve returns the definition s names, or s itself when s is not
+// a KindRef (or the ref doesn't resolve — callers see the original
+// KindRef and the downstream kind-mismatch branch handles it).
+func (st *compatState) resolve(s *Schema, reader bool) *Schema {
+	if s.Kind != KindRef {
+		return s
+	}
+	names := st.writerNames
+	if reader {
+		names = st.readerNames
+	}
+	if names == nil {
+		return s
+	}
+	if resolved, ok := names[s.Name]; ok && resolved != nil {
+		return resolved
+	}
+	return s
+}
+
+func (st *compatState) compat(reader, writer *Schema, path string) error {
 	// Writer-is-union: every writer branch must be readable.
 	if writer.Kind == KindUnion {
 		for i, wb := range writer.Branches {
-			if err := compat(reader, wb, fmt.Sprintf("%s(writer union[%d])", path, i)); err != nil {
+			if err := st.compat(reader, wb, fmt.Sprintf("%s(writer union[%d])", path, i)); err != nil {
 				return err
 			}
 		}
@@ -71,7 +120,7 @@ func compat(reader, writer *Schema, path string) error {
 	// Reader-is-union, writer is non-union: writer must match one branch.
 	if reader.Kind == KindUnion {
 		for _, rb := range reader.Branches {
-			if compat(rb, writer, path) == nil {
+			if st.compat(rb, writer, path) == nil {
 				return nil
 			}
 		}
@@ -79,16 +128,35 @@ func compat(reader, writer *Schema, path string) error {
 	}
 	// Both non-union from here.
 
-	// KindRef vs. KindRef: name match (no resolution).
-	if reader.Kind == KindRef && writer.Kind == KindRef {
-		if reader.Name != writer.Name {
-			return fmt.Errorf("avro: %s: ref name mismatch — reader=%q writer=%q", pathOrRoot(path), reader.Name, writer.Name)
-		}
-		return nil
-	}
-	// Mixed ref vs. inline: conservative reject.
+	// Named-reference resolution: a KindRef on either (or both) sides
+	// resolves against the appropriate schema's Names table. The
+	// cycle guard below short-circuits pairs we're already comparing
+	// so self-referential records (a tree node with a field of its
+	// own type) don't loop.
 	if reader.Kind == KindRef || writer.Kind == KindRef {
-		return fmt.Errorf("avro: %s: named-reference resolution not implemented — reader=%s writer=%s", pathOrRoot(path), reader.Kind, writer.Kind)
+		// Same-name ref/ref: short-circuit as compatible, matching
+		// the pre-resolution behaviour. Avoids resolving a type
+		// that would just resolve to itself on both sides.
+		if reader.Kind == KindRef && writer.Kind == KindRef && reader.Name == writer.Name {
+			return nil
+		}
+		resolvedReader := st.resolve(reader, true)
+		resolvedWriter := st.resolve(writer, false)
+		// If neither side resolved (both are still KindRef with
+		// different names, and neither Names map had them), the
+		// conservative reject still fires — nothing was gained by
+		// resolution.
+		if resolvedReader == reader && resolvedWriter == writer {
+			return fmt.Errorf("avro: %s: unresolved refs — reader=%q writer=%q",
+				pathOrRoot(path), reader.Name, writer.Name)
+		}
+		pair := visitedPair{reader: resolvedReader, writer: resolvedWriter}
+		if _, seen := st.visited[pair]; seen {
+			return nil
+		}
+		st.visited[pair] = struct{}{}
+		defer delete(st.visited, pair)
+		return st.compat(resolvedReader, resolvedWriter, path)
 	}
 
 	// Primitive match or promotion.
@@ -106,13 +174,13 @@ func compat(reader, writer *Schema, path string) error {
 
 	switch reader.Kind {
 	case KindRecord:
-		return compatRecord(reader, writer, path)
+		return st.compatRecord(reader, writer, path)
 	case KindEnum:
 		return compatEnum(reader, writer, path)
 	case KindArray:
-		return compat(reader.Items, writer.Items, path+".items")
+		return st.compat(reader.Items, writer.Items, path+".items")
 	case KindMap:
-		return compat(reader.Items, writer.Items, path+".values")
+		return st.compat(reader.Items, writer.Items, path+".values")
 	case KindFixed:
 		if !nameOrAlias(reader.Name, reader.Aliases, writer.Name) {
 			return fmt.Errorf("avro: %s: fixed name mismatch — writer=%q reader=%q (aliases=%v)", pathOrRoot(path), writer.Name, reader.Name, reader.Aliases)
@@ -141,7 +209,7 @@ func nameOrAlias(canonical string, aliases []string, candidate string) bool {
 	return false
 }
 
-func compatRecord(reader, writer *Schema, path string) error {
+func (st *compatState) compatRecord(reader, writer *Schema, path string) error {
 	// Enforce the reader's accepted-name set on the record itself
 	// first, same as enum / fixed. The parser leaves records without
 	// a top-level name when they're inline, so the check only fires
@@ -175,7 +243,7 @@ func compatRecord(reader, writer *Schema, path string) error {
 			}
 			continue
 		}
-		if err := compat(rf.Type, wf.Type, fmt.Sprintf("%s.fields[%s]", path, rf.Name)); err != nil {
+		if err := st.compat(rf.Type, wf.Type, fmt.Sprintf("%s.fields[%s]", path, rf.Name)); err != nil {
 			return err
 		}
 	}
