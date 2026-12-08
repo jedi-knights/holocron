@@ -30,11 +30,15 @@ We do **not** test:
 
 The first wave of tests lives in-tree as Go tests under
 [`broker/internal/cluster/`](../../broker/internal/cluster/),
-using the existing `startCluster(t, 3)` harness. The harness boots
-a real `hashicorp/raft` cluster on loopback TCP, with real
-replication and real leader election. Nemeses manipulate the
-cluster through the same public surface a production operator has:
-`cluster.Close()` for a hard crash, voter removal for graceful exit.
+using the existing `startCluster(t, 3)` harness for crash nemeses
+and `startClusterWithProxies(t, 3)` for reversible network-level
+nemeses. Both harnesses boot a real `hashicorp/raft` cluster on
+loopback TCP with real replication and real leader election.
+Crash nemeses manipulate the cluster through the public surface
+(`cluster.Close()`). Network nemeses interpose a per-node TCP proxy
+between peers and the raft listener; the test blocks and unblocks
+the proxy to simulate a reversible partition without touching OS
+network state.
 
 **Why not Clojure Jepsen framework?** Jepsen (the framework) adds a
 Clojure dependency and a VM-orchestration layer that would
@@ -78,8 +82,8 @@ Each report includes:
 | Nemesis | PR | Status |
 |---|---|---|
 | Leader crash (`cluster.Close()`) | #209 | shipped |
-| Follower crash (single-node loss, no election) | this PR | in flight |
-| Network partition (iptables / proxy) | TBD | planned |
+| Follower crash (single-node loss, no election) | #210 | shipped |
+| Network partition (minority, reversible) | this PR | in flight |
 | Clock skew | TBD | planned |
 | Disk-full / slow-disk | TBD | planned |
 | Rolling restart across all nodes | TBD | planned |
