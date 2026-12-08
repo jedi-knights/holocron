@@ -25,7 +25,7 @@ func TestServer_Handshake_AnonymousByDefault(t *testing.T) {
 	})
 
 	// Act
-	p, err := s.handshake(in, out)
+	p, _, err := s.handshake(in, out)
 
 	// Assert
 	if err != nil {
@@ -63,7 +63,7 @@ func TestServer_Handshake_AcceptsValidJWT(t *testing.T) {
 	})
 
 	// Act
-	p, err := s.handshake(in, out)
+	p, _, err := s.handshake(in, out)
 
 	// Assert
 	if err != nil {
@@ -99,7 +99,7 @@ func TestServer_Handshake_RejectsForgedJWT(t *testing.T) {
 	})
 
 	// Act
-	_, err = s.handshake(in, out)
+	_, _, err = s.handshake(in, out)
 
 	// Assert
 	if err == nil {
@@ -118,7 +118,7 @@ func TestServer_Handshake_RejectsAnonymousWhenVerifierConfigured(t *testing.T) {
 	})
 
 	// Act
-	_, err := s.handshake(in, out)
+	_, _, err := s.handshake(in, out)
 
 	// Assert
 	if err == nil {
@@ -140,7 +140,7 @@ func TestServer_SetAPIKeys_RoutesThroughAPIKeyVerifier(t *testing.T) {
 		CredentialKind: proto.CredentialAPIKey,
 		Credential:     []byte("alpha"),
 	})
-	p, err := s.handshake(in, out)
+	p, _, err := s.handshake(in, out)
 	if err != nil {
 		t.Fatalf("handshake(valid key): %v", err)
 	}
@@ -154,7 +154,7 @@ func TestServer_SetAPIKeys_RoutesThroughAPIKeyVerifier(t *testing.T) {
 		CredentialKind: proto.CredentialAPIKey,
 		Credential:     []byte("charlie"),
 	})
-	if _, err := s.handshake(in, out); err == nil {
+	if _, _, err := s.handshake(in, out); err == nil {
 		t.Fatal("expected error for unknown API key")
 	}
 }
@@ -170,7 +170,7 @@ func TestServer_SetAPIKeys_EmptyClearsVerifier(t *testing.T) {
 	in, out := newHandshakeFrame(t, proto.HandshakeRequest{
 		Version: proto.WireVersion,
 	})
-	if _, err := s.handshake(in, out); err != nil {
+	if _, _, err := s.handshake(in, out); err != nil {
 		t.Errorf("handshake should admit anonymous after SetAPIKeys(nil): %v", err)
 	}
 }
