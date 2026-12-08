@@ -180,6 +180,108 @@ func TestJepsen_FollowerCrashPreservesPerPartitionOrdering(t *testing.T) {
 	verifyContiguousKeys(t, survivor, "events", 0, expected, 5*time.Second)
 }
 
+// TestJepsen_MinorityPartitionPreservesPerPartitionOrdering proves
+// that isolating one follower via a network partition — not a crash
+// — preserves per-partition ordering. The majority (leader + other
+// follower) keeps committing with quorum; the partitioned node
+// cannot receive AppendEntries so its log stops advancing. On heal,
+// raft catches the partitioned node up and the partition's log
+// converges to the same contiguous sequence.
+//
+// Nemesis: a reversible TCP-level drop via nodeProxy.Block (not a
+// crash). This is the first test that exercises recovery after the
+// nemesis window closes — the crash nemeses don't restart the
+// downed node.
+func TestJepsen_MinorityPartitionPreservesPerPartitionOrdering(t *testing.T) {
+	// Arrange — proxy-backed 3-node cluster, "events" topic.
+	nodes, proxies := startClusterWithProxies(t, 3)
+	for _, n := range nodes {
+		if err := n.cluster.WaitForLeader(5 * time.Second); err != nil {
+			t.Fatalf("node %s: %v", n.id, err)
+		}
+	}
+	ldr := leader(t, nodes, 5*time.Second)
+	ctx := context.Background()
+
+	if _, err := ldr.cluster.Apply(ctx, EncodeCreateTopic(CreateTopicCommand{
+		Name:           "events",
+		PartitionCount: 1,
+	})); err != nil {
+		t.Fatalf("create topic: %v", err)
+	}
+
+	// Identify a follower + its proxy.
+	var victim *node
+	var victimProxy *nodeProxy
+	for i, n := range nodes {
+		if n.id != ldr.id {
+			victim = n
+			victimProxy = proxies[i]
+			break
+		}
+	}
+	if victim == nil {
+		t.Fatal("no follower found in 3-node cluster")
+	}
+
+	publish := func(i int) error {
+		_, err := ldr.cluster.Apply(ctx, EncodeAppend(AppendCommand{
+			Topic:     "events",
+			Partition: 0,
+			Offset:    OffsetUnstamped,
+			Record: proto.Record{
+				Key:   []byte(fmt.Sprintf("k%03d", i)),
+				Value: []byte(fmt.Sprintf("v%03d", i)),
+			},
+		}))
+		return err
+	}
+
+	// Act 1 — produce records while all three nodes are reachable.
+	const beforePartition = 30
+	for i := range beforePartition {
+		if err := publish(i); err != nil {
+			t.Fatalf("pre-partition publish %d: %v", i, err)
+		}
+	}
+
+	// Nemesis — partition the victim. Existing peer→victim
+	// connections are closed; the leader's next AppendEntries to the
+	// victim will fail at the proxy. The leader retains quorum via
+	// the other follower and must keep committing.
+	victimProxy.Block()
+
+	// Act 2 — produce `duringPartition` records via the still-alive
+	// leader. These must land on leader + surviving follower; the
+	// victim will not see them until the partition heals.
+	const duringPartition = 30
+	for i := beforePartition; i < beforePartition+duringPartition; i++ {
+		if err := publish(i); err != nil {
+			t.Fatalf("during-partition publish %d: %v", i, err)
+		}
+	}
+
+	// Heal — restore the proxy, let raft reconnect and catch the
+	// victim up on the missed log entries.
+	victimProxy.Unblock()
+
+	// Assert — every node (including the former victim, post-heal)
+	// holds the full contiguous record sequence in production order.
+	// Catch-up after heal can take several seconds — raft needs a
+	// heartbeat interval or two to reopen the pool and send the
+	// missed entries.
+	expected := int64(beforePartition + duringPartition)
+	for _, n := range nodes {
+		verifyContiguousKeys(t, n, "events", 0, expected, 15*time.Second)
+	}
+
+	// The leader should still be the leader: quorum was preserved
+	// throughout, so no election should have fired.
+	if !ldr.cluster.IsLeader() {
+		t.Errorf("leadership changed during follower partition: leader %s is no longer leader", ldr.id)
+	}
+}
+
 // otherFollower returns the node in `nodes` that is neither the leader
 // nor the victim. Panics (via test failure) if no such node exists —
 // the caller wouldn't have a cluster to assert against.
