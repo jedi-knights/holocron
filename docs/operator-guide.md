@@ -176,7 +176,7 @@ Holocron is **alpha**. The [wire v1 protocol](wire-v1.md) is frozen — fields a
 
 - Jepsen-grade fault injection + public reports — Wave 5 (thesis-critical, next)
 - Published latency/throughput benchmarks vs. NATS JetStream and Redpanda — Wave 5 (next)
-- Zero-copy fetch path, multiplexed connections — Wave 5 (after benchmarks)
+- Zero-copy fetch path (sendfile) — Wave 5 (after benchmarks). Multiplexed connections already shipped: wire v11's per-frame `reqID` + the server's pipelined-dispatch + the Go SDK's pending-map demux let one TCP connection carry concurrent in-flight RPCs.
 - Per-partition Raft for write-throughput scale-out — Wave 4 (demand-driven: triggered when a user hits the single-leader write ceiling)
 
 Leaf nodes and super-cluster geo-replication are listed as demand-driven, not scheduled — mirror streams cover most of what teams reach for either feature for.
