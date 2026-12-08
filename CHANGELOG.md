@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.114.0 (2026-12-08)
+
+### Features
+
+- **jepsen:** repeated-partition nemesis (15a5f52)
+
 ## 0.113.0 (2026-12-08)
 
 ### Features
