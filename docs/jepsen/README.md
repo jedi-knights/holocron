@@ -30,14 +30,14 @@ We do **not** test:
 
 The first wave of tests lives in-tree as Go tests under
 [`broker/internal/cluster/`](../../broker/internal/cluster/),
-using one of four harnesses, each suited to a class of nemesis:
+using one of five harnesses, each suited to a class of nemesis:
 
 - `startCluster(t, 3)` — plain 3-node raft cluster for crash
   nemeses. Nemesis = `cluster.Close()`. In-memory storage; state
   does not survive restart.
-- `startClusterWithProxies(t, 3)` — adds a per-node TCP proxy in
-  front of each raft listener, for minority-partition nemeses.
-  Asymmetric: blocks peer→node inbound only.
+- `startClusterWithProxies(t, 3)` — per-node TCP proxy in front of
+  each raft listener, for minority-partition nemeses. Asymmetric:
+  blocks peer→node inbound only.
 - `startClusterWithStreamLayers(t, 3)` — injects a custom
   `raft.StreamLayer` via the `cluster.Config.StreamLayer` seam so
   Accept AND Dial both run through controllable glue. Bidirectional
@@ -47,8 +47,10 @@ using one of four harnesses, each suited to a class of nemesis:
   rolling-restart nemeses; tests must stamp offsets so the FSM's
   Stage 9 dedup guard fires on replay (OffsetUnstamped would
   duplicate records).
+- `startClusterWithStores(t, stores)` — caller-supplied stores,
+  used to inject `faultStore` wrappers for the disk-fault nemesis.
 
-All four harnesses boot a real `hashicorp/raft` cluster on loopback
+All five harnesses boot a real `hashicorp/raft` cluster on loopback
 TCP with real replication and real leader election.
 
 **Why not Clojure Jepsen framework?** Jepsen (the framework) adds a
@@ -97,9 +99,17 @@ Each report includes:
 | Network partition (minority, reversible) | #211 | shipped |
 | Repeated partition (oscillating fault) | #212 | shipped |
 | Majority partition (2 of 3 isolated, bidirectional) | #213 | shipped |
-| Rolling follower restart (disk-backed, state survives) | this PR | in flight |
-| Clock skew | TBD | planned — needs raft clock-injection seam |
-| Disk-full / slow-disk | TBD | planned — needs fault-injecting FileStore wrapper |
+| Rolling follower restart (disk-backed, state survives) | #214 | shipped |
+| Disk-full / slow-disk (follower fault, cluster stall tolerance) | this PR | in flight |
+| Clock skew | TBD | planned — needs raft clock-injection seam (likely out-of-reach without upstream changes) |
+
+**Design gap flagged by the disk-fault slice:** the FSM's `applyAppend`
+silently drops storage errors. A fault-injected follower develops
+store-level gaps that persist across the nemesis window with no
+repair. The current disk-fault test only asserts cluster-level stall
+tolerance (the two healthy nodes stay in sync); full cross-node
+convergence would require FSM repair semantics that are a design
+decision, not a Jepsen invariant.
 
 ## Running
 
