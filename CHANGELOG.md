@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.109.0 (2026-12-08)
+
+### Features
+
+- **metrics:** holocron_consumer_lag gauge + lag alert (a7279ae)
+
 ## 0.108.0 (2026-12-07)
 
 ### Features
