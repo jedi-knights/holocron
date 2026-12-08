@@ -731,6 +731,17 @@ func (s *Service) CheckCompatibility(subject, schemaText string, mode Compatibil
 			return checkAvroCompat(mode, oldAvro, newAvro)
 		}
 	}
+	// Protobuf fast path, same shape as the Avro one but driven by
+	// protobuf.Looks + protobuf.Parse. The detectors are disjoint
+	// (Avro is JSON-shaped, Protobuf is .proto text), so at most one
+	// branch fires.
+	if protobuf.Looks(latest.Schema) && protobuf.Looks(schemaText) {
+		oldPB, oerr := protobuf.Parse(latest.Schema)
+		newPB, nerr := protobuf.Parse(schemaText)
+		if oerr == nil && nerr == nil {
+			return checkProtobufCompat(mode, oldPB, newPB)
+		}
+	}
 
 	oldRequired, err := requiredFields(latest.Schema)
 	if err != nil {
@@ -787,6 +798,32 @@ func checkAvroCompat(mode Compatibility, oldAvro, newAvro *avro.Schema) (bool, e
 			return false, fmt.Errorf("registry: FULL violation (BACKWARD direction) — %w", err)
 		}
 		if err := avro.CheckCompatible(oldAvro, newAvro); err != nil {
+			return false, fmt.Errorf("registry: FULL violation (FORWARD direction) — %w", err)
+		}
+	}
+	return true, nil
+}
+
+// checkProtobufCompat applies Protobuf's wire-compat rules under the
+// requested mode. Direction mapping mirrors Avro: BACKWARD reads old
+// data with the new schema (reader=new, writer=old); FORWARD reverses
+// the pair; FULL runs both. Called only when protobuf.Looks has
+// confirmed both schemas are unambiguously Protobuf.
+func checkProtobufCompat(mode Compatibility, oldPB, newPB *protobuf.Proto) (bool, error) {
+	switch mode {
+	case CompatibilityBackward:
+		if err := protobuf.CheckCompatible(newPB, oldPB); err != nil {
+			return false, fmt.Errorf("registry: BACKWARD violation — %w", err)
+		}
+	case CompatibilityForward:
+		if err := protobuf.CheckCompatible(oldPB, newPB); err != nil {
+			return false, fmt.Errorf("registry: FORWARD violation — %w", err)
+		}
+	case CompatibilityFull:
+		if err := protobuf.CheckCompatible(newPB, oldPB); err != nil {
+			return false, fmt.Errorf("registry: FULL violation (BACKWARD direction) — %w", err)
+		}
+		if err := protobuf.CheckCompatible(oldPB, newPB); err != nil {
 			return false, fmt.Errorf("registry: FULL violation (FORWARD direction) — %w", err)
 		}
 	}
