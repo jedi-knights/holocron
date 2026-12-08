@@ -400,6 +400,35 @@ jobs:
 
           echo "JSON surface ok"
 
+      - name: Assert event-stream query filters
+        run: |
+          set -e
+          code() { curl -s -o /dev/null -w '%{http_code}' "$@"; }
+
+          # This job runs no metrics listener, so /api/v1/events on the
+          # inspection port is the only stream to exercise here.
+          events=http://127.0.0.1:9094/api/v1/events
+
+          # A bad filter is rejected before the stream opens, so an
+          # operator sees a 400 rather than a connection that stays
+          # open and silently never delivers.
+          test "$(code "$events?kind=bogus")" = 400
+          test "$(code "$events?topic=")" = 400
+          test "$(code "$events?account=")" = 400
+
+          # The rejection names the offending value and the real kinds.
+          curl -s "$events?kind=bogus" | grep -q 'topic.created'
+
+          # A valid filter still opens a stream. curl exits 28 on
+          # --max-time against a stream that never ends, which is the
+          # success case here.
+          set +e
+          curl -sN --max-time 2 "$events?topic=smoke&kind=topic.created" >/dev/null
+          test $? -eq 28 || { echo "::error::filtered stream did not stay open"; exit 1; }
+          set -e
+
+          echo "event-stream filters ok"
+
       - name: Assert error codes and GET-only routing
         run: |
           set -e

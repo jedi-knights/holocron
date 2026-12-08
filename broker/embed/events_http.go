@@ -42,7 +42,10 @@ func (b *Broker) accountScopedEventsHandler(w http.ResponseWriter, r *http.Reque
 }
 
 // eventsHandlerFor streams the broker's lifecycle event bus as
-// Server-Sent Events, passing each event through filter. Each event is
+// Server-Sent Events, passing each event through filter and through
+// any ?topic= / ?kind= / ?account= query filter the caller supplied.
+// The two compose as a conjunction, so the query narrows filter and
+// cannot widen it. Each event is
 // encoded as a JSON data frame; clients can parse with any SSE library
 // or the stdlib bufio Scanner approach.
 //
@@ -67,6 +70,17 @@ func (b *Broker) serveEvents(w http.ResponseWriter, r *http.Request, filter even
 		http.Error(w, "events not configured on this broker", http.StatusServiceUnavailable)
 		return
 	}
+	// Parse before writing any header: a rejected filter must come back
+	// as a plain 400, not as an SSE stream that opens and then dies.
+	// narrow composes the query with filter as a conjunction, so a
+	// ?account= can only intersect the caller's entitlement, never
+	// replace it.
+	query, err := parseEventQuery(r.URL.Query())
+	if err != nil {
+		http.Error(w, sanitize(err), http.StatusBadRequest)
+		return
+	}
+	filter = query.narrow(filter)
 	// Overrides the inspection API's shared security middleware, which
 	// sets application/json + no-store on every route. Set (not Add)
 	// so the JSON content type is replaced rather than appended; the
