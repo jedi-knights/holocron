@@ -77,8 +77,8 @@ Each report includes:
 
 | Nemesis | PR | Status |
 |---|---|---|
-| Leader crash (`cluster.Close()`) | this PR | in flight |
-| Follower crash | TBD | planned |
+| Leader crash (`cluster.Close()`) | #209 | shipped |
+| Follower crash (single-node loss, no election) | this PR | in flight |
 | Network partition (iptables / proxy) | TBD | planned |
 | Clock skew | TBD | planned |
 | Disk-full / slow-disk | TBD | planned |

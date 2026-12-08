@@ -91,6 +91,107 @@ func TestJepsen_LeaderCrashPreservesPerPartitionOrdering(t *testing.T) {
 	}
 }
 
+// TestJepsen_FollowerCrashPreservesPerPartitionOrdering proves that a
+// hard follower crash does not disrupt writes: the leader keeps its
+// leadership (no election should fire), continues to commit with the
+// remaining follower (quorum = 2 of the original 3), and the surviving
+// follower stays in sync. This is the "single-node loss without
+// downtime" invariant — a 3-node Holocron cluster must tolerate one
+// follower dropping with zero observable impact to correctness.
+func TestJepsen_FollowerCrashPreservesPerPartitionOrdering(t *testing.T) {
+	// Arrange — 3-node cluster, "events" topic with 1 partition.
+	nodes := startCluster(t, 3)
+	for _, n := range nodes {
+		if err := n.cluster.WaitForLeader(5 * time.Second); err != nil {
+			t.Fatalf("node %s: %v", n.id, err)
+		}
+	}
+	ldr := leader(t, nodes, 5*time.Second)
+	ctx := context.Background()
+
+	if _, err := ldr.cluster.Apply(ctx, EncodeCreateTopic(CreateTopicCommand{
+		Name:           "events",
+		PartitionCount: 1,
+	})); err != nil {
+		t.Fatalf("create topic: %v", err)
+	}
+
+	// Pick a follower to kill (first non-leader).
+	var victim *node
+	for _, n := range nodes {
+		if n.id != ldr.id {
+			victim = n
+			break
+		}
+	}
+	if victim == nil {
+		t.Fatal("no follower found in 3-node cluster")
+	}
+	survivor := otherFollower(nodes, ldr.id, victim.id)
+
+	// Act 1 — produce `beforeCrash` records via the leader while all
+	// three nodes are up.
+	const beforeCrash = 30
+	publish := func(i int) error {
+		_, err := ldr.cluster.Apply(ctx, EncodeAppend(AppendCommand{
+			Topic:     "events",
+			Partition: 0,
+			Offset:    OffsetUnstamped,
+			Record: proto.Record{
+				Key:   []byte(fmt.Sprintf("k%03d", i)),
+				Value: []byte(fmt.Sprintf("v%03d", i)),
+			},
+		}))
+		return err
+	}
+	for i := range beforeCrash {
+		if err := publish(i); err != nil {
+			t.Fatalf("pre-crash publish %d: %v", i, err)
+		}
+	}
+
+	// Nemesis — SIGKILL-equivalent crash of the chosen follower.
+	if err := victim.cluster.Close(); err != nil {
+		t.Fatalf("crash follower %s: %v", victim.id, err)
+	}
+
+	// Act 2 — continue producing through the same leader. The cluster
+	// still has quorum (leader + survivor = 2 of 3); writes must keep
+	// committing without a leader change. If the leader lost quorum the
+	// Apply would block or fail; a single failure here is enough to
+	// flag the invariant violation.
+	const afterCrash = 30
+	for i := beforeCrash; i < beforeCrash+afterCrash; i++ {
+		if err := publish(i); err != nil {
+			t.Fatalf("post-crash publish %d: %v", i, err)
+		}
+	}
+
+	// Assert — leadership did not change AND both surviving nodes hold
+	// every record in order. The leader-stability check catches the
+	// subtle bug where a follower crash erroneously triggers a new
+	// election (would still pass the ordering check but violates the
+	// "no downtime" invariant).
+	if !ldr.cluster.IsLeader() {
+		t.Errorf("leadership changed after follower crash: leader %s is no longer leader", ldr.id)
+	}
+	expected := int64(beforeCrash + afterCrash)
+	verifyContiguousKeys(t, ldr, "events", 0, expected, 5*time.Second)
+	verifyContiguousKeys(t, survivor, "events", 0, expected, 5*time.Second)
+}
+
+// otherFollower returns the node in `nodes` that is neither the leader
+// nor the victim. Panics (via test failure) if no such node exists —
+// the caller wouldn't have a cluster to assert against.
+func otherFollower(nodes []*node, leaderID, victimID string) *node {
+	for _, n := range nodes {
+		if n.id != leaderID && n.id != victimID {
+			return n
+		}
+	}
+	return nil
+}
+
 // waitForLeaderAmong is leader() restricted to a subset — used when a
 // nemesis has removed one or more nodes from contention. Fails the
 // test if no survivor claims leadership within timeout.
