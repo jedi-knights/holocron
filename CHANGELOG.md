@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.120.0 (2026-12-08)
+
+### Features
+
+- **groups:** surface stranded commits on consumer-lag gauge (24803ec)
+
 ## 0.119.0 (2026-12-08)
 
 ### Features
