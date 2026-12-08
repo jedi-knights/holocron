@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.119.0 (2026-12-08)
+
+### Features
+
+- **cluster:** surface FSM apply errors — step 1 of repair (dff082e)
+
 ## 0.118.0 (2026-12-08)
 
 ### Features
