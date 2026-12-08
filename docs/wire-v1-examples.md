@@ -24,6 +24,16 @@ Client identifies itself with an API-key credential at connection open.
 00000010  69 2d 6b 65 79                                    |i-key|
 ```
 
+## HandshakeRequest+ClientID
+
+Same handshake carrying the optional trailing clientID. Omitted when empty, so the entry above is byte-identical to a pre-clientID client.
+
+```
+00000000  0c 01 00 00 00 0f 65 78  61 6d 70 6c 65 2d 61 70  |......example-ap|
+00000010  69 2d 6b 65 79 00 00 00  0f 6f 72 64 65 72 73 2d  |i-key....orders-|
+00000020  69 6e 67 65 73 74 2d 37                           |ingest-7|
+```
+
 ## ProduceRequest
 
 Single record append to topic "events", partition 0.

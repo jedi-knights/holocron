@@ -75,6 +75,22 @@ func buildExamples() []example {
 			},
 		},
 		{
+			name:  "HandshakeRequest+ClientID",
+			about: "Same handshake carrying the optional trailing clientID. Omitted when empty, so the entry above is byte-identical to a pre-clientID client.",
+			bytes: proto.HandshakeRequest{
+				Version:        proto.WireVersion,
+				CredentialKind: proto.CredentialAPIKey,
+				Credential:     []byte("example-api-key"),
+				ClientID:       "orders-ingest-7",
+			}.Encode(),
+			fields: map[string]any{
+				"Version":        int(proto.WireVersion),
+				"CredentialKind": int(proto.CredentialAPIKey),
+				"Credential_b64": base64.StdEncoding.EncodeToString([]byte("example-api-key")),
+				"ClientID":       "orders-ingest-7",
+			},
+		},
+		{
 			name:  "ProduceRequest",
 			about: "Single record append to topic \"events\", partition 0.",
 			bytes: proto.ProduceRequest{

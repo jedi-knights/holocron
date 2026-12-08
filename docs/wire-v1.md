@@ -66,10 +66,10 @@ with `OpHandshake + status`.
 ### HandshakeRequest body
 
 ```
-+---------+---------+----------+----------+------------------+
-| version | kind    | cred len | cred ... | (trailing bytes) |
-|  u8     |  u8     |  u32     | bytes    | ignored for v1   |
-+---------+---------+----------+----------+------------------+
++---------+---------+----------+----------+----------+-----------+------------------+
+| version | kind    | cred len | cred ... | cid len  | client id | (trailing bytes) |
+|  u8     |  u8     |  u32     | bytes    | u32, opt | bytes     | ignored for v1   |
++---------+---------+----------+----------+----------+-----------+------------------+
 ```
 
 - `version` = the client's `WireVersion`. The broker compares
@@ -81,6 +81,22 @@ with `OpHandshake + status`.
   - `0x01` — API key (opaque bytes).
   - `0x02` — JWT (opaque bytes; Ed25519-signed per `auth.md`).
 - `cred len`+`cred` = the credential's byte-length prefix and bytes.
+- `cid len`+`client id` = **optional**. An advisory label the client
+  picks for itself, surfaced on the broker's inspection API so
+  operators can tell connections apart.
+  - **Omitted entirely when empty.** A client that does not supply one
+    sends the pre-clientID byte stream unchanged, which is why the
+    `HandshakeRequest` fixture hex is untouched and
+    `HandshakeRequest+ClientID` was added beside it rather than
+    replacing it. Omitting it is valid forever.
+  - **Never an authorization input.** It is client-asserted and
+    unverified; the trustworthy identity is the Principal derived from
+    `cred`. Brokers must not use it as a map key or a metrics label
+    (unbounded cardinality from an attacker-controlled string).
+  - **At most `MaxClientIDLen` (128) bytes.** A longer or unparseable
+    trailing region decodes as "no client ID" and MUST NOT fail the
+    handshake — a future field appended here by a newer SDK has to stay
+    compatible with this decoder.
 
 Clients that support only v1 MUST set `version = 10` (the
 WireVersion underlying v1) and MUST send a `kind` byte even for
