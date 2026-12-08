@@ -173,16 +173,27 @@ a bulk variant where it makes sense.
 
 ## Deferred work
 
-Six items remain in the backlog. Each is large enough to be a stage
+Four items remain in the backlog. Each is large enough to be a stage
 of its own. They are documented in
 [`architecture.md#deferred-work`](architecture.md#deferred-work):
 
 1. Exactly-once across produce + commit-offset (needs broker txns)
-2. Avro / Protobuf schema parsing for richer registry compatibility — **Avro parser + compat checker + named-type aliases shipped** (`registry/avro/`): auto-detects Avro at register time, validates on parse, applies spec-grounded resolution rules (primitive promotion, record-field defaults, enum symbol subset / default, array/map/union/fixed recursion, type-level and field-level aliases on the reader) under BACKWARD / FORWARD / FULL. **Protobuf parser + compat checker shipped** (`registry/protobuf/`): recursive-descent parser over proto2/proto3 covering syntax/package/import/option/message (scalar + repeated/optional/required + nested + map + oneof + reserved) / enum / service / rpc, with register-time validity check. Compat checker applies wire-level rules: scalar wire-group interchange (varint / zigzag / length-delim / 32-bit / 64-bit), fields keyed by tag number with per-tag type + label matching, map K/V recursion, nested-message / nested-enum recursion by name, enum value-tag drift rejection, under BACKWARD / FORWARD / FULL. `reserved` enforcement across schemas and services/RPC compat remain follow-on.
-3. Linux `sendfile(2)` fast path for sealed-segment Fetch
-4. Per-partition Raft for write-throughput scaling
-5. Continuous cluster replication / fresh-follower record catch-up — **Stage 9 M1–M4 shipped foundation; M5+ paused** (see [`stage-9.md`](stage-9.md))
-6. Multiplexed connections with correlation IDs
+2. Linux `sendfile(2)` fast path for sealed-segment Fetch
+3. Per-partition Raft for write-throughput scaling
+4. Continuous cluster replication / fresh-follower record catch-up — **Stage 9 M1–M4 shipped foundation; M5+ paused** (see [`stage-9.md`](stage-9.md))
+
+Two items from the original six closed during the sustaining tail:
+
+- Avro / Protobuf schema parsing — **shipped** (`registry/avro/` and
+  `registry/protobuf/`): spec-grounded parsers + wire-compat checkers
+  under BACKWARD / FORWARD / FULL plus register-time validity
+  rejection. `reserved`-across-schemas and services/RPC compat remain
+  minor follow-ons.
+- Multiplexed connections with correlation IDs — **shipped**: wire
+  v11's per-frame `reqID`, the broker's pipelined-dispatch `serveConn`
+  (long-poll ops off the reader goroutine; writer-serialized response
+  channel), and the Go SDK's `sdk/net/transport.go` pending-map demux
+  together let one TCP connection carry concurrent in-flight RPCs.
 
 These are known shape, not roadmap commitments. The codebase is at a
 natural pause point and any of them is a multi-week project on its
