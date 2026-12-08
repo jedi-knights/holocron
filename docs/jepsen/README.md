@@ -83,10 +83,12 @@ Each report includes:
 |---|---|---|
 | Leader crash (`cluster.Close()`) | #209 | shipped |
 | Follower crash (single-node loss, no election) | #210 | shipped |
-| Network partition (minority, reversible) | this PR | in flight |
-| Clock skew | TBD | planned |
-| Disk-full / slow-disk | TBD | planned |
-| Rolling restart across all nodes | TBD | planned |
+| Network partition (minority, reversible) | #211 | shipped |
+| Repeated partition (oscillating fault) | this PR | in flight |
+| Clock skew | TBD | planned — needs raft clock-injection seam |
+| Disk-full / slow-disk | TBD | planned — needs disk-backed harness |
+| Rolling restart across all nodes | TBD | planned — needs disk-backed harness |
+| Majority partition (2 of 3 isolated) | TBD | planned — needs bidirectional isolation; current asymmetric proxy insufficient |
 
 ## Running
 
