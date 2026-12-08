@@ -34,13 +34,16 @@ import (
 //   - Union reader + non-union writer: the writer type must match
 //     one reader branch.
 //   - Fixed: same name, same size.
+//   - Type-level aliases on record / enum / fixed: a reader named
+//     "UserV2" with aliases ["User"] accepts a writer named "User".
+//     The reader declares what old names it will answer to.
+//   - Field-level aliases: a reader field named "email" with
+//     aliases ["email_addr"] matches a writer field named
+//     "email_addr". Alias lookup is strict literal — namespace-
+//     qualified vs. unqualified names must match exactly.
 //
 // Deliberately NOT covered yet (follow-on slices):
 //
-//   - Named-type aliases (type- or field-level `aliases: [...]`).
-//     Avro allows a reader to accept an old name via aliases; this
-//     checker currently requires exact name matches for records,
-//     enums, and fixed types.
 //   - Named-reference resolution. KindRef nodes compare only by
 //     reference name; if two refs on opposite sides name the same
 //     type the match passes, but a ref vs. inline mismatch is
@@ -111,8 +114,8 @@ func compat(reader, writer *Schema, path string) error {
 	case KindMap:
 		return compat(reader.Items, writer.Items, path+".values")
 	case KindFixed:
-		if reader.Name != writer.Name {
-			return fmt.Errorf("avro: %s: fixed name mismatch — writer=%q reader=%q", pathOrRoot(path), writer.Name, reader.Name)
+		if !nameOrAlias(reader.Name, reader.Aliases, writer.Name) {
+			return fmt.Errorf("avro: %s: fixed name mismatch — writer=%q reader=%q (aliases=%v)", pathOrRoot(path), writer.Name, reader.Name, reader.Aliases)
 		}
 		if reader.Size != writer.Size {
 			return fmt.Errorf("avro: %s: fixed %q size mismatch — writer=%d reader=%d", pathOrRoot(path), reader.Name, writer.Size, reader.Size)
@@ -122,22 +125,53 @@ func compat(reader, writer *Schema, path string) error {
 	return fmt.Errorf("avro: %s: unhandled kind %s", pathOrRoot(path), reader.Kind)
 }
 
+// nameOrAlias reports whether candidate matches canonical or any of
+// aliases. Avro's reader-declares-what-it-accepts shape — the alias
+// list lives on the reader side and admits writer names that the
+// schema would otherwise reject.
+func nameOrAlias(canonical string, aliases []string, candidate string) bool {
+	if candidate == canonical {
+		return true
+	}
+	for _, a := range aliases {
+		if candidate == a {
+			return true
+		}
+	}
+	return false
+}
+
 func compatRecord(reader, writer *Schema, path string) error {
+	// Enforce the reader's accepted-name set on the record itself
+	// first, same as enum / fixed. The parser leaves records without
+	// a top-level name when they're inline, so the check only fires
+	// when both sides carry names.
+	if reader.Name != "" && writer.Name != "" && !nameOrAlias(reader.Name, reader.Aliases, writer.Name) {
+		return fmt.Errorf("avro: %s: record name mismatch — writer=%q reader=%q (aliases=%v)", pathOrRoot(path), writer.Name, reader.Name, reader.Aliases)
+	}
 	// Index writer fields by name for lookup.
 	writerFields := make(map[string]*Field, len(writer.Fields))
 	for i := range writer.Fields {
 		writerFields[writer.Fields[i].Name] = &writer.Fields[i]
 	}
-	// For each reader field: must either match a writer field (then
-	// types must be compatible) or have a default.
+	// For each reader field: match a writer field either by the
+	// reader's canonical name OR by any reader-declared alias. If no
+	// match, the reader's default fills the gap — but only if the
+	// field actually has one.
 	for i := range reader.Fields {
 		rf := &reader.Fields[i]
 		wf, ok := writerFields[rf.Name]
 		if !ok {
-			// Reader expects this field; writer didn't produce it.
-			// Reader's default fills the gap — but only if present.
+			for _, alias := range rf.Aliases {
+				if w, aliased := writerFields[alias]; aliased {
+					wf, ok = w, true
+					break
+				}
+			}
+		}
+		if !ok {
 			if !rf.HasDefault {
-				return fmt.Errorf("avro: %s.fields[%s]: reader requires field absent from writer (no default)", pathOrRoot(path), rf.Name)
+				return fmt.Errorf("avro: %s.fields[%s]: reader requires field absent from writer (no default; aliases=%v)", pathOrRoot(path), rf.Name, rf.Aliases)
 			}
 			continue
 		}
@@ -151,8 +185,8 @@ func compatRecord(reader, writer *Schema, path string) error {
 }
 
 func compatEnum(reader, writer *Schema, path string) error {
-	if reader.Name != writer.Name {
-		return fmt.Errorf("avro: %s: enum name mismatch — writer=%q reader=%q", pathOrRoot(path), writer.Name, reader.Name)
+	if !nameOrAlias(reader.Name, reader.Aliases, writer.Name) {
+		return fmt.Errorf("avro: %s: enum name mismatch — writer=%q reader=%q (aliases=%v)", pathOrRoot(path), writer.Name, reader.Name, reader.Aliases)
 	}
 	readerSet := make(map[string]struct{}, len(reader.Symbols))
 	for _, s := range reader.Symbols {

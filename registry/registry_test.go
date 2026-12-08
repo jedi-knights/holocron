@@ -850,3 +850,41 @@ func TestCheckCompatibility_Avro_PromotionIsBackwardCompatible(t *testing.T) {
 		t.Errorf("int→long promotion should be BACKWARD compatible: %v", err)
 	}
 }
+
+// TestCheckCompatibility_Avro_RenamedRecordWithAlias proves a type
+// rename is survivable when the new schema lists the old name as
+// an alias. Classic Avro evolution.
+func TestCheckCompatibility_Avro_RenamedRecordWithAlias(t *testing.T) {
+	svc, _ := newServiceForTest(t)
+	ctx := context.Background()
+	v1 := `{"type":"record","name":"User","fields":[{"name":"id","type":"long"}]}`
+	if _, err := svc.Register(ctx, "users-value", v1); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.SetCompatibility(ctx, "users-value", registry.CompatibilityBackward); err != nil {
+		t.Fatal(err)
+	}
+	v2 := `{"type":"record","name":"UserV2","aliases":["User"],"fields":[{"name":"id","type":"long"}]}`
+	if _, err := svc.Register(ctx, "users-value", v2); err != nil {
+		t.Errorf("rename with alias pointing at V1 should be BACKWARD compatible: %v", err)
+	}
+}
+
+// TestCheckCompatibility_Avro_RenamedFieldWithAlias mirrors the
+// record-level case for a field rename: writer still produces
+// `email_addr`, reader declares `email` with `aliases:["email_addr"]`.
+func TestCheckCompatibility_Avro_RenamedFieldWithAlias(t *testing.T) {
+	svc, _ := newServiceForTest(t)
+	ctx := context.Background()
+	v1 := `{"type":"record","name":"User","fields":[{"name":"email_addr","type":"string"}]}`
+	if _, err := svc.Register(ctx, "users-value", v1); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.SetCompatibility(ctx, "users-value", registry.CompatibilityBackward); err != nil {
+		t.Fatal(err)
+	}
+	v2 := `{"type":"record","name":"User","fields":[{"name":"email","aliases":["email_addr"],"type":"string"}]}`
+	if _, err := svc.Register(ctx, "users-value", v2); err != nil {
+		t.Errorf("field rename with alias pointing at V1's name should be BACKWARD compatible: %v", err)
+	}
+}
