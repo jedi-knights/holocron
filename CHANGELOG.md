@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.137.0 (2026-12-08)
+
+### Features
+
+- **broker:** expose event-bus health in the metrics exposition (1db69b9)
+
 ## 0.136.0 (2026-12-08)
 
 ### Features
