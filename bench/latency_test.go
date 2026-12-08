@@ -11,7 +11,6 @@ import (
 	"github.com/jedi-knights/holocron/broker/embed"
 	"github.com/jedi-knights/holocron/proto"
 	"github.com/jedi-knights/holocron/sdk"
-	holocronnet "github.com/jedi-knights/holocron/sdk/net"
 )
 
 // Percentile-latency harness. Go's testing.B only reports arithmetic
@@ -144,22 +143,11 @@ func TestLatency_Produce_Inproc(t *testing.T) {
 func TestLatency_Produce_Network(t *testing.T) {
 	for _, size := range payloadSizes {
 		t.Run(fmt.Sprintf("%dB", size), func(t *testing.T) {
-			broker := embed.NewMemory()
-			t.Cleanup(func() { _ = broker.Close() })
-			addr, err := broker.Listen("127.0.0.1:0")
-			if err != nil {
-				t.Fatalf("Listen: %v", err)
-			}
-			tr, err := holocronnet.Dial(addr)
-			if err != nil {
-				t.Fatalf("Dial: %v", err)
-			}
-			t.Cleanup(func() { _ = tr.Close() })
+			tr := openBenchTransport(t)
+			topic := benchTopic(t, "lat")
+			ensureTopic(t, tr, topic, 1)
 			ctx := context.Background()
-			if err := tr.CreateTopic(ctx, sdk.TopicSpec{Name: "lat", PartitionCount: 1}); err != nil {
-				t.Fatalf("CreateTopic: %v", err)
-			}
-			part := proto.PartitionRef{Topic: "lat", Index: 0}
+			part := proto.PartitionRef{Topic: topic, Index: 0}
 			payload := make([]byte, size)
 
 			for i := 0; i < warmupSamples; i++ {
@@ -188,22 +176,11 @@ func TestLatency_ProduceBatch_Network(t *testing.T) {
 	const batchSize = 100
 	for _, size := range payloadSizes {
 		t.Run(fmt.Sprintf("%dB", size), func(t *testing.T) {
-			broker := embed.NewMemory()
-			t.Cleanup(func() { _ = broker.Close() })
-			addr, err := broker.Listen("127.0.0.1:0")
-			if err != nil {
-				t.Fatalf("Listen: %v", err)
-			}
-			tr, err := holocronnet.Dial(addr)
-			if err != nil {
-				t.Fatalf("Dial: %v", err)
-			}
-			t.Cleanup(func() { _ = tr.Close() })
+			tr := openBenchTransport(t)
+			topic := benchTopic(t, "lat")
+			ensureTopic(t, tr, topic, 1)
 			ctx := context.Background()
-			if err := tr.CreateTopic(ctx, sdk.TopicSpec{Name: "lat", PartitionCount: 1}); err != nil {
-				t.Fatalf("CreateTopic: %v", err)
-			}
-			part := proto.PartitionRef{Topic: "lat", Index: 0}
+			part := proto.PartitionRef{Topic: topic, Index: 0}
 			payload := make([]byte, size)
 			batch := make([]proto.Record, batchSize)
 			for i := range batch {
@@ -266,7 +243,7 @@ func TestLatency_EndToEnd_Inproc(t *testing.T) {
 				t.Fatalf("CreateTopic: %v", err)
 			}
 			tr := broker.Transport()
-			runEndToEnd(t, tr, tr, size, "EndToEnd/Inproc")
+			runEndToEnd(t, tr, tr, "lat", size, "EndToEnd/Inproc")
 		})
 	}
 }
@@ -276,26 +253,11 @@ func TestLatency_EndToEnd_Inproc(t *testing.T) {
 func TestLatency_EndToEnd_Network(t *testing.T) {
 	for _, size := range payloadSizes {
 		t.Run(fmt.Sprintf("%dB", size), func(t *testing.T) {
-			broker := embed.NewMemory()
-			t.Cleanup(func() { _ = broker.Close() })
-			addr, err := broker.Listen("127.0.0.1:0")
-			if err != nil {
-				t.Fatalf("Listen: %v", err)
-			}
-			prodTr, err := holocronnet.Dial(addr)
-			if err != nil {
-				t.Fatalf("Dial prod: %v", err)
-			}
-			t.Cleanup(func() { _ = prodTr.Close() })
-			if err := prodTr.CreateTopic(context.Background(), sdk.TopicSpec{Name: "lat", PartitionCount: 1}); err != nil {
-				t.Fatalf("CreateTopic: %v", err)
-			}
-			readTr, err := holocronnet.Dial(addr)
-			if err != nil {
-				t.Fatalf("Dial read: %v", err)
-			}
-			t.Cleanup(func() { _ = readTr.Close() })
-			runEndToEnd(t, prodTr, readTr, size, "EndToEnd/Network")
+			prodTr := openBenchTransport(t)
+			topic := benchTopic(t, "lat")
+			ensureTopic(t, prodTr, topic, 1)
+			readTr := openBenchTransport(t)
+			runEndToEnd(t, prodTr, readTr, topic, size, "EndToEnd/Network")
 		})
 	}
 }
@@ -309,26 +271,11 @@ func TestLatency_EndToEnd_Network(t *testing.T) {
 func TestLatency_EndToEnd_Consumer_Network(t *testing.T) {
 	for _, size := range payloadSizes {
 		t.Run(fmt.Sprintf("%dB", size), func(t *testing.T) {
-			broker := embed.NewMemory()
-			t.Cleanup(func() { _ = broker.Close() })
-			addr, err := broker.Listen("127.0.0.1:0")
-			if err != nil {
-				t.Fatalf("Listen: %v", err)
-			}
-			prodTr, err := holocronnet.Dial(addr)
-			if err != nil {
-				t.Fatalf("Dial prod: %v", err)
-			}
-			t.Cleanup(func() { _ = prodTr.Close() })
-			if err := prodTr.CreateTopic(context.Background(), sdk.TopicSpec{Name: "lat", PartitionCount: 1}); err != nil {
-				t.Fatalf("CreateTopic: %v", err)
-			}
-			readTr, err := holocronnet.Dial(addr)
-			if err != nil {
-				t.Fatalf("Dial read: %v", err)
-			}
-			t.Cleanup(func() { _ = readTr.Close() })
-			runEndToEndConsumer(t, prodTr, readTr, size, "EndToEnd/Consumer/Network")
+			prodTr := openBenchTransport(t)
+			topic := benchTopic(t, "lat")
+			ensureTopic(t, prodTr, topic, 1)
+			readTr := openBenchTransport(t)
+			runEndToEndConsumer(t, prodTr, readTr, topic, size, "EndToEnd/Consumer/Network")
 		})
 	}
 }
@@ -338,10 +285,10 @@ func TestLatency_EndToEnd_Consumer_Network(t *testing.T) {
 // test goroutine publishes one stamped record, waits for its arrival
 // on recCh, records latency, then publishes the next. First
 // e2eWarmupSamples latencies are dropped.
-func runEndToEnd(t *testing.T, prodTr, readTr sdk.Transport, size int, label string) {
+func runEndToEnd(t *testing.T, prodTr, readTr sdk.Transport, topic string, size int, label string) {
 	t.Helper()
 	ctx := context.Background()
-	part := proto.PartitionRef{Topic: "lat", Index: 0}
+	part := proto.PartitionRef{Topic: topic, Index: 0}
 
 	// Record channel buffered to one — producer blocks until the
 	// consumer has drained the previous record before publishing the
@@ -399,10 +346,10 @@ func runEndToEnd(t *testing.T, prodTr, readTr sdk.Transport, size int, label str
 // driven by sdk.Consumer.Poll instead of direct Transport.Fetch.
 // Exercises the long-poll wake-up path end to end — the number is
 // the one a realistic SDK consumer actually observes.
-func runEndToEndConsumer(t *testing.T, prodTr, readTr sdk.Transport, size int, label string) {
+func runEndToEndConsumer(t *testing.T, prodTr, readTr sdk.Transport, topic string, size int, label string) {
 	t.Helper()
 	ctx := context.Background()
-	part := proto.PartitionRef{Topic: "lat", Index: 0}
+	part := proto.PartitionRef{Topic: topic, Index: 0}
 
 	consumer, err := sdk.NewConsumer(readTr)
 	if err != nil {

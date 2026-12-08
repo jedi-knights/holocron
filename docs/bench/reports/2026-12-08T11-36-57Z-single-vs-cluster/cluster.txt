@@ -1,0 +1,42 @@
+# profile=cluster  stamp=2026-12-08T11-36-57Z
+# go: go version go1.26.2 darwin/arm64
+# bench: HOLOCRON_BENCH_ADDR=127.0.0.1:19092 go test ./bench -bench BenchmarkProduce_Network|BenchmarkProduceBatch_Network|BenchmarkProduceLinger_Network -benchtime=5s -run=^$ -count=1
+
+goos: darwin
+goarch: arm64
+pkg: github.com/jedi-knights/holocron/bench
+cpu: Apple M2 Ultra
+BenchmarkProduce_Network/100B-24     	     266	  23814116 ns/op	   0.00 MB/s	     383 B/op	       7 allocs/op
+BenchmarkProduce_Network/1024B-24    	     246	  22466324 ns/op	   0.05 MB/s	    1344 B/op	       7 allocs/op
+BenchmarkProduce_Network/10240B-24   	     253	  24019999 ns/op	   0.43 MB/s	   11071 B/op	       7 allocs/op
+BenchmarkProduce_Network/102400B-24  	     204	  27582432 ns/op	   3.71 MB/s	  106782 B/op	       7 allocs/op
+BenchmarkProduceBatch_Network/100B-24         	       3	2410562264 ns/op	   0.00 MB/s	   27181 B/op	       5 allocs/op
+BenchmarkProduceBatch_Network/1024B-24        	       3	2206026611 ns/op	   0.05 MB/s	  213032 B/op	       5 allocs/op
+BenchmarkProduceBatch_Network/10240B-24       	       3	2363024847 ns/op	   0.43 MB/s	 2065557 B/op	       6 allocs/op
+BenchmarkProduceBatch_Network/102400B-24      	       2	2812850562 ns/op	   3.64 MB/s	20499720 B/op	       8 allocs/op
+BenchmarkProduceLinger_Network/100B-24        	     264	  22525558 ns/op	   0.00 MB/s	     626 B/op	       0 allocs/op
+BenchmarkProduceLinger_Network/1024B-24       	     276	  21738397 ns/op	   0.05 MB/s	    2439 B/op	       0 allocs/op
+BenchmarkProduceLinger_Network/10240B-24      	     249	  24016887 ns/op	   0.43 MB/s	   21023 B/op	       0 allocs/op
+BenchmarkProduceLinger_Network/102400B-24     	     213	  28414400 ns/op	   3.60 MB/s	  206924 B/op	       1 allocs/op
+PASS
+ok  	github.com/jedi-knights/holocron/bench	119.318s
+
+# latency: HOLOCRON_BENCH_ADDR=127.0.0.1:19092 go test ./bench -run ^TestLatency_Produce_Network$ -v -count=1
+
+=== RUN   TestLatency_Produce_Network
+=== RUN   TestLatency_Produce_Network/100B
+    latency_test.go:167: Produce/Network/100B  n=10000  p50= 22.98ms  p95= 28.23ms  p99= 52.37ms  p99.9= 82.03ms  max=272.65ms
+=== RUN   TestLatency_Produce_Network/1024B
+    latency_test.go:167: Produce/Network/1024B  n=10000  p50= 26.40ms  p95= 34.78ms  p99= 41.23ms  p99.9= 81.52ms  max=102.96ms
+=== RUN   TestLatency_Produce_Network/10240B
+    latency_test.go:163: publish: broker error 0xff: broker: cluster apply: leadership lost while committing log
+=== RUN   TestLatency_Produce_Network/102400B
+    latency_test.go:148: CreateTopic lat-TestLatency_Produce_Network-102400B: broker error: status 0x40
+--- FAIL: TestLatency_Produce_Network (609.29s)
+    --- PASS: TestLatency_Produce_Network/100B (261.46s)
+    --- PASS: TestLatency_Produce_Network/1024B (295.20s)
+    --- FAIL: TestLatency_Produce_Network/10240B (52.63s)
+    --- FAIL: TestLatency_Produce_Network/102400B (0.00s)
+FAIL
+FAIL	github.com/jedi-knights/holocron/bench	609.597s
+FAIL

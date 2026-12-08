@@ -224,6 +224,9 @@ Snapshot (same box as above), SDK Consumer path:
 
 Comparative end-to-end numbers vs NATS JetStream and Redpanda live in
 [`vs-nats.md`](vs-nats.md) and [`vs-redpanda.md`](vs-redpanda.md).
+Numbers for single-node vs 3-node Raft cluster — the cost of durability-
+with-quorum on today's implementation — live in
+[`vs-cluster.md`](vs-cluster.md).
 
 ## What's missing (Wave 5 follow-up)
 

@@ -9,7 +9,6 @@ import (
 	"github.com/jedi-knights/holocron/broker/embed"
 	"github.com/jedi-knights/holocron/proto"
 	"github.com/jedi-knights/holocron/sdk"
-	holocronnet "github.com/jedi-knights/holocron/sdk/net"
 )
 
 // Payload sizes we care about. 100B is the "metadata event" shape;
@@ -66,21 +65,10 @@ func BenchmarkProduce_Inproc(b *testing.B) {
 func BenchmarkProduce_Network(b *testing.B) {
 	for _, size := range payloadSizes {
 		b.Run(fmt.Sprintf("%dB", size), func(b *testing.B) {
-			broker := embed.NewMemory()
-			b.Cleanup(func() { _ = broker.Close() })
-			addr, err := broker.Listen("127.0.0.1:0")
-			if err != nil {
-				b.Fatalf("Listen: %v", err)
-			}
-			tr, err := holocronnet.Dial(addr)
-			if err != nil {
-				b.Fatalf("Dial: %v", err)
-			}
-			b.Cleanup(func() { _ = tr.Close() })
-			if err := tr.CreateTopic(context.Background(), sdk.TopicSpec{Name: "bench", PartitionCount: 1}); err != nil {
-				b.Fatalf("CreateTopic: %v", err)
-			}
-			benchProduce(b, tr, "bench", size)
+			tr := openBenchTransport(b)
+			topic := benchTopic(b, "bench")
+			ensureTopic(b, tr, topic, 1)
+			benchProduce(b, tr, topic, size)
 		})
 	}
 }
@@ -93,22 +81,11 @@ func BenchmarkProduceBatch_Network(b *testing.B) {
 	const batchSize = 100
 	for _, size := range payloadSizes {
 		b.Run(fmt.Sprintf("%dB", size), func(b *testing.B) {
-			broker := embed.NewMemory()
-			b.Cleanup(func() { _ = broker.Close() })
-			addr, err := broker.Listen("127.0.0.1:0")
-			if err != nil {
-				b.Fatalf("Listen: %v", err)
-			}
-			tr, err := holocronnet.Dial(addr)
-			if err != nil {
-				b.Fatalf("Dial: %v", err)
-			}
-			b.Cleanup(func() { _ = tr.Close() })
+			tr := openBenchTransport(b)
+			topic := benchTopic(b, "bench")
+			ensureTopic(b, tr, topic, 1)
 			ctx := context.Background()
-			if err := tr.CreateTopic(ctx, sdk.TopicSpec{Name: "bench", PartitionCount: 1}); err != nil {
-				b.Fatalf("CreateTopic: %v", err)
-			}
-			part := proto.PartitionRef{Topic: "bench", Index: 0}
+			part := proto.PartitionRef{Topic: topic, Index: 0}
 			payload := make([]byte, size)
 			for i := range payload {
 				payload[i] = byte(i % 251)
@@ -146,21 +123,10 @@ func BenchmarkProduceBatch_Network(b *testing.B) {
 func BenchmarkProduceLinger_Network(b *testing.B) {
 	for _, size := range payloadSizes {
 		b.Run(fmt.Sprintf("%dB", size), func(b *testing.B) {
-			broker := embed.NewMemory()
-			b.Cleanup(func() { _ = broker.Close() })
-			addr, err := broker.Listen("127.0.0.1:0")
-			if err != nil {
-				b.Fatalf("Listen: %v", err)
-			}
-			tr, err := holocronnet.Dial(addr)
-			if err != nil {
-				b.Fatalf("Dial: %v", err)
-			}
-			b.Cleanup(func() { _ = tr.Close() })
+			tr := openBenchTransport(b)
+			topic := benchTopic(b, "bench")
+			ensureTopic(b, tr, topic, 1)
 			ctx := context.Background()
-			if err := tr.CreateTopic(ctx, sdk.TopicSpec{Name: "bench", PartitionCount: 1}); err != nil {
-				b.Fatalf("CreateTopic: %v", err)
-			}
 			// 5 ms linger matches bench-redpanda's ProducerLinger.
 			// Batch size caps records per PublishBatch so stacked
 			// in-flight flushes don't exhaust the socket buffer on
@@ -195,7 +161,7 @@ func BenchmarkProduceLinger_Network(b *testing.B) {
 			b.ResetTimer()
 
 			for i := 0; i < b.N; i++ {
-				if err := producer.SendNoWait(ctx, "bench", proto.Record{Value: payload}); err != nil {
+				if err := producer.SendNoWait(ctx, topic, proto.Record{Value: payload}); err != nil {
 					b.Fatalf("SendNoWait: %v", err)
 				}
 			}
@@ -235,21 +201,10 @@ func BenchmarkProduceLingerMultiPartition_Network(b *testing.B) {
 	for _, size := range sizes {
 		for _, parts := range partitionCounts {
 			b.Run(fmt.Sprintf("%dB/p%d", size, parts), func(b *testing.B) {
-				broker := embed.NewMemory()
-				b.Cleanup(func() { _ = broker.Close() })
-				addr, err := broker.Listen("127.0.0.1:0")
-				if err != nil {
-					b.Fatalf("Listen: %v", err)
-				}
-				tr, err := holocronnet.Dial(addr)
-				if err != nil {
-					b.Fatalf("Dial: %v", err)
-				}
-				b.Cleanup(func() { _ = tr.Close() })
+				tr := openBenchTransport(b)
+				topic := benchTopic(b, "bench")
+				ensureTopic(b, tr, topic, parts)
 				ctx := context.Background()
-				if err := tr.CreateTopic(ctx, sdk.TopicSpec{Name: "bench", PartitionCount: parts}); err != nil {
-					b.Fatalf("CreateTopic: %v", err)
-				}
 				const batchBudget = 1 << 20
 				batchSize := batchBudget / size
 				if batchSize < 10 {
@@ -276,7 +231,7 @@ func BenchmarkProduceLingerMultiPartition_Network(b *testing.B) {
 
 				for i := 0; i < b.N; i++ {
 					key := []byte{byte(i)}
-					if err := producer.SendNoWait(ctx, "bench", proto.Record{Key: key, Value: payload}); err != nil {
+					if err := producer.SendNoWait(ctx, topic, proto.Record{Key: key, Value: payload}); err != nil {
 						b.Fatalf("SendNoWait: %v", err)
 					}
 				}
