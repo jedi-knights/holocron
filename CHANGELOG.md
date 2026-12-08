@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.128.0 (2026-12-08)
+
+### Features
+
+- **broker:** add topic.activity rollup to /events stream (be0908e)
+- **broker:** live /events SSE + holocronctl watch (898319b)
+
 ## 0.127.0 (2026-12-08)
 
 ### Features
