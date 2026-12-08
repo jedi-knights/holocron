@@ -1,4 +1,4 @@
-.PHONY: build test lint run clean tidy fmt vet broker sdk cli examples bench bench-json bench-latency bench-vs-nats bench-vs-redpanda bench-latency-vs-nats bench-latency-vs-redpanda
+.PHONY: build test lint run clean tidy fmt vet broker sdk cli examples bench bench-json bench-latency bench-vs-nats bench-vs-redpanda bench-latency-vs-nats bench-latency-vs-redpanda publish-bench jepsen
 
 BIN_DIR := bin
 GO := go
@@ -96,3 +96,10 @@ bench-vs-redpanda:
 # bench-latency so Holocron and Redpanda can be read side-by-side.
 bench-latency-vs-redpanda:
 	cd bench-redpanda && $(GO) test -run TestLatency -v -timeout 180s ./...
+
+# publish-bench runs the full bench matrix and writes a dated,
+# hardware-tagged report under docs/bench/reports/. For a canonical
+# baseline the host must match docs/bench/HARDWARE.md; runs on other
+# hosts produce informational snapshots.
+publish-bench:
+	scripts/publish-bench.sh

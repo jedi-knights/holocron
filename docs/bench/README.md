@@ -6,13 +6,16 @@ benchmark code is in [`bench/`](../../bench/); run it with:
 ```
 make bench           # all scenarios, stdout, 5s per bench
 make bench-json      # machine-readable (go test -json)
+make publish-bench   # full matrix → dated report in reports/
 ```
 
-Results are machine-dependent — the numbers below are a single data
-point from a developer workstation, not a canonical baseline.
-Publishing comparative numbers against NATS JetStream and Redpanda
-(per the [Wave 5 roadmap line](../roadmap.md#wave-5--hardening-continuous))
-needs a reproducible hardware target; that's follow-up work.
+Results are machine-dependent — the inline snapshot below is a
+single data point from a developer workstation, not a canonical
+baseline. For published numbers that external material can cite,
+run `make publish-bench` on a host matching [`HARDWARE.md`](HARDWARE.md);
+the dated output in [`reports/`](reports/) carries full hardware +
+Go + git context so readers a year from now can tell exactly what
+box the numbers came off of.
 
 ## What the scenarios measure
 
