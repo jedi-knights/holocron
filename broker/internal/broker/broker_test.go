@@ -630,6 +630,71 @@ func TestBroker_LagSnapshot_NoGroupManagerReturnsNil(t *testing.T) {
 	}
 }
 
+// TestBroker_LagSnapshot_IncludesInactiveGroups covers the gap that
+// the single-partition lag test (#206) explicitly flagged: a group
+// that committed offsets and then lost every member must still
+// appear on the lag gauge. Operators need to see stranded commits,
+// not just live sessions.
+//
+// Setup produces records, has a group Join + Commit, then has
+// everyone Leave so the group drops out of Manager.List(). The
+// snapshot must still surface the stranded group via the offset
+// store's ListGroups.
+func TestBroker_LagSnapshot_IncludesInactiveGroups(t *testing.T) {
+	// Arrange
+	store := storage.NewMemoryStore()
+	registry := topic.NewRegistry()
+	if err := registry.Create(topic.Spec{Name: "events", PartitionCount: 1}); err != nil {
+		t.Fatal(err)
+	}
+	gm := groups.NewManager(groups.NewMemoryOffsetStore(), registry.PartitionsFor)
+	b := New(store, registry, WithGroupManager(gm))
+	ctx := context.Background()
+
+	for i := 0; i < 10; i++ {
+		if _, err := b.Publish(ctx, proto.PartitionRef{Topic: "events", Index: 0}, proto.Record{Value: []byte("x")}); err != nil {
+			t.Fatalf("publish: %v", err)
+		}
+	}
+
+	// Join → Commit → Leave so the group becomes inactive but its
+	// commit survives in the OffsetStore.
+	join, err := gm.Join("stranded", "", []string{"events"})
+	if err != nil {
+		t.Fatalf("join: %v", err)
+	}
+	if err := gm.Commit("stranded", "events", 0, 4); err != nil {
+		t.Fatal(err)
+	}
+	if err := gm.Leave("stranded", join.MemberID); err != nil {
+		t.Fatalf("leave: %v", err)
+	}
+	// Precondition: group is no longer in the active list.
+	for _, g := range gm.List() {
+		if g.Name == "stranded" && g.MemberCount > 0 {
+			t.Fatalf("precondition: group still has members (%d), Leave did not drop it", g.MemberCount)
+		}
+	}
+
+	// Act
+	samples := b.LagSnapshot(ctx)
+
+	// Assert — the stranded group surfaces with lag = 10 - 4 = 6.
+	var got *metrics.LagSample
+	for i := range samples {
+		if samples[i].Group == "stranded" {
+			got = &samples[i]
+			break
+		}
+	}
+	if got == nil {
+		t.Fatalf("stranded group missing from LagSnapshot: %+v", samples)
+	}
+	if got.Topic != "events" || got.Partition != 0 || got.Lag != 6 {
+		t.Errorf("stranded sample: got %+v, want {events 0 stranded 6}", got)
+	}
+}
+
 // Latency histograms observe every handler invocation — successes and
 // failures alike — so the histogram reflects the full workload shape.
 // Covered through the public Publish/Read surface against a broker

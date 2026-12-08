@@ -510,6 +510,11 @@ func (b *Broker) HighWater(ctx context.Context, p proto.PartitionRef) (int64, er
 // cannot be read (topic was deleted; partition doesn't exist) so a
 // stale commit never aborts the snapshot.
 //
+// Walks the union of active groups (Manager.List) and groups with
+// persisted commits (OffsetStore.ListGroups) — a group whose
+// members have all died is still visible, since its commits
+// survive and operators need to see the lag.
+//
 // Intended as the scrape-time source for the metrics registry's
 // consumer-lag gauge. Returns nil when the broker has no group
 // manager wired.
@@ -517,10 +522,9 @@ func (b *Broker) LagSnapshot(ctx context.Context) []metrics.LagSample {
 	if b.groups == nil {
 		return nil
 	}
-	summaries := b.groups.List()
 	var samples []metrics.LagSample
-	for _, g := range summaries {
-		for _, e := range b.groups.ListOffsets(g.Name) {
+	for _, name := range b.groups.ListAllGroups() {
+		for _, e := range b.groups.ListOffsets(name) {
 			if e.Offset < 0 {
 				continue
 			}
@@ -536,7 +540,7 @@ func (b *Broker) LagSnapshot(ctx context.Context) []metrics.LagSample {
 			samples = append(samples, metrics.LagSample{
 				Topic:     e.Topic,
 				Partition: e.Partition,
-				Group:     g.Name,
+				Group:     name,
 				Lag:       lag,
 			})
 		}
