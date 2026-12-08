@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.111.0 (2026-12-08)
+
+### Features
+
+- **jepsen:** leader-crash fault-injection test + plan (7e42c79)
+
 ## 0.110.0 (2026-12-08)
 
 ### Features
