@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.124.0 (2026-12-08)
+
+### Features
+
+- **registry:** Protobuf parser + register-time validation (9b7d9a3)
+
 ## 0.123.0 (2026-12-08)
 
 ### Features
