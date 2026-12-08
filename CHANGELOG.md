@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.118.0 (2026-12-08)
+
+### Features
+
+- **bench:** reproducible publish pipeline (974c946)
+
 ## 0.117.0 (2026-12-08)
 
 ### Features
