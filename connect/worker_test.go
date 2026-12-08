@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"sort"
 	"sync"
 	"testing"
 	"time"
@@ -477,17 +478,105 @@ func TestWorker_OffsetStoreResumesAfterRestart(t *testing.T) {
 	}
 	defer w2.Stop()
 
-	all := collectFromTopic(t, b, "events", len(lines), 3*time.Second)
+	all := collectUntilAllSeen(t, b, "events", lines, 3*time.Second)
 
-	// Assert
-	if len(all) != len(lines) {
-		t.Fatalf("delivered %d records across both workers, want %d", len(all), len(lines))
+	// Assert — the pipeline is at-least-once, not exactly-once. A
+	// source commits its offset after producing, so a worker stopped
+	// between those two steps leaves the next worker resuming from
+	// before the last record it already emitted. Every line must arrive
+	// exactly once in first-occurrence order; a record repeated at that
+	// resume boundary is correct behaviour, not a failure.
+	if diff := firstOccurrenceOrder(all); !equalStrings(diff, lines) {
+		t.Errorf("first-occurrence order = %v, want %v (full delivery: %v)",
+			diff, lines, valuesOf(all))
 	}
-	for i, want := range lines {
-		if string(all[i].Value) != want {
-			t.Errorf("record %d: got %q want %q", i, string(all[i].Value), want)
+}
+
+// firstOccurrenceOrder reduces a delivery sequence to each distinct
+// value in the order it first appeared, which is what an at-least-once
+// in-order pipeline guarantees. Duplicates — adjacent or not — collapse
+// onto their first sighting.
+func firstOccurrenceOrder(records []proto.Record) []string {
+	seen := make(map[string]struct{}, len(records))
+	out := make([]string, 0, len(records))
+	for _, r := range records {
+		v := string(r.Value)
+		if _, dup := seen[v]; dup {
+			continue
+		}
+		seen[v] = struct{}{}
+		out = append(out, v)
+	}
+	return out
+}
+
+func valuesOf(records []proto.Record) []string {
+	out := make([]string, 0, len(records))
+	for _, r := range records {
+		out = append(out, string(r.Value))
+	}
+	return out
+}
+
+func equalStrings(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
 		}
 	}
+	return true
+}
+
+// collectUntilAllSeen polls from offset 0 until every value in want has
+// been observed at least once, then returns the whole sequence read.
+//
+// It cannot stop after len(want) records the way collectFromTopic does:
+// with a duplicate at the resume boundary the first len(want) records
+// may not contain every distinct line, and the test would report a
+// missing line that is in fact sitting just past the cut-off.
+func collectUntilAllSeen(t *testing.T, b *embed.Broker, topic string, want []string, timeout time.Duration) []proto.Record {
+	t.Helper()
+	c, err := sdk.NewConsumer(b.Transport())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	if err := c.Subscribe(ctx, topic, 0); err != nil {
+		t.Fatal(err)
+	}
+
+	outstanding := make(map[string]struct{}, len(want))
+	for _, w := range want {
+		outstanding[w] = struct{}{}
+	}
+
+	var got []proto.Record
+	for len(outstanding) > 0 {
+		records, err := c.Poll(ctx, len(want))
+		if err != nil {
+			t.Fatalf("waiting for %d of %d values (%v): %v; delivered so far: %v",
+				len(outstanding), len(want), missingOf(outstanding), err, valuesOf(got))
+		}
+		for _, r := range records {
+			got = append(got, r)
+			delete(outstanding, string(r.Value))
+		}
+	}
+	return got
+}
+
+func missingOf(outstanding map[string]struct{}) []string {
+	out := make([]string, 0, len(outstanding))
+	for v := range outstanding {
+		out = append(out, v)
+	}
+	sort.Strings(out)
+	return out
 }
 
 // gatedSource is a connect.SourceConnector whose tasks block on Poll
