@@ -465,6 +465,10 @@ func (b *Broker) UpdateTopicConfig(name string, retentionMs, segmentBytes int64)
 			Topic:        name,
 			RetentionMs:  retentionMs,
 			SegmentBytes: segmentBytes,
+			// The account is what account-scoped subscribers filter
+			// on. An update does not change ownership, so reading it
+			// back after the write is correct.
+			Account: b.topicAccount(name),
 		})
 		return nil
 	}
@@ -489,13 +493,17 @@ func (b *Broker) UpdateTopicConfig(name string, retentionMs, segmentBytes int64)
 // same name starts at offset 0 with no historical data.
 func (b *Broker) DeleteTopic(name string) error {
 	if b.cluster == nil {
+		// Read the account before deleting: after registry.Delete the
+		// entry is gone and the owner can no longer be recovered, so
+		// an account-scoped subscriber would never see the deletion.
+		account := b.topicAccount(name)
 		if err := b.registry.Delete(name); err != nil {
 			return err
 		}
 		if err := b.store.DeleteTopic(context.Background(), name); err != nil {
 			return err
 		}
-		b.events.Publish(events.Event{Kind: events.KindTopicDeleted, Topic: name})
+		b.events.Publish(events.Event{Kind: events.KindTopicDeleted, Topic: name, Account: account})
 		return nil
 	}
 	if !b.cluster.IsLeader() {
@@ -918,4 +926,17 @@ func producerIdempKey(r proto.Record) (id string, seq uint64, ok bool) {
 		seq = (seq << 8) | uint64(b)
 	}
 	return id, seq, true
+}
+
+// topicAccount returns the account owning name, or "" when the topic
+// is unknown. Used to stamp lifecycle events with their owner so
+// account-scoped subscribers can filter them; an unknown topic
+// degrades to the operator-owned namespace, which is the same answer
+// the registry would give for an untenanted broker.
+func (b *Broker) topicAccount(name string) string {
+	cfg, err := b.registry.Get(name)
+	if err != nil {
+		return ""
+	}
+	return cfg.Account
 }

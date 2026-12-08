@@ -52,6 +52,14 @@ func (b *Broker) emitActivity() {
 	windowMs := b.activityInterval.Milliseconds()
 	now := time.Now().UTC()
 	for _, s := range samples {
+		// Stamp the owning account so account-scoped subscribers can
+		// filter. One registry read per active topic per tick — the
+		// tracker only reports topics that saw traffic, so a quiet
+		// broker does no lookups at all.
+		account := ""
+		if cfg, err := b.registry.Get(s.Topic); err == nil {
+			account = cfg.Account
+		}
 		b.eventBus.Publish(events.Event{
 			Kind:            events.KindTopicActivity,
 			Topic:           s.Topic,
@@ -61,6 +69,7 @@ func (b *Broker) emitActivity() {
 			RecordsConsumed: s.RecordsConsumed,
 			BytesProduced:   s.BytesProduced,
 			BytesConsumed:   s.BytesConsumed,
+			Account:         account,
 		})
 	}
 }
