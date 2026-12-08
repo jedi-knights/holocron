@@ -169,6 +169,7 @@ Two live-state gauges surface the multiplexing shape:
 
 - `holocron_broker_requests_in_flight` — RPC handlers that have been dispatched but have not yet produced a response frame. Pair with `holocron_broker_connections_open` to tell "N clients each with 1 call in flight" from "1 client holding N calls on one TCP conn."
 - `holocron_broker_connections_open` — accepted-but-not-yet-closed wire TCP connections.
+- `holocron_broker_connections_accepted_total` / `holocron_broker_connections_closed_total` — monotonic lifetime totals behind that gauge. The gauge alone cannot show churn: a broker that accepted and dropped ten thousand connections in a second looks identical to an idle one. `rate(holocron_broker_connections_accepted_total[1m])` is the reconnect-storm signal.
 
 The daemon exposes the endpoint when `--metrics-listen <addr>` (or `HOLOCRON_METRICS_LISTEN`) is set — `holocrond --metrics-listen :9093` serves Prometheus text format at `GET /metrics`. Embedded brokers reach the same endpoint via `broker.ListenMetrics(addr)` on an `embed.Broker`.
 
@@ -180,10 +181,30 @@ The same HTTP listener serves `GET /events` — a Server-Sent Events stream of b
 - `topic.updated` — retention or segment-size change
 - `topic.deleted` — topic removed
 - `topic.activity` — per-topic produce/consume rollup emitted every 1 s (default). Payload: `records_produced`, `records_consumed`, `bytes_produced`, `bytes_consumed`, `window_ms`. Topics with zero activity in a window emit nothing.
+- `client.activity` — wire-connection churn for the window, on the same 1 s tick. Payload: `clients.{connected,disconnected,open}` plus `window_ms`. `connected` and `disconnected` are deltas for the window; `open` is the level at the end of it, so it is not a running total of the other two. A window with no churn emits nothing.
+- `group.rebalanced` — a consumer group's generation advanced: a member joined, a stale member was evicted, or the subscribed topic set grew. Payload: `rebalance.{group,generation,member_count}`.
 
-Every kind carries the owning `account` when the topic has one. That field
-is what the inspection API's account-scoped stream filters on — see
-[Inspection API](#inspection-api).
+Every `topic.*` kind carries the owning `account` when the topic has one.
+That field is what the inspection API's account-scoped stream filters on —
+see [Inspection API](#inspection-api).
+
+`client.activity` and `group.rebalanced` carry **no** account, and are
+therefore invisible to an account-scoped subscriber — only an operator
+token receives them. For `client.activity` that is deliberate: the counts
+aggregate every tenant on the broker, so there is no account they belong
+to. For `group.rebalanced` it reflects a real gap rather than a decision —
+consumer groups are not account-scoped anywhere in the broker, so there is
+no owner to stamp. Showing group rebalances to a tenant requires
+group-level tenancy first; until then, stamping nothing is what keeps one
+tenant's group names out of another's stream.
+
+`client.activity` is a rollup rather than one event per connection on
+purpose. The bus holds a fixed buffer per subscriber and drops on full, so
+per-connection events during a reconnect storm would evict every other
+kind for every subscriber exactly when an operator most needs to see them.
+One event per tick is bounded no matter how violent the churn.
+
+Neither kind carries a `topic`, so a `?topic=` filter excludes both.
 
 On a clustered broker every node emits its own stream when the FSM applies the change, so you can subscribe to any node and see the state move.
 

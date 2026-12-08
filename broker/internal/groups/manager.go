@@ -72,6 +72,9 @@ type Manager struct {
 	sessionTimeout time.Duration
 	now            func() time.Time
 	strategy       Strategy
+	// onRebalance is nil unless WithRebalanceObserver was passed. Set
+	// once at construction and never mutated, so it needs no lock.
+	onRebalance RebalanceObserver
 
 	mu     sync.Mutex
 	groups map[string]*group
@@ -98,6 +101,16 @@ type member struct {
 	lastHeartbeat time.Time
 }
 
+// RebalanceObserver is called after a group's generation advances, with
+// the lock already released.
+//
+// It takes plain values rather than an event-bus handle so this package
+// keeps no dependency on the event layer: a Manager stays a Manager,
+// and the caller decides whether a rebalance becomes an SSE frame, a
+// log line, or nothing. Implementations must not call back into the
+// Manager — they run on the goroutine that performed the rebalance.
+type RebalanceObserver func(group string, generation int32, memberCount int)
+
 // Option configures a Manager.
 type Option func(*Manager)
 
@@ -115,6 +128,12 @@ func WithClock(now func() time.Time) Option {
 // WithStrategy selects the partition-assignment algorithm. Default is
 // RangeStrategy. RoundRobinStrategy spreads load more evenly across
 // members when partition counts are uneven.
+// WithRebalanceObserver registers fn to be notified whenever a group's
+// generation advances.
+func WithRebalanceObserver(fn RebalanceObserver) Option {
+	return func(m *Manager) { m.onRebalance = fn }
+}
+
 func WithStrategy(s Strategy) Option {
 	return func(m *Manager) { m.strategy = s }
 }
@@ -150,6 +169,24 @@ func (m *Manager) Join(groupName, memberID string, topics []string) (JoinResult,
 	if len(topics) == 0 {
 		return JoinResult{}, ErrNoTopicsRequested
 	}
+
+	// Notify outside the lock. Deferred calls run LIFO, so registering
+	// this before the unlock below means it fires after m.mu is
+	// released — an observer that blocks (publishing to a full event
+	// bus, say) therefore cannot stall every other group's joins.
+	//
+	// It fires on error returns too, and that is correct: once
+	// rebalanceLocked succeeds the generation has advanced and the
+	// assignment is live, whatever later step failed for this caller.
+	var rebalanced bool
+	var rbGeneration int32
+	var rbMembers int
+	defer func() {
+		if rebalanced && m.onRebalance != nil {
+			m.onRebalance(groupName, rbGeneration, rbMembers)
+		}
+	}()
+
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -182,6 +219,9 @@ func (m *Manager) Join(groupName, memberID string, topics []string) (JoinResult,
 		if err := m.rebalanceLocked(g); err != nil {
 			return JoinResult{}, err
 		}
+		rebalanced = true
+		rbGeneration = g.generation
+		rbMembers = len(g.members)
 	}
 
 	parts := append([]proto.PartitionRef(nil), g.assignments[memberID]...)
