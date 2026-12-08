@@ -230,6 +230,10 @@ type Broker struct {
 	srv         *server.Server
 	metricsSrv  *http.Server
 	metricsAddr net.Addr
+	// adminSrv serves the read-only JSON inspection API. Separate
+	// from metricsSrv on purpose — see ListenAdmin.
+	adminSrv  *http.Server
+	adminAddr net.Addr
 }
 
 // ClusterPeer re-exports cluster.Peer so callers don't import broker/internal.
@@ -1020,6 +1024,13 @@ func (b *Broker) Close() error {
 	if b.metricsSrv != nil {
 		shutCtx, shutCancel := context.WithTimeout(context.Background(), 2*time.Second)
 		if err := b.metricsSrv.Shutdown(shutCtx); err != nil && firstErr == nil {
+			firstErr = err
+		}
+		shutCancel()
+	}
+	if b.adminSrv != nil {
+		shutCtx, shutCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		if err := b.adminSrv.Shutdown(shutCtx); err != nil && firstErr == nil {
 			firstErr = err
 		}
 		shutCancel()

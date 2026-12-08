@@ -30,6 +30,31 @@ makes; the reasoning is the same:
    language can run them. If they live in the broker, only the broker's
    language can.
 
+### Read-only inspection is not an exception
+
+The JSON inspection API (`embed.ListenAdmin`, `broker/internal/inspect`)
+serves broker state over HTTP. It does not weaken the rule above: it runs
+no user-supplied code, evaluates no expressions over payloads, and adds
+nothing to the append, index, or fan-out path. Every route is registered
+with an explicit `GET` method pattern, so the router — not a handler-level
+check a future route could forget — refuses mutating verbs.
+
+One surface is deliberately excluded. Bytes-on-disk and segment counts
+are reachable (`broker.ListSegments` → `FileStore.ListSegments` →
+`PartitionLog.Snapshot`), but `Snapshot` takes the partition write lock
+and fsyncs every segment. A dashboard polling that at 1 Hz would
+serialize publishes behind an fsync storm, which is exactly the
+hot-path destabilization rule 1 exists to prevent. If a caller needs
+those numbers, they belong behind an explicit on-demand action, never
+on an interval.
+
+Two values the API deliberately does **not** report, because the broker
+does not track them and a fabricated number is worse than an absent one:
+the earliest retained offset (there is no low watermark, so any
+`earliest` becomes a lie the moment retention runs) and per-member
+last-heartbeat time (the groups manager exposes no accessor; deriving
+it from generation changes would be invention).
+
 ## Module boundaries
 
 ```

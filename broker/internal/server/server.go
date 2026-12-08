@@ -915,10 +915,7 @@ func (s *Server) handleMetadata(p auth.Principal, reqID uint32, body []byte, w i
 // sees every topic; a tenant sees only their own. An unowned topic
 // (owner == "") is visible only to the operator.
 func accountVisibleTo(viewer, owner string) bool {
-	if viewer == "" {
-		return true
-	}
-	return viewer == owner
+	return auth.AccountVisible(viewer, owner)
 }
 
 // enforceAccountNamespace returns an error if a tenant Principal tries
