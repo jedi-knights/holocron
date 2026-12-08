@@ -46,6 +46,21 @@ const (
 	KindTopicActivity Kind = "topic.activity"
 )
 
+// AllKinds lists every Kind the broker publishes. Code that validates
+// a user-supplied kind filter ranges over this instead of hardcoding
+// the set, so an unknown kind can be rejected with a list of the real
+// ones rather than silently matching nothing.
+//
+// A Kind added to the block above but not here becomes unfilterable.
+// TestAllKindsCoversEveryConstant parses this file and fails if the two
+// drift, so the sync is enforced rather than merely requested.
+var AllKinds = []Kind{
+	KindTopicCreated,
+	KindTopicUpdated,
+	KindTopicDeleted,
+	KindTopicActivity,
+}
+
 // Event is one lifecycle fact. Timestamp is UTC. Kind-specific
 // fields are optional and `omitempty` — the JSON a watcher sees
 // contains only the fields relevant to that kind.

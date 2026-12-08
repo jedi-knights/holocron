@@ -200,6 +200,43 @@ curl -N http://broker:9093/events
 
 Back-pressure: a slow subscriber drops events rather than stalling the publisher. The 15-second keepalive comment line catches silent drops on idle connections.
 
+#### Filtering the stream
+
+Three query parameters narrow what a stream delivers. Each is
+repeatable; values within one parameter are OR'd and the parameters are
+AND'd with each other. They work identically on `/events` and on the
+inspection API's `/api/v1/events`.
+
+| Parameter | Matches |
+|---|---|
+| `?topic=` | events whose `topic` is exactly this (no globs, no prefixes) |
+| `?kind=` | events of this kind — one of the four kinds listed above |
+| `?account=` | events whose owning `account` is exactly this |
+
+```bash
+# One topic, deletions only.
+curl -N 'http://broker:9093/events?topic=orders&kind=topic.deleted'
+
+# Two topics, every kind.
+curl -N 'http://broker:9093/events?topic=orders&topic=shipments'
+```
+
+Filtering happens after the event leaves the bus, never inside the
+publish path: a per-subscriber predicate evaluated while publishing
+would put that work on the broker's hot path. A filtered-out event
+still consumed the subscriber's buffer slot, so a narrow filter does
+not raise the threshold at which a slow client starts dropping.
+
+A malformed filter is rejected with `400` before the stream opens,
+rather than accepted as a filter that matches nothing. An unknown
+`?kind=` is the case that motivates this — a typo would otherwise
+produce a connection that stays open and never delivers, which looks
+exactly like a quiet broker and sends you looking in the wrong place.
+The error names the offending value and lists the valid kinds. Also
+rejected: an empty value (`?topic=`, ambiguous between "unfiltered" and
+"the topic whose name is empty"), more than 32 values for one
+parameter, and any single value over 256 bytes.
+
 **This stream is unfiltered, by design.** The metrics listener has no
 authentication boundary — there is no caller identity to scope to — and it
 already exposes per-topic data through the consumer-lag gauge on
@@ -313,6 +350,12 @@ operator token gets every account, a tenant token gets only its own. The
 filter is applied after the event is received from the bus, never inside
 the publish path — a per-subscriber predicate evaluated while publishing
 would put that work on the broker's hot path.
+
+The [stream filters](#filtering-the-stream) work here too, and compose
+with that scope as a conjunction. `?account=` therefore only ever
+*narrows*: it is how an operator token watches one tenant, and a tenant
+passing another account's name receives nothing rather than that
+account's events. A query parameter cannot widen what a token may see.
 
 It is advertised as the `events` capability on `/health`, and the route is
 absent when the broker has no event bus, so a client can hide its
