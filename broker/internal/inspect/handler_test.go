@@ -278,24 +278,55 @@ func TestTopic_DetailIncludesPerPartitionHighWater(t *testing.T) {
 
 	// Assert
 	var got struct {
-		Name       string `json:"name"`
-		Partitions []struct {
+		Name                string `json:"name"`
+		PartitionWatermarks []struct {
 			Partition int32 `json:"partition"`
 			HighWater int64 `json:"high_water"`
-		} `json:"partitions"`
+		} `json:"partition_watermarks"`
 	}
 	decode(t, rec, &got)
 	if got.Name != "orders" {
 		t.Errorf("name = %q, want orders", got.Name)
 	}
-	if len(got.Partitions) != 2 {
-		t.Fatalf("got %d partitions, want 2", len(got.Partitions))
+	if len(got.PartitionWatermarks) != 2 {
+		t.Fatalf("got %d partition watermarks, want 2", len(got.PartitionWatermarks))
 	}
-	if got.Partitions[0].Partition != 0 || got.Partitions[0].HighWater != 3 {
-		t.Errorf("partition 0 = %+v, want {0 3}", got.Partitions[0])
+	if got.PartitionWatermarks[0].Partition != 0 || got.PartitionWatermarks[0].HighWater != 3 {
+		t.Errorf("partition 0 = %+v, want {0 3}", got.PartitionWatermarks[0])
 	}
-	if got.Partitions[1].HighWater != 0 {
-		t.Errorf("partition 1 high_water = %d, want 0", got.Partitions[1].HighWater)
+	if got.PartitionWatermarks[1].HighWater != 0 {
+		t.Errorf("partition 1 high_water = %d, want 0", got.PartitionWatermarks[1].HighWater)
+	}
+}
+
+func TestTopic_DetailKeepsThePartitionCountAlongsideTheWatermarks(t *testing.T) {
+	// Regression: TopicDetail embeds TopicSummary, whose "partitions"
+	// key is the partition *count*. An outer field reusing that key
+	// silently wins (encoding/json resolves same-key collisions by
+	// depth), dropping the count and making `partitions` a number on
+	// /topics but an array on /topics/{topic}. Decode into typed
+	// fields so a regression is a decode failure, not a missing value.
+	// Arrange
+	h := inspect.NewHandler(seededSource())
+
+	// Act
+	rec := get(t, h, "/api/v1/topics/orders")
+
+	// Assert
+	var got struct {
+		Partitions          int32             `json:"partitions"`
+		PartitionWatermarks []json.RawMessage `json:"partition_watermarks"`
+	}
+	decode(t, rec, &got)
+	if got.Partitions != 2 {
+		t.Errorf("partitions (count) = %d, want 2 — the embedded count must survive", got.Partitions)
+	}
+	if len(got.PartitionWatermarks) != 2 {
+		t.Errorf("partition_watermarks has %d entries, want 2", len(got.PartitionWatermarks))
+	}
+	// And the count key must still decode as a number, matching /topics.
+	if containsAny(rec.Body.String(), `"partitions":[`) {
+		t.Errorf("partitions must stay a number in the detail view, got an array: %s", rec.Body.String())
 	}
 }
 

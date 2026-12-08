@@ -66,7 +66,14 @@ type TopicSummary struct {
 // the offset of the first record a from=0 read actually returns.
 type TopicDetail struct {
 	TopicSummary
-	Partitions []PartitionInfo `json:"partitions"`
+	// PartitionWatermarks must NOT be named "partitions": the embedded
+	// TopicSummary already uses that JSON key for the partition *count*,
+	// and encoding/json resolves a same-key collision by depth — the
+	// outer field silently wins and the count vanishes from the
+	// response. That would also make `partitions` a number on /topics
+	// and an array on /topics/{topic}, which is a nasty footgun for any
+	// client that reads the field by name.
+	PartitionWatermarks []PartitionInfo `json:"partition_watermarks"`
 }
 
 // PartitionInfo is one partition's watermark.
