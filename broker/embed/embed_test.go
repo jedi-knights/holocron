@@ -2115,6 +2115,80 @@ func TestListenMetrics_ScrapeAfterProduce(t *testing.T) {
 	}
 }
 
+// Consumer lag surfaces from embed.Broker.ListenMetrics once a group
+// has joined and committed — proves the construction-time
+// SetLagProvider wiring is live at scrape time. End-to-end: produce
+// records, group-consume + commit, scrape /metrics, assert the gauge
+// line carries the expected (topic, partition, group) label set and
+// a lag of (high_water − committed).
+func TestListenMetrics_ExposesConsumerLag(t *testing.T) {
+	// Arrange
+	b := embed.NewMemory()
+	defer b.Close()
+	if err := b.CreateTopic(embed.TopicSpec{Name: "events", PartitionCount: 1}); err != nil {
+		t.Fatal(err)
+	}
+	addr, err := b.ListenMetrics("127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	producer, err := sdk.NewProducer(b.Transport())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer producer.Close()
+
+	consumer, err := sdk.NewConsumer(b.Transport(), sdk.WithGroup("workers"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer consumer.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := consumer.Subscribe(ctx, "events", 0); err != nil {
+		t.Fatal(err)
+	}
+
+	// Act — produce 5 records, poll + commit 2 of them so lag = 3.
+	const total = 5
+	for range total {
+		if _, err := producer.Send(ctx, "events", proto.Record{Value: []byte("x")}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got := 0
+	for got < 2 {
+		records, err := consumer.Poll(ctx, 2-got)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got += len(records)
+	}
+	if err := consumer.CommitAll(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// Assert — scrape /metrics, find the gauge line with lag = 3.
+	resp, err := http.Get("http://" + addr + "/metrics")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := `holocron_consumer_lag{topic="events",partition="0",group="workers"} 3`
+	if !strings.Contains(string(body), want) {
+		t.Fatalf("missing %q in scrape body:\n%s", want, body)
+	}
+	if !strings.Contains(string(body), "# TYPE holocron_consumer_lag gauge") {
+		t.Errorf("missing TYPE line for holocron_consumer_lag in scrape body")
+	}
+}
+
 func TestProducer_AcksDurable_RoundTripsAgainstDiskBroker(t *testing.T) {
 	dir := t.TempDir()
 	b, err := embed.NewDisk(dir)

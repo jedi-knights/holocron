@@ -487,6 +487,47 @@ func (b *Broker) HighWater(ctx context.Context, p proto.PartitionRef) (int64, er
 	return b.store.HighWater(ctx, p)
 }
 
+// LagSnapshot walks every known consumer group and returns one
+// metrics.LagSample per (topic, partition) the group has committed
+// against. Lag is high_water − committed_offset, floored at zero.
+// Entries are skipped silently for a topic/partition whose high water
+// cannot be read (topic was deleted; partition doesn't exist) so a
+// stale commit never aborts the snapshot.
+//
+// Intended as the scrape-time source for the metrics registry's
+// consumer-lag gauge. Returns nil when the broker has no group
+// manager wired.
+func (b *Broker) LagSnapshot(ctx context.Context) []metrics.LagSample {
+	if b.groups == nil {
+		return nil
+	}
+	summaries := b.groups.List()
+	var samples []metrics.LagSample
+	for _, g := range summaries {
+		for _, e := range b.groups.ListOffsets(g.Name) {
+			if e.Offset < 0 {
+				continue
+			}
+			p := proto.PartitionRef{Topic: e.Topic, Index: e.Partition}
+			hw, err := b.HighWater(ctx, p)
+			if err != nil {
+				continue
+			}
+			lag := hw - e.Offset
+			if lag < 0 {
+				lag = 0
+			}
+			samples = append(samples, metrics.LagSample{
+				Topic:     e.Topic,
+				Partition: e.Partition,
+				Group:     g.Name,
+				Lag:       lag,
+			})
+		}
+	}
+	return samples
+}
+
 // ListSegments returns the partition's segment manifest at snapshot
 // time — base offsets and current (.log, .idx) sizes captured under
 // the partition's mutex. Pairs with FetchSegmentChunk to ship a

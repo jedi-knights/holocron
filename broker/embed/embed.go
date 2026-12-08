@@ -258,6 +258,7 @@ func NewMemory() *Broker {
 	gm := groups.NewManager(groups.NewMemoryOffsetStore(), registry.PartitionsFor)
 	m := metrics.New()
 	core := broker.New(store, registry, broker.WithGroupManager(gm), broker.WithMetrics(m))
+	m.SetLagProvider(func() []metrics.LagSample { return core.LagSnapshot(context.Background()) })
 	queues := brokerqueue.NewManager(
 		brokerqueue.WithNameExistsChecker(topicNameExistsIn(registry)),
 	)
@@ -451,6 +452,7 @@ func NewDisk(dir string, opts ...DiskOption) (*Broker, error) {
 	}
 
 	core := broker.New(store, registry, brokerOpts...)
+	m.SetLagProvider(func() []metrics.LagSample { return core.LagSnapshot(context.Background()) })
 	// Broker exists now — wire its NotifyAppend back into the FSM so
 	// Raft-applied appends wake long-poll Fetch waiters on this node
 	// (leader and followers both).

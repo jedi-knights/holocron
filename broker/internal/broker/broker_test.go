@@ -2,10 +2,12 @@ package broker
 
 import (
 	"context"
+	"sort"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/jedi-knights/holocron/broker/internal/groups"
 	"github.com/jedi-knights/holocron/broker/internal/metrics"
 	"github.com/jedi-knights/holocron/broker/internal/storage"
 	"github.com/jedi-knights/holocron/broker/internal/topic"
@@ -552,5 +554,76 @@ func TestBroker_ReadBumpsValidationError(t *testing.T) {
 		if got := m.FetchErrorCount(r); got != 0 {
 			t.Errorf("FetchErrorCount(%d): got %d, want 0", r, got)
 		}
+	}
+}
+
+// LagSnapshot is the scrape-time source for the consumer-lag gauge.
+// Covered through the public surface: publish records to advance high
+// water, commit offsets via the group manager, assert that the samples
+// returned carry {topic, partition, group, lag} with lag =
+// high_water − committed_offset. NoOffset entries are skipped so a
+// group that joined but never committed doesn't emit noise.
+func TestBroker_LagSnapshot_ComputesHighWaterMinusCommitted(t *testing.T) {
+	// Arrange
+	store := storage.NewMemoryStore()
+	registry := topic.NewRegistry()
+	if err := registry.Create(topic.Spec{Name: "events", PartitionCount: 2}); err != nil {
+		t.Fatal(err)
+	}
+	gm := groups.NewManager(groups.NewMemoryOffsetStore(), registry.PartitionsFor)
+	b := New(store, registry, WithGroupManager(gm))
+
+	// Seed each partition with enough records to make lag non-trivial.
+	ctx := context.Background()
+	for i := 0; i < 10; i++ {
+		if _, err := b.Publish(ctx, proto.PartitionRef{Topic: "events", Index: 0}, proto.Record{Value: []byte("x")}); err != nil {
+			t.Fatalf("publish p0: %v", err)
+		}
+	}
+	for i := 0; i < 5; i++ {
+		if _, err := b.Publish(ctx, proto.PartitionRef{Topic: "events", Index: 1}, proto.Record{Value: []byte("x")}); err != nil {
+			t.Fatalf("publish p1: %v", err)
+		}
+	}
+	// Join registers the group in Manager.List so LagSnapshot can
+	// iterate it — committing without joining is possible but produces
+	// an "inactive" group the snapshot doesn't currently surface.
+	if _, err := gm.Join("workers", "", []string{"events"}); err != nil {
+		t.Fatalf("join: %v", err)
+	}
+	// workers: committed 7 on p0, committed 2 on p1 → lag 3, lag 3.
+	if err := gm.Commit("workers", "events", 0, 7); err != nil {
+		t.Fatal(err)
+	}
+	if err := gm.Commit("workers", "events", 1, 2); err != nil {
+		t.Fatal(err)
+	}
+
+	// Act
+	samples := b.LagSnapshot(ctx)
+
+	// Assert
+	sort.Slice(samples, func(i, j int) bool { return samples[i].Partition < samples[j].Partition })
+	if len(samples) != 2 {
+		t.Fatalf("samples: got %d, want 2 (%+v)", len(samples), samples)
+	}
+	want := []metrics.LagSample{
+		{Topic: "events", Partition: 0, Group: "workers", Lag: 3},
+		{Topic: "events", Partition: 1, Group: "workers", Lag: 3},
+	}
+	for i, got := range samples {
+		if got != want[i] {
+			t.Errorf("samples[%d]: got %+v, want %+v", i, got, want[i])
+		}
+	}
+}
+
+func TestBroker_LagSnapshot_NoGroupManagerReturnsNil(t *testing.T) {
+	// Arrange — broker without group manager.
+	b, _ := newTestBroker(t, "t", 1)
+
+	// Act + Assert
+	if got := b.LagSnapshot(context.Background()); got != nil {
+		t.Errorf("LagSnapshot without group manager: got %+v, want nil", got)
 	}
 }

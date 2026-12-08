@@ -12,9 +12,9 @@
 #       static_configs:
 #         - targets: ["localhost:9093"]
 #
-# Scope: reachability + per-RPC error rate. Consumer-lag and latency
-# alerts still need instrumentation that does not exist yet (no gauges,
-# no histograms). See `docs/roadmap.md` for the widening plan.
+# Scope: reachability + per-RPC error rate + consumer lag. Latency
+# alerts still need histogram instrumentation that doesn't exist yet.
+# See `docs/roadmap.md` for the widening plan.
 groups:
   - name: holocron.reachability
     rules:
@@ -78,6 +78,28 @@ groups:
             `{{ $labels.reason }}` at a sustained rate for 10 minutes.
             Investigate client-side partition/offset state or the
             underlying store.
+
+  - name: holocron.lag
+    rules:
+      # 10_000 records is a reasonable "something is wrong" threshold for a
+      # dev/staging broker; tune per workload. Use `max_over_time` so a
+      # transient spike during rebalance doesn't fire the alert — the
+      # consumer has to stay behind for the full 15m window.
+      - alert: HolocronConsumerLagExceedsThreshold
+        expr: max_over_time(holocron_consumer_lag{job="holocron"}[15m]) > 10000
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Consumer group {{ $labels.group }} is lagging on {{ $labels.topic }}/{{ $labels.partition }}"
+          description: |
+            Group `{{ $labels.group }}` has been more than 10_000 records
+            behind the high water on `{{ $labels.topic }}` partition
+            `{{ $labels.partition }}` for 15 minutes. Likely causes: all
+            members of the group died, consumer throughput dropped below
+            producer throughput, or a slow handler on the hot partition.
+            Tune the 10_000 threshold to match the workload before
+            promoting to production.
 
   # Optional activity alert. Commented out by default because a broker
   # with no traffic is a valid state (dev, staging, cold-standby). Enable
