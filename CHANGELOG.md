@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.133.0 (2026-12-08)
+
+### Features
+
+- **broker:** --admin-listen daemon flags (e7a11b5)
+
+### Bug Fixes
+
+- **broker:** keep the partition count in the topic detail response (7d6074a)
+
 ## 0.132.0 (2026-12-08)
 
 ### Features
