@@ -170,6 +170,8 @@ Two live-state gauges surface the multiplexing shape:
 - `holocron_broker_requests_in_flight` — RPC handlers that have been dispatched but have not yet produced a response frame. Pair with `holocron_broker_connections_open` to tell "N clients each with 1 call in flight" from "1 client holding N calls on one TCP conn."
 - `holocron_broker_connections_open` — accepted-but-not-yet-closed wire TCP connections.
 - `holocron_broker_connections_accepted_total` / `holocron_broker_connections_closed_total` — monotonic lifetime totals behind that gauge. The gauge alone cannot show churn: a broker that accepted and dropped ten thousand connections in a second looks identical to an idle one. `rate(holocron_broker_connections_accepted_total[1m])` is the reconnect-storm signal.
+- `holocron_events_subscribers` — subscribers attached to the lifecycle event bus, one per open `/events` SSE stream.
+- `holocron_events_dropped_total` — lifecycle events dropped because a subscriber's buffer was full. **The bus is lossy by design, so this is the metric that tells you the stream is lying by omission.** Both series are emitted at zero on a healthy broker, deliberately: a counter that first appears when drops begin gives `rate()` no prior sample to difference against, so an alert written against it fires late or not at all. Alert on `rate(holocron_events_dropped_total[5m]) > 0`.
 
 The daemon exposes the endpoint when `--metrics-listen <addr>` (or `HOLOCRON_METRICS_LISTEN`) is set — `holocrond --metrics-listen :9093` serves Prometheus text format at `GET /metrics`. Embedded brokers reach the same endpoint via `broker.ListenMetrics(addr)` on an `embed.Broker`.
 
@@ -384,9 +386,11 @@ live-updates feature rather than retry a route that will never exist.
 
 **The stream is a refresh hint, not a data feed.** The bus drops events
 for any subscriber that falls behind, with no sequence numbers and no
-`Last-Event-ID` replay — a dropped event is undetectable. Use an event to
-decide *what to re-read*, never as the source of truth for state. Watch
-`events_dropped` on `/overview` to see whether it is happening.
+`Last-Event-ID` replay — a dropped event is undetectable *by the client*.
+Use an event to decide *what to re-read*, never as the source of truth for
+state. The broker does count the drops: watch `events_dropped` on
+`/overview`, or alert on `rate(holocron_events_dropped_total[5m]) > 0`
+from the metrics port.
 
 **Clustered brokers.** `/clients` and `/overview` describe the node you
 asked, not the cluster. Target the leader (`b.LeaderAddr()`) or
