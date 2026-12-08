@@ -23,6 +23,12 @@ test:
 		(cd $$m && $(GO) test ./...) || exit 1; \
 	done
 
+# jepsen runs the fault-injection suite under -race. Tests boot a real
+# 3-node hashicorp/raft cluster on loopback TCP, apply nemeses, and
+# check per-partition ordering invariants. See docs/jepsen/README.md.
+jepsen:
+	cd broker && $(GO) test -race -count=1 -run TestJepsen ./internal/cluster/...
+
 fmt:
 	@for m in $(MODULES); do \
 		(cd $$m && $(GO) fmt ./...) || exit 1; \
