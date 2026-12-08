@@ -27,10 +27,41 @@ import (
 	"github.com/jedi-knights/holocron/broker/internal/cluster"
 	"github.com/jedi-knights/holocron/broker/internal/groups"
 	"github.com/jedi-knights/holocron/broker/internal/log"
+	"github.com/jedi-knights/holocron/broker/internal/metrics"
 	brokerqueue "github.com/jedi-knights/holocron/broker/internal/queue"
 	"github.com/jedi-knights/holocron/broker/internal/topic"
 	"github.com/jedi-knights/holocron/proto"
 )
+
+// serverMetrics is a small shim around *metrics.Registry so the hot
+// path can increment gauges without repeating the nil check at every
+// site. A zero-value serverMetrics is a no-op, so callers unaware of
+// the metrics wiring still compile and run correctly.
+type serverMetrics struct{ r *metrics.Registry }
+
+func (m serverMetrics) openedConn() {
+	if m.r != nil {
+		m.r.IncOpenConnections()
+	}
+}
+
+func (m serverMetrics) closedConn() {
+	if m.r != nil {
+		m.r.DecOpenConnections()
+	}
+}
+
+func (m serverMetrics) dispatchStarted() {
+	if m.r != nil {
+		m.r.IncInFlightRequests()
+	}
+}
+
+func (m serverMetrics) dispatchFinished() {
+	if m.r != nil {
+		m.r.DecInFlightRequests()
+	}
+}
 
 // fetchCompressionThreshold is the minimum total payload size at which
 // LZ4 actually beats the codec=None inline path. Below this, the
@@ -514,6 +545,9 @@ func (s *Server) serveConn(conn net.Conn) {
 	defer s.wg.Done()
 	connID := s.nextConnID.Add(1)
 	defer s.releaseConnPubSub(connID)
+	m := serverMetrics{r: s.core.Metrics()}
+	m.openedConn()
+	defer m.closedConn()
 	defer func() {
 		s.mu.Lock()
 		delete(s.conns, conn)
@@ -580,8 +614,10 @@ readLoop:
 			// reader goroutine so one blocked handler doesn't stall
 			// faster calls pipelined behind it on the same conn.
 			handlersWG.Add(1)
+			m.dispatchStarted()
 			go func(op proto.OpCode, reqID uint32, body []byte) {
 				defer handlersWG.Done()
+				defer m.dispatchFinished()
 				var buf bytes.Buffer
 				_ = s.dispatch(op, reqID, principal, body, &buf, connID)
 				if buf.Len() == 0 {
@@ -600,8 +636,10 @@ readLoop:
 		// the socket, so the reader blocking briefly on `responses`
 		// is fine; one connection's requests are naturally ordered
 		// anyway.
+		m.dispatchStarted()
 		var buf bytes.Buffer
 		_ = s.dispatch(op, reqID, principal, body, &buf, connID)
+		m.dispatchFinished()
 		if buf.Len() == 0 {
 			continue
 		}
