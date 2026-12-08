@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.130.0 (2026-12-08)
+
+### Features
+
+- **sdk:** net.WithClientID dial option (7db10f3)
+
 ## 0.129.0 (2026-12-08)
 
 ### Features
