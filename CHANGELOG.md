@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.131.0 (2026-12-08)
+
+### Features
+
+- **broker:** per-connection client registry (6ba56eb)
+
 ## 0.130.0 (2026-12-08)
 
 ### Features
