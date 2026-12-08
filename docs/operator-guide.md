@@ -171,6 +171,30 @@ Two live-state gauges surface the multiplexing shape:
 
 The daemon exposes the endpoint when `--metrics-listen <addr>` (or `HOLOCRON_METRICS_LISTEN`) is set — `holocrond --metrics-listen :9093` serves Prometheus text format at `GET /metrics`. Embedded brokers reach the same endpoint via `broker.ListenMetrics(addr)` on an `embed.Broker`.
 
+### Live event stream
+
+The same HTTP listener serves `GET /events` — a Server-Sent Events stream of broker lifecycle and activity events. Each event is a JSON payload inside an SSE `data:` line. Kinds:
+
+- `topic.created` — new topic (payload includes `partitions`, `retention_ms`, `segment_bytes`, `account`)
+- `topic.updated` — retention or segment-size change
+- `topic.deleted` — topic removed
+- `topic.activity` — per-topic produce/consume rollup emitted every 1 s (default). Payload: `records_produced`, `records_consumed`, `bytes_produced`, `bytes_consumed`, `window_ms`. Topics with zero activity in a window emit nothing.
+
+On a clustered broker every node emits its own stream when the FSM applies the change, so you can subscribe to any node and see the state move.
+
+```bash
+# Human-formatted tail — one aligned line per event, Ctrl-C to stop.
+holocronctl watch --url http://broker:9093/events
+
+# Raw JSON lines for scripting.
+holocronctl watch --url http://broker:9093/events --json
+
+# Any SSE client works:
+curl -N http://broker:9093/events
+```
+
+Back-pressure: a slow subscriber drops events rather than stalling the publisher. The 15-second keepalive comment line catches silent drops on idle connections.
+
 A ready-to-import [**Grafana dashboard**](grafana/holocron-overview.json) covers throughput rates, request rates, average records per RPC (batching indicator), and cumulative totals. Import instructions are in [`docs/grafana/README.md`](grafana/README.md).
 
 The SDK's `Producer.Stats()` and `Consumer.Stats()` return point-in-time snapshots of in-flight batches, lag, and per-partition state — see the SDK reference in [`integration-go.md`](integration-go.md).

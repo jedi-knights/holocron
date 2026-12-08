@@ -2840,3 +2840,190 @@ func TestBootstrap_PartitionFromPeerOverWire(t *testing.T) {
 		}
 	}
 }
+
+// TestListenMetrics_EventsStreamSurfacesTopicLifecycle: connect to
+// /events, create and delete a topic, verify the SSE stream emits
+// one topic.created frame followed by one topic.deleted frame with
+// the correct payload. Exercises the non-cluster path end-to-end:
+// Broker.CreateTopic → core.CreateTopic → events.Bus → HTTP SSE
+// handler → client.
+func TestListenMetrics_EventsStreamSurfacesTopicLifecycle(t *testing.T) {
+	// Arrange
+	b := embed.NewMemory()
+	defer b.Close()
+	addr, err := b.ListenMetrics("127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Subscribe to the SSE stream in the background. The handler
+	// writes an opening comment immediately so the test can wait
+	// until the connection is live before triggering events.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, "GET", "http://"+addr+"/events", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status: got %d, want 200", resp.StatusCode)
+	}
+
+	// Read lines on a goroutine, forward to a channel so the test
+	// can assert on specific frames with a timeout.
+	frames := make(chan string, 16)
+	go func() {
+		defer close(frames)
+		buf := make([]byte, 4096)
+		for {
+			n, err := resp.Body.Read(buf)
+			if n > 0 {
+				frames <- string(buf[:n])
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+	// Wait for the opening comment so we know the subscription is
+	// registered before we publish the first event. `seen`
+	// accumulates every frame read, so later assertions don't lose
+	// substrings consumed during an earlier wait.
+	seen := &bytes.Buffer{}
+	waitForFrame(t, frames, seen, ": holocron events stream opened")
+
+	// Act — create a topic, then delete it.
+	if err := b.CreateTopic(embed.TopicSpec{Name: "widgets", PartitionCount: 4}); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.DeleteTopic("widgets"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Assert — both events arrive, in order, carrying the right
+	// payload.
+	waitForFrame(t, frames, seen, `event: topic.created`)
+	waitForFrame(t, frames, seen, `"topic":"widgets"`)
+	waitForFrame(t, frames, seen, `"partitions":4`)
+	waitForFrame(t, frames, seen, `event: topic.deleted`)
+}
+
+// waitForFrame reads from the channel into seen until seen contains
+// substr. seen persists across calls so a substring already in the
+// buffer satisfies immediately.
+func waitForFrame(t *testing.T, frames <-chan string, seen *bytes.Buffer, substr string) {
+	t.Helper()
+	if strings.Contains(seen.String(), substr) {
+		return
+	}
+	deadline := time.After(3 * time.Second)
+	for {
+		select {
+		case f, ok := <-frames:
+			if !ok {
+				t.Fatalf("stream closed before frame containing %q arrived; saw:\n%s", substr, seen.String())
+			}
+			seen.WriteString(f)
+			if strings.Contains(seen.String(), substr) {
+				return
+			}
+		case <-deadline:
+			t.Fatalf("timed out waiting for frame containing %q; saw:\n%s", substr, seen.String())
+		}
+	}
+}
+
+// TestListenMetrics_EventsStreamSurfacesActivity: produce and
+// consume records, drive FlushActivity (the test hook that
+// bypasses the background ticker so timing is deterministic),
+// confirm a topic.activity event arrives on /events with correct
+// per-topic counts.
+func TestListenMetrics_EventsStreamSurfacesActivity(t *testing.T) {
+	// Arrange
+	b := embed.NewMemory()
+	defer b.Close()
+	if err := b.CreateTopic(embed.TopicSpec{Name: "widgets", PartitionCount: 1}); err != nil {
+		t.Fatal(err)
+	}
+	addr, err := b.ListenMetrics("127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, "GET", "http://"+addr+"/events", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status: got %d", resp.StatusCode)
+	}
+
+	frames := make(chan string, 32)
+	go func() {
+		defer close(frames)
+		buf := make([]byte, 4096)
+		for {
+			n, err := resp.Body.Read(buf)
+			if n > 0 {
+				frames <- string(buf[:n])
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+	seen := &bytes.Buffer{}
+	// Discard the topic.created event that fires when we created
+	// "widgets" above. The subscription attached AFTER CreateTopic
+	// returned, so that event normally wouldn't appear here —
+	// however if the handler's opening comment hasn't flushed yet,
+	// we might still see earlier events in the buffer. Drain until
+	// the opening comment, then any topic.created doesn't matter.
+	waitForFrame(t, frames, seen, ": holocron events stream opened")
+
+	// Act: produce two records, consume them, then flush activity.
+	producer, _ := sdk.NewProducer(b.Transport())
+	defer producer.Close()
+	produceCtx, produceCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer produceCancel()
+	for range 2 {
+		if _, err := producer.Send(produceCtx, "widgets", proto.Record{Value: []byte("12345")}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	consumer, _ := sdk.NewConsumer(b.Transport())
+	defer consumer.Close()
+	if err := consumer.Subscribe(produceCtx, "widgets", 0); err != nil {
+		t.Fatal(err)
+	}
+	records, err := consumer.Poll(produceCtx, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(records) != 2 {
+		t.Fatalf("Poll: got %d records, want 2", len(records))
+	}
+
+	b.FlushActivity()
+
+	// Assert: a topic.activity event for widgets arrives with the
+	// correct counts.
+	waitForFrame(t, frames, seen, `event: topic.activity`)
+	waitForFrame(t, frames, seen, `"topic":"widgets"`)
+	waitForFrame(t, frames, seen, `"records_produced":2`)
+	waitForFrame(t, frames, seen, `"bytes_produced":10`)
+	waitForFrame(t, frames, seen, `"records_consumed":2`)
+	waitForFrame(t, frames, seen, `"bytes_consumed":10`)
+}

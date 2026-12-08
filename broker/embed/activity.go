@@ -1,0 +1,90 @@
+package embed
+
+import (
+	"context"
+	"time"
+
+	"github.com/jedi-knights/holocron/broker/internal/events"
+)
+
+// startActivityEmitter launches a background goroutine that ticks
+// at b.activityInterval, drains the activity tracker, and emits
+// one topic.activity event per topic with non-zero counts in the
+// window.
+//
+// A zero interval disables the emitter — useful in tests that
+// drive the drain synchronously via FlushActivity. The emitter
+// stops cleanly on Close via stopActivityEmit + activityEmitDoneCh.
+func (b *Broker) startActivityEmitter() {
+	if b.activityTracker == nil || b.eventBus == nil || b.activityInterval <= 0 {
+		return
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	b.mu.Lock()
+	b.stopActivityEmit = cancel
+	b.activityEmitDoneCh = done
+	b.mu.Unlock()
+
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(b.activityInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				b.emitActivity()
+			}
+		}
+	}()
+}
+
+// emitActivity drains the tracker once and publishes one event per
+// topic with activity in the window. Exported-but-unexported — the
+// test helper FlushActivity drives this synchronously.
+func (b *Broker) emitActivity() {
+	samples := b.activityTracker.SnapshotAndReset()
+	if len(samples) == 0 {
+		return
+	}
+	windowMs := b.activityInterval.Milliseconds()
+	now := time.Now().UTC()
+	for _, s := range samples {
+		b.eventBus.Publish(events.Event{
+			Kind:            events.KindTopicActivity,
+			Topic:           s.Topic,
+			Timestamp:       now,
+			WindowMs:        windowMs,
+			RecordsProduced: s.RecordsProduced,
+			RecordsConsumed: s.RecordsConsumed,
+			BytesProduced:   s.BytesProduced,
+			BytesConsumed:   s.BytesConsumed,
+		})
+	}
+}
+
+// FlushActivity drains the activity tracker and emits events
+// immediately, bypassing the ticker. Intended for tests that need
+// deterministic timing; callers of the public API should rely on
+// the background ticker instead.
+func (b *Broker) FlushActivity() { b.emitActivity() }
+
+// stopActivityEmitter signals the activity goroutine to exit and
+// waits for it. Safe to call multiple times; a no-op after the
+// first.
+func (b *Broker) stopActivityEmitter() {
+	b.mu.Lock()
+	stop := b.stopActivityEmit
+	done := b.activityEmitDoneCh
+	b.stopActivityEmit = nil
+	b.activityEmitDoneCh = nil
+	b.mu.Unlock()
+	if stop != nil {
+		stop()
+	}
+	if done != nil {
+		<-done
+	}
+}

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/jedi-knights/holocron/broker/internal/cluster"
+	"github.com/jedi-knights/holocron/broker/internal/events"
 	"github.com/jedi-knights/holocron/broker/internal/groups"
 	"github.com/jedi-knights/holocron/broker/internal/log"
 	"github.com/jedi-knights/holocron/broker/internal/metrics"
@@ -49,6 +50,8 @@ type Broker struct {
 	groups     *groups.Manager
 	cluster    *cluster.Cluster
 	metrics    *metrics.Registry
+	events     *events.Bus
+	activity   *events.ActivityTracker
 	dedupTTL   time.Duration // 0 disables eviction
 	dedupTopic string        // empty disables persistence
 
@@ -117,6 +120,24 @@ func WithMetrics(m *metrics.Registry) Option {
 	return func(b *Broker) { b.metrics = m }
 }
 
+// WithEventBus attaches a lifecycle-event bus. The broker emits
+// topic.created / topic.updated / topic.deleted events after each
+// successful registry mutation. Brokers without a bus are silent;
+// publishers (metrics listener, in-process subscribers) see
+// nothing. See broker/internal/events.
+func WithEventBus(e *events.Bus) Option {
+	return func(b *Broker) { b.events = e }
+}
+
+// WithActivityTracker attaches a per-topic produce/consume
+// accumulator. The broker increments on every Publish / Read; the
+// embed layer (or any other owner) owns the ticker that drains
+// and emits topic.activity events. Decoupling tracker and emitter
+// lets tests drive the drain synchronously.
+func WithActivityTracker(a *events.ActivityTracker) Option {
+	return func(b *Broker) { b.activity = a }
+}
+
 // WithDedupTTL bounds how long the broker holds a per-producer
 // checkpoint in its idempotent-retry table. Producers that send
 // nothing for this long get pruned on the next Publish to the
@@ -148,6 +169,10 @@ func WithDedupTopic(topic string) Option {
 
 // Metrics returns the broker's metrics registry, or nil.
 func (b *Broker) Metrics() *metrics.Registry { return b.metrics }
+
+// Events returns the broker's event bus, or nil when none was
+// attached. Callers use Subscribe to receive lifecycle events.
+func (b *Broker) Events() *events.Bus { return b.events }
 
 func (b *Broker) incProduceError(reason metrics.ErrorReason) {
 	if b.metrics != nil {
@@ -340,6 +365,7 @@ func (b *Broker) Publish(ctx context.Context, p proto.PartitionRef, r proto.Reco
 	if b.metrics != nil {
 		b.metrics.IncProduce(int64(len(r.Value)))
 	}
+	b.activity.IncProduce(p.Topic, int64(len(r.Value)))
 
 	// Wake any long-poll Fetch waiters. Lazy: when no caller has
 	// registered a notify since the last Publish, ps.notify is nil
@@ -390,7 +416,18 @@ func (b *Broker) publishClustered(ctx context.Context, p proto.PartitionRef, r p
 // through Raft so every node's registry sees it.
 func (b *Broker) CreateTopic(spec topic.Spec) error {
 	if b.cluster == nil {
-		return b.registry.Create(spec)
+		if err := b.registry.Create(spec); err != nil {
+			return err
+		}
+		b.events.Publish(events.Event{
+			Kind:           events.KindTopicCreated,
+			Topic:          spec.Name,
+			PartitionCount: spec.PartitionCount,
+			RetentionMs:    spec.RetentionMs,
+			SegmentBytes:   spec.SegmentBytes,
+			Account:        spec.Account,
+		})
+		return nil
 	}
 	if !b.cluster.IsLeader() {
 		return &ErrNotLeader{LeaderID: b.cluster.LeaderID(), LeaderAddr: b.cluster.LeaderWireAddr()}
@@ -420,7 +457,16 @@ func (b *Broker) CreateTopic(spec topic.Spec) error {
 // already-produced records.
 func (b *Broker) UpdateTopicConfig(name string, retentionMs, segmentBytes int64) error {
 	if b.cluster == nil {
-		return b.registry.UpdateConfig(name, retentionMs, segmentBytes)
+		if err := b.registry.UpdateConfig(name, retentionMs, segmentBytes); err != nil {
+			return err
+		}
+		b.events.Publish(events.Event{
+			Kind:         events.KindTopicUpdated,
+			Topic:        name,
+			RetentionMs:  retentionMs,
+			SegmentBytes: segmentBytes,
+		})
+		return nil
 	}
 	if !b.cluster.IsLeader() {
 		return &ErrNotLeader{LeaderID: b.cluster.LeaderID(), LeaderAddr: b.cluster.LeaderWireAddr()}
@@ -446,7 +492,11 @@ func (b *Broker) DeleteTopic(name string) error {
 		if err := b.registry.Delete(name); err != nil {
 			return err
 		}
-		return b.store.DeleteTopic(context.Background(), name)
+		if err := b.store.DeleteTopic(context.Background(), name); err != nil {
+			return err
+		}
+		b.events.Publish(events.Event{Kind: events.KindTopicDeleted, Topic: name})
+		return nil
 	}
 	if !b.cluster.IsLeader() {
 		return &ErrNotLeader{LeaderID: b.cluster.LeaderID(), LeaderAddr: b.cluster.LeaderWireAddr()}
@@ -474,12 +524,15 @@ func (b *Broker) Read(ctx context.Context, p proto.PartitionRef, fromOffset int6
 		b.incFetchError(metrics.ErrReasonStorage)
 		return nil, err
 	}
-	if b.metrics != nil && len(records) > 0 {
+	if len(records) > 0 {
 		var bytes int64
 		for _, r := range records {
 			bytes += int64(len(r.Value))
 		}
-		b.metrics.IncFetch(int64(len(records)), bytes)
+		if b.metrics != nil {
+			b.metrics.IncFetch(int64(len(records)), bytes)
+		}
+		b.activity.IncConsume(p.Topic, len(records), bytes)
 	}
 	return records, nil
 }
@@ -638,6 +691,7 @@ func (b *Broker) pump(ctx context.Context, p proto.PartitionRef, fromOffset, hwA
 		for _, r := range records {
 			select {
 			case out <- r:
+				b.activity.IncConsume(p.Topic, 1, int64(len(r.Value)))
 			case <-ctx.Done():
 				return
 			}
@@ -663,6 +717,7 @@ func (b *Broker) pump(ctx context.Context, p proto.PartitionRef, fromOffset, hwA
 			select {
 			case out <- r:
 				cursor = r.Offset + 1
+				b.activity.IncConsume(p.Topic, 1, int64(len(r.Value)))
 			case <-ctx.Done():
 				return
 			}

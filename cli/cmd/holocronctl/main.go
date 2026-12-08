@@ -111,6 +111,7 @@ func run(args []string) error {
 		{"mirror", runMirror},
 		{"queue", runQueue},
 		{"pubsub", runPubSub},
+		{"watch", runWatch},
 	}
 	for _, c := range commands {
 		if c.name == args[0] {
