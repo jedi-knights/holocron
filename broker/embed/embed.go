@@ -455,9 +455,13 @@ func NewDisk(dir string, opts ...DiskOption) (*Broker, error) {
 	m.SetLagProvider(func() []metrics.LagSample { return core.LagSnapshot(context.Background()) })
 	// Broker exists now — wire its NotifyAppend back into the FSM so
 	// Raft-applied appends wake long-poll Fetch waiters on this node
-	// (leader and followers both).
+	// (leader and followers both). Also give the FSM the metrics
+	// registry so follower-side apply failures surface via
+	// holocron_fsm_apply_errors_total — raft silently drops those
+	// errors without this hook.
 	if fsm != nil {
 		fsm.SetAppendNotifier(core)
+		fsm.SetMetrics(m)
 	}
 	if err := hydrateDedupFromTopic(store, core); err != nil {
 		return nil, fmt.Errorf("hydrate dedup: %w", err)

@@ -148,8 +148,9 @@ type Registry struct {
 	BytesProduced   atomic.Int64
 	BytesFetched    atomic.Int64
 
-	produceErrors errorCounters
-	fetchErrors   errorCounters
+	produceErrors  errorCounters
+	fetchErrors    errorCounters
+	fsmApplyErrors errorCounters
 
 	produceDuration histogram
 	fetchDuration   histogram
@@ -194,6 +195,16 @@ func (r *Registry) IncFetchError(reason ErrorReason) {
 	r.fetchErrors.inc(reason)
 }
 
+// IncFSMApplyError records one FSM-apply failure. Called by the
+// cluster FSM when a Raft-committed command fails locally (typically
+// a storage error inside applyAppend). On followers this error is
+// silently dropped by raft — the counter is the only surface that
+// reveals the condition to operators, and the only signal an
+// external repair mechanism can hook into.
+func (r *Registry) IncFSMApplyError(reason ErrorReason) {
+	r.fsmApplyErrors.inc(reason)
+}
+
 // ObserveProduceDuration records one Publish/ProduceBatch handler
 // duration. Includes validation-failure paths so the histogram
 // reflects every invocation of the handler, not only successes.
@@ -211,6 +222,14 @@ func (r *Registry) ObserveFetchDuration(d time.Duration) {
 // Prometheus exposition is the primary consumer in production.
 func (r *Registry) ProduceErrorCount(reason ErrorReason) int64 {
 	return r.produceErrors.load(reason)
+}
+
+// FSMApplyErrorCount returns the current count of FSM-apply failures
+// for a given reason. Primary surface is the Prometheus exposition
+// (holocron_fsm_apply_errors_total); this accessor is for tests and
+// in-process introspection.
+func (r *Registry) FSMApplyErrorCount(reason ErrorReason) int64 {
+	return r.fsmApplyErrors.load(reason)
 }
 
 // FetchErrorCount mirrors ProduceErrorCount for fetch-path failures.
@@ -262,6 +281,12 @@ func (r *Registry) WritePrometheus(w io.Writer) error {
 		"holocron_fetch_errors_total",
 		"Total failed Fetch RPCs by reason.",
 		&r.fetchErrors); err != nil {
+		return err
+	}
+	if err := writeLabeledCounter(w,
+		"holocron_fsm_apply_errors_total",
+		"Total Raft-committed commands that failed to apply locally, by reason. Non-zero on a follower means the follower's local state has diverged from the committed log — raft does not retry Apply.",
+		&r.fsmApplyErrors); err != nil {
 		return err
 	}
 	if err := writeHistogram(w,

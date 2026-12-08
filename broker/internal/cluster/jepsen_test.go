@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jedi-knights/holocron/broker/internal/metrics"
 	"github.com/jedi-knights/holocron/broker/internal/storage"
 	"github.com/jedi-knights/holocron/proto"
 )
@@ -764,7 +765,7 @@ func TestJepsen_DiskFaultDoesNotStallCluster(t *testing.T) {
 	fstore2 := newFaultStore(store2)
 	stores := []*faultStore{fstore0, fstore1, fstore2}
 
-	nodes := startClusterWithStores(t, stores)
+	nodes, regs := startClusterWithStores(t, stores)
 	for _, n := range nodes {
 		if err := n.cluster.WaitForLeader(5 * time.Second); err != nil {
 			t.Fatalf("node %s: %v", n.id, err)
@@ -850,8 +851,30 @@ func TestJepsen_DiskFaultDoesNotStallCluster(t *testing.T) {
 	verifyContiguousKeys(t, ldr, "events", 0, expected, 10*time.Second)
 	verifyContiguousKeys(t, survivor, "events", 0, expected, 10*time.Second)
 
+	// Assert the FSM-apply-error counter on the fault-injected node is
+	// non-zero. Raft silently drops follower-side apply errors; the
+	// counter is how operators discover the condition. A duringFault
+	// write that failed on the victim's FSM is captured here even
+	// though the leader's cluster.Apply returned nil (quorum ack
+	// without the victim).
+	if got := regs[victimIdx].FSMApplyErrorCount(metrics.ErrReasonStorage); got == 0 {
+		t.Errorf("fault-injected node %s FSMApplyErrorCount(storage) = 0, want >0 (silent error drop)", nodes[victimIdx].id)
+	}
+	// Leader + survivor should not have accumulated any FSM apply
+	// errors — their stores were healthy throughout.
+	for i, n := range nodes {
+		if i == victimIdx {
+			continue
+		}
+		if got := regs[i].FSMApplyErrorCount(metrics.ErrReasonStorage); got != 0 {
+			t.Errorf("healthy node %s FSMApplyErrorCount(storage) = %d, want 0", n.id, got)
+		}
+	}
+
 	// Note: no assertion on the fault-injected node's log — see
-	// docstring. The FSM doesn't repair silent storage-error gaps.
+	// docstring. The FSM doesn't repair silent storage-error gaps;
+	// this test only proves the counter makes them visible to
+	// operators, which is step 1 of the repair work.
 }
 
 // otherFollower returns the node in `nodes` that is neither the leader

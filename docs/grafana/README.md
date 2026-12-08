@@ -47,7 +47,7 @@ rule_files:
 
 Then reload Prometheus (`SIGHUP` the process, or `curl -X POST .../-/reload` if the lifecycle API is enabled).
 
-Scope today is **reachability + per-RPC error rate + consumer lag + p95 latency**:
+Scope today is **reachability + per-RPC error rate + consumer lag + p95 latency + FSM divergence**:
 
 - `HolocronBrokerDown` — `up{job="holocron"} == 0` for 1 minute.
 - `HolocronBrokerAbsent` — the scrape target is missing from the config entirely for 5 minutes.
@@ -55,6 +55,7 @@ Scope today is **reachability + per-RPC error rate + consumer lag + p95 latency*
 - `HolocronFetchErrorRate` — same shape for the fetch path.
 - `HolocronConsumerLagExceedsThreshold` — a `(group, topic, partition)` series stays more than 10_000 records behind high water for 15 minutes. Threshold is a tunable; raise or lower per workload.
 - `HolocronProduceP95LatencyHigh` / `HolocronFetchP95LatencyHigh` — produce/fetch handler p95 latency over 50 ms for 10 minutes. Threshold is workload-dependent; tune before promoting past alpha.
+- `HolocronFSMApplyErrors` — **critical** correctness alert. Fires when any node reports non-zero `holocron_fsm_apply_errors_total` over 5 minutes. Means raft committed a command cluster-wide but this node's local state failed to apply it — on a follower raft silently drops the error with no automatic repair, so this counter is the only surface that reveals the divergence.
 
 The `holocron_consumer_lag` gauge is populated at scrape time from the broker's `Groups().List()`, so lag only surfaces for groups with an active session (joined members). A group that committed and then had every member drop will not currently appear — a known gap we'll close once the offset store grows a `ListGroups()` surface.
 

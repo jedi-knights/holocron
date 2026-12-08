@@ -103,13 +103,18 @@ Each report includes:
 | Disk-full / slow-disk (follower fault, cluster stall tolerance) | this PR | in flight |
 | Clock skew | TBD | planned — needs raft clock-injection seam (likely out-of-reach without upstream changes) |
 
-**Design gap flagged by the disk-fault slice:** the FSM's `applyAppend`
-silently drops storage errors. A fault-injected follower develops
-store-level gaps that persist across the nemesis window with no
-repair. The current disk-fault test only asserts cluster-level stall
-tolerance (the two healthy nodes stay in sync); full cross-node
-convergence would require FSM repair semantics that are a design
-decision, not a Jepsen invariant.
+**FSM apply-error visibility — step 1 of repair, shipped:** the
+FSM's `applyAppend` used to silently drop storage errors, leaving
+follower-side gaps that no operator could detect. The FSM now bumps
+`holocron_fsm_apply_errors_total{reason=...}` on every apply
+failure, exposed via Prometheus and alerted on by
+`HolocronFSMApplyErrors` (severity: critical). The disk-fault
+Jepsen test now asserts that counter advances on the
+fault-injected node — the condition is observable, not silent.
+**Repair itself is still future work:** the counter surfaces the
+divergence but no automatic mechanism closes the gap (operator
+recourse is drain + replace the node). A Stage-9-style periodic
+catch-up for divergent followers is the natural follow-on.
 
 ## Running
 

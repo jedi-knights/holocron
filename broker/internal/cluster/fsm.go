@@ -9,6 +9,7 @@ import (
 
 	"github.com/hashicorp/raft"
 
+	"github.com/jedi-knights/holocron/broker/internal/metrics"
 	"github.com/jedi-knights/holocron/broker/internal/storage"
 	"github.com/jedi-knights/holocron/broker/internal/topic"
 	"github.com/jedi-knights/holocron/proto"
@@ -33,6 +34,12 @@ type FSM struct {
 	// (chicken-and-egg: broker needs the cluster, cluster/FSM needs
 	// the broker). Nil-safe — no notification fires if unset.
 	notifier AppendNotifier
+	// metrics bumps holocron_fsm_apply_errors_total when a
+	// raft-committed command fails to apply locally. On followers
+	// this is the only visible signal that the local state has
+	// diverged from the committed log — raft does not retry.
+	// Nil-safe; set via SetMetrics after construction.
+	metrics *metrics.Registry
 }
 
 // AppendNotifier is implemented by the broker. The FSM calls
@@ -63,11 +70,31 @@ func (f *FSM) loadNotifier() AppendNotifier {
 	return f.notifier
 }
 
+// SetMetrics wires a metrics registry so apply failures are visible
+// via holocron_fsm_apply_errors_total. Nil clears. Called from
+// embed.go after construction; follower-side apply errors would
+// otherwise be invisible to operators.
+func (f *FSM) SetMetrics(m *metrics.Registry) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.metrics = m
+}
+
+func (f *FSM) recordApplyError(reason metrics.ErrorReason) {
+	f.mu.RLock()
+	m := f.metrics
+	f.mu.RUnlock()
+	if m != nil {
+		m.IncFSMApplyError(reason)
+	}
+}
+
 // Apply implements raft.FSM. It is invoked on every node once a Raft log
 // entry is committed by the cluster (majority quorum).
 func (f *FSM) Apply(rl *raft.Log) any {
 	kind, body, err := Decode(rl.Data)
 	if err != nil {
+		f.recordApplyError(metrics.ErrReasonValidation)
 		return err
 	}
 	switch kind {
@@ -80,6 +107,7 @@ func (f *FSM) Apply(rl *raft.Log) any {
 	case CmdUpdateTopicConfig:
 		return f.applyUpdateTopicConfig(body)
 	default:
+		f.recordApplyError(metrics.ErrReasonInternal)
 		return fmt.Errorf("cluster: unknown command kind 0x%02x", byte(kind))
 	}
 }
@@ -87,26 +115,37 @@ func (f *FSM) Apply(rl *raft.Log) any {
 func (f *FSM) applyUpdateTopicConfig(body []byte) any {
 	cmd, err := DecodeUpdateTopicConfig(body)
 	if err != nil {
+		f.recordApplyError(metrics.ErrReasonValidation)
 		return err
 	}
-	return f.registry.UpdateConfig(cmd.Name, cmd.RetentionMs, cmd.SegmentBytes)
+	if err := f.registry.UpdateConfig(cmd.Name, cmd.RetentionMs, cmd.SegmentBytes); err != nil {
+		f.recordApplyError(metrics.ErrReasonInternal)
+		return err
+	}
+	return nil
 }
 
 func (f *FSM) applyDeleteTopic(body []byte) any {
 	cmd, err := DecodeDeleteTopic(body)
 	if err != nil {
+		f.recordApplyError(metrics.ErrReasonValidation)
 		return err
 	}
 	// Idempotent: if the topic is already gone (e.g. snapshot
 	// restored a state that already lacks it), the registry returns
 	// ErrTopicNotFound and we treat it as success.
 	_ = f.registry.Delete(cmd.Name)
-	return f.store.DeleteTopic(context.Background(), cmd.Name)
+	if err := f.store.DeleteTopic(context.Background(), cmd.Name); err != nil {
+		f.recordApplyError(metrics.ErrReasonStorage)
+		return err
+	}
+	return nil
 }
 
 func (f *FSM) applyAppend(body []byte) any {
 	cmd, err := DecodeAppend(body)
 	if err != nil {
+		f.recordApplyError(metrics.ErrReasonValidation)
 		return err
 	}
 	pref := proto.PartitionRef{Topic: cmd.Topic, Index: cmd.Partition}
@@ -124,6 +163,7 @@ func (f *FSM) applyAppend(body []byte) any {
 	}
 	off, err := f.store.Append(context.Background(), pref, cmd.Record)
 	if err != nil {
+		f.recordApplyError(metrics.ErrReasonStorage)
 		return err
 	}
 	// Wake long-poll Fetch waiters on this node. The caller (Raft)
@@ -139,6 +179,7 @@ func (f *FSM) applyAppend(body []byte) any {
 func (f *FSM) applyCreateTopic(body []byte) any {
 	cmd, err := DecodeCreateTopic(body)
 	if err != nil {
+		f.recordApplyError(metrics.ErrReasonValidation)
 		return err
 	}
 	err = f.registry.Create(topic.Spec{
@@ -154,6 +195,7 @@ func (f *FSM) applyCreateTopic(body []byte) any {
 		if _, lookupErr := f.registry.Get(cmd.Name); lookupErr == nil {
 			return nil
 		}
+		f.recordApplyError(metrics.ErrReasonInternal)
 		return err
 	}
 	return nil
