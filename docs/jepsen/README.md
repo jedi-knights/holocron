@@ -30,15 +30,22 @@ We do **not** test:
 
 The first wave of tests lives in-tree as Go tests under
 [`broker/internal/cluster/`](../../broker/internal/cluster/),
-using the existing `startCluster(t, 3)` harness for crash nemeses
-and `startClusterWithProxies(t, 3)` for reversible network-level
-nemeses. Both harnesses boot a real `hashicorp/raft` cluster on
-loopback TCP with real replication and real leader election.
-Crash nemeses manipulate the cluster through the public surface
-(`cluster.Close()`). Network nemeses interpose a per-node TCP proxy
-between peers and the raft listener; the test blocks and unblocks
-the proxy to simulate a reversible partition without touching OS
-network state.
+using three harnesses, each suited to a class of nemesis:
+
+- `startCluster(t, 3)` — plain 3-node raft cluster for crash
+  nemeses. Nemesis = `cluster.Close()`.
+- `startClusterWithProxies(t, 3)` — adds a per-node TCP proxy in
+  front of each raft listener, for minority-partition nemeses.
+  Asymmetric: blocks peer→node inbound only.
+- `startClusterWithStreamLayers(t, 3)` — injects a custom
+  `raft.StreamLayer` into the raft transport (via the new
+  `cluster.Config.StreamLayer` seam) so Accept AND Dial both run
+  through controllable glue. Bidirectional: fully isolates a node
+  in both directions, needed for majority-partition nemeses where
+  asymmetric isolation lets nodes chain via unblocked intermediaries.
+
+All three harnesses boot a real `hashicorp/raft` cluster on loopback
+TCP with real replication and real leader election.
 
 **Why not Clojure Jepsen framework?** Jepsen (the framework) adds a
 Clojure dependency and a VM-orchestration layer that would
@@ -84,11 +91,11 @@ Each report includes:
 | Leader crash (`cluster.Close()`) | #209 | shipped |
 | Follower crash (single-node loss, no election) | #210 | shipped |
 | Network partition (minority, reversible) | #211 | shipped |
-| Repeated partition (oscillating fault) | this PR | in flight |
+| Repeated partition (oscillating fault) | #212 | shipped |
+| Majority partition (2 of 3 isolated, bidirectional) | this PR | in flight |
 | Clock skew | TBD | planned — needs raft clock-injection seam |
 | Disk-full / slow-disk | TBD | planned — needs disk-backed harness |
 | Rolling restart across all nodes | TBD | planned — needs disk-backed harness |
-| Majority partition (2 of 3 isolated) | TBD | planned — needs bidirectional isolation; current asymmetric proxy insufficient |
 
 ## Running
 
