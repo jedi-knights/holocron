@@ -63,7 +63,7 @@ func TestCheckCompatible(t *testing.T) {
 			"record: reader adds required field",
 			`{"type":"record","name":"R","fields":[{"name":"a","type":"int"},{"name":"b","type":"string"}]}`,
 			`{"type":"record","name":"R","fields":[{"name":"a","type":"int"}]}`,
-			"reader requires field absent from writer (no default)",
+			"reader requires field absent from writer",
 		},
 
 		// Record: writer has extra fields reader doesn't care about.
@@ -185,6 +185,62 @@ func TestCheckCompatible(t *testing.T) {
 			`{"type":"record","name":"R","fields":[]}`,
 			`{"type":"enum","name":"R","symbols":["A"]}`,
 			"kind mismatch",
+		},
+
+		// Aliases — reader declares what old names it accepts.
+		{
+			"record: reader type alias matches writer old name",
+			`{"type":"record","name":"UserV2","aliases":["User"],"fields":[{"name":"id","type":"long"}]}`,
+			`{"type":"record","name":"User","fields":[{"name":"id","type":"long"}]}`,
+			"",
+		},
+		{
+			"record: name mismatch without alias",
+			`{"type":"record","name":"UserV2","fields":[{"name":"id","type":"long"}]}`,
+			`{"type":"record","name":"User","fields":[{"name":"id","type":"long"}]}`,
+			"record name mismatch",
+		},
+		{
+			"record: field alias matches writer old field name",
+			`{"type":"record","name":"R","fields":[{"name":"email","aliases":["email_addr"],"type":"string"}]}`,
+			`{"type":"record","name":"R","fields":[{"name":"email_addr","type":"string"}]}`,
+			"",
+		},
+		{
+			"record: field alias with promotable type",
+			`{"type":"record","name":"R","fields":[{"name":"ts","aliases":["t"],"type":"long"}]}`,
+			`{"type":"record","name":"R","fields":[{"name":"t","type":"int"}]}`,
+			"",
+		},
+		{
+			"record: no name match, no alias, no default",
+			`{"type":"record","name":"R","fields":[{"name":"email","aliases":["ignored"],"type":"string"}]}`,
+			`{"type":"record","name":"R","fields":[{"name":"other","type":"string"}]}`,
+			"reader requires field absent from writer",
+		},
+		{
+			"enum: reader alias matches writer old name",
+			`{"type":"enum","name":"StatusV2","aliases":["Status"],"symbols":["A","B"]}`,
+			`{"type":"enum","name":"Status","symbols":["A"]}`,
+			"",
+		},
+		{
+			"enum: name mismatch without alias",
+			`{"type":"enum","name":"StatusV2","symbols":["A"]}`,
+			`{"type":"enum","name":"Status","symbols":["A"]}`,
+			"enum name mismatch",
+		},
+		{
+			"fixed: reader alias matches writer old name",
+			`{"type":"fixed","name":"MD5V2","aliases":["MD5"],"size":16}`,
+			`{"type":"fixed","name":"MD5","size":16}`,
+			"",
+		},
+		{
+			"fixed: name mismatch without alias",
+			`{"type":"fixed","name":"MD5V2","size":16}`,
+			`{"type":"fixed","name":"MD5","size":16}`,
+			"fixed name mismatch",
 		},
 	}
 	for _, tc := range cases {
