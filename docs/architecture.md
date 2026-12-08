@@ -93,18 +93,24 @@ introduces scaffolding for a later stage.
 
 ## Deferred work
 
-The eight stages are complete; the sustaining era is closed. Six items
+The eight stages are complete; the sustaining era is closed. Five items
 remain in the backlog, all large enough to be individual stages of
-their own:
+their own (the sixth — schema parsing — shipped across PRs #221–#225):
 
 | Area | What's deferred | Why deferred |
 |---|---|---|
 | Streams | Exactly-once across produce + commit-offset | Needs broker-side transactions; substantial new wire ops + recovery story |
-| Schema registry | Avro / Protobuf parsing with type/default/nesting compatibility | Needs a real schema parser; batch 27 ships a structural required-field check that catches the common cases |
 | Broker storage | Linux `sendfile(2)` fast path | Disk and wire formats already align (batch 5); needs a build-tagged splice path with compression-aware fallback |
 | Cluster | Per-partition Raft | Decouples write throughput from a single leader; meaningful refactor of the cluster module |
 | Cluster | Continuous follower replication / fresh-follower record catch-up | **Partial: Stage 9 M1–M4 shipped foundation (wire format, dedup guard, sync helper, orchestrator API). M5+ paused** — implementation surfaced an offset-alignment problem the original design didn't address. See [`stage-9.md#implementation-status`](stage-9.md#implementation-status). |
 | Wire protocol | Multiplexed connections (correlation IDs, ordered demux) | One-RPC-per-connection today; multiplexing reduces connection churn at the cost of demux complexity |
+
+Schema parsing shipped in `registry/avro/` and `registry/protobuf/`:
+spec-grounded parsers + wire-compat checkers wired into
+`Service.CheckCompatibility` under BACKWARD / FORWARD / FULL, plus
+register-time validity rejection. Named-reference resolution in Avro
+and `reserved` enforcement across Protobuf schemas remain minor
+follow-ons.
 
 These are documented as known shape, not roadmap commitments. The
 codebase is at a natural pause point and any of them is a multi-week
