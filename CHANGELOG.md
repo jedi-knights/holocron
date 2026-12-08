@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.135.0 (2026-12-08)
+
+### Features
+
+- **broker:** /events query filtering (083ad3a)
+
 ## 0.134.0 (2026-12-08)
 
 ### Features
