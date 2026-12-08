@@ -8,6 +8,7 @@ import (
 	"io"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 // LagSample is one (group, topic, partition) → lag reading, where
@@ -40,6 +41,45 @@ func (r *Registry) loadLagProvider() LagProvider {
 	r.lagMu.RLock()
 	defer r.lagMu.RUnlock()
 	return r.lagProvider
+}
+
+// numLatencyBuckets is the count of upper bounds in latencyBuckets.
+// Kept as a const so the histogram's atomic array can be inline.
+const numLatencyBuckets = 11
+
+// latencyBuckets are the histogram's upper bounds in seconds. Chosen
+// for Holocron's typical workload: in-process Publish is tens of
+// nanoseconds; network Publish at 1 KiB is ~30 µs; batched produces
+// at 100 KiB can hit a few ms. The default Prometheus buckets
+// (0.005 s–10 s) start too coarse — most observations would land in
+// the first bucket and operators would lose all signal.
+var latencyBuckets = [numLatencyBuckets]float64{
+	50e-6, 100e-6, 250e-6, 500e-6,
+	1e-3, 5e-3, 10e-3, 50e-3, 100e-3, 500e-3, 1.0,
+}
+
+// histogram is a lock-free bucketed observer. Each bucket counts
+// observations whose value is <= its upper bound (Prometheus cumulative
+// convention), so Observe increments every bucket at or above the
+// observed value. Bucket count is small, so the loop is cheap.
+type histogram struct {
+	counts [numLatencyBuckets]atomic.Int64
+	sumNs  atomic.Int64
+	count  atomic.Int64
+}
+
+// observe records one duration. sum is stored as nanoseconds (int64)
+// and rendered as seconds at exposition time so the hot path avoids
+// float64 atomics (which Go doesn't offer natively).
+func (h *histogram) observe(d time.Duration) {
+	sec := d.Seconds()
+	h.count.Add(1)
+	h.sumNs.Add(d.Nanoseconds())
+	for i, b := range latencyBuckets {
+		if sec <= b {
+			h.counts[i].Add(1)
+		}
+	}
 }
 
 // ErrorReason categorizes a failed RPC so operators can tell a cluster
@@ -111,6 +151,9 @@ type Registry struct {
 	produceErrors errorCounters
 	fetchErrors   errorCounters
 
+	produceDuration histogram
+	fetchDuration   histogram
+
 	lagMu       sync.RWMutex
 	lagProvider LagProvider
 }
@@ -149,6 +192,18 @@ func (r *Registry) IncFetchRequest() {
 // IncFetchError records one failed Fetch RPC.
 func (r *Registry) IncFetchError(reason ErrorReason) {
 	r.fetchErrors.inc(reason)
+}
+
+// ObserveProduceDuration records one Publish/ProduceBatch handler
+// duration. Includes validation-failure paths so the histogram
+// reflects every invocation of the handler, not only successes.
+func (r *Registry) ObserveProduceDuration(d time.Duration) {
+	r.produceDuration.observe(d)
+}
+
+// ObserveFetchDuration mirrors ObserveProduceDuration for Fetch.
+func (r *Registry) ObserveFetchDuration(d time.Duration) {
+	r.fetchDuration.observe(d)
 }
 
 // ProduceErrorCount returns the current count of produce errors for a
@@ -209,6 +264,18 @@ func (r *Registry) WritePrometheus(w io.Writer) error {
 		&r.fetchErrors); err != nil {
 		return err
 	}
+	if err := writeHistogram(w,
+		"holocron_produce_duration_seconds",
+		"Publish + ProduceBatch handler duration.",
+		&r.produceDuration); err != nil {
+		return err
+	}
+	if err := writeHistogram(w,
+		"holocron_fetch_duration_seconds",
+		"Fetch handler duration.",
+		&r.fetchDuration); err != nil {
+		return err
+	}
 	if fn := r.loadLagProvider(); fn != nil {
 		if err := writeLagGauge(w, fn()); err != nil {
 			return err
@@ -229,6 +296,30 @@ func writeLagGauge(w io.Writer, samples []LagSample) error {
 			name, s.Topic, s.Partition, s.Group, s.Lag); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+func writeHistogram(w io.Writer, name, help string, h *histogram) error {
+	if _, err := fmt.Fprintf(w, "# HELP %s %s\n# TYPE %s histogram\n", name, help, name); err != nil {
+		return err
+	}
+	for i, b := range latencyBuckets {
+		if _, err := fmt.Fprintf(w, "%s_bucket{le=\"%g\"} %d\n", name, b, h.counts[i].Load()); err != nil {
+			return err
+		}
+	}
+	total := h.count.Load()
+	if _, err := fmt.Fprintf(w, "%s_bucket{le=\"+Inf\"} %d\n", name, total); err != nil {
+		return err
+	}
+	// sum is stored as nanoseconds; render as seconds with enough
+	// precision to recover microsecond-scale aggregates.
+	if _, err := fmt.Fprintf(w, "%s_sum %.9f\n", name, float64(h.sumNs.Load())/1e9); err != nil {
+		return err
+	}
+	if _, err := fmt.Fprintf(w, "%s_count %d\n", name, total); err != nil {
+		return err
 	}
 	return nil
 }
