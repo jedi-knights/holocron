@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.127.0 (2026-12-08)
+
+### Features
+
+- **registry:** Avro named-reference resolution (5a2b643)
+
 ## 0.126.0 (2026-12-08)
 
 ### Features
