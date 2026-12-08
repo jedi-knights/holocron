@@ -286,3 +286,164 @@ func writeEd25519PublicKeyPEM(t *testing.T) string {
 	}
 	return path
 }
+
+// --- inspection API (--admin-listen) ---
+//
+// The inspection API returns message payloads, so its flag validation
+// is stricter than the other listeners': binding it without deciding
+// about authentication is a startup error, not a warning. Every check
+// below must fail before the broker is opened or the signal loop
+// begins, so misconfiguration surfaces as an immediate error from
+// run() rather than a process that silently serves records to anyone.
+
+func TestRun_AdminListenRequiresAnAuthDecision(t *testing.T) {
+	// Arrange: an admin listener with neither auth nor an explicit
+	// opt-out. Fail closed — this is the whole point of the guard.
+
+	// Act
+	err := run([]string{"--memory", "--listen=", "--admin-listen", "127.0.0.1:0"})
+
+	// Assert
+	if err == nil {
+		t.Fatal("expected error for --admin-listen without an auth decision, got nil")
+	}
+	// The message must name both ways out, or the operator has to read
+	// the source to find them.
+	for _, want := range []string{"--auth-issuer-key", "--admin-allow-anonymous"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q does not mention %s", err, want)
+		}
+	}
+}
+
+func TestRun_AdminListenAcceptsExplicitAnonymous(t *testing.T) {
+	// The opt-out must actually work — a guard with no escape hatch
+	// just blocks the loopback-dashboard deployment shape. Bad address
+	// so run() returns instead of blocking on the signal loop.
+
+	// Act
+	err := run([]string{
+		"--memory", "--listen=",
+		"--admin-listen", ":not-a-port",
+		"--admin-allow-anonymous",
+	})
+
+	// Assert: it got past the auth guard and failed on the address.
+	if err == nil {
+		t.Fatal("expected a bind error, got nil")
+	}
+	if strings.Contains(err.Error(), "--admin-allow-anonymous") {
+		t.Errorf("auth guard still fired despite the explicit opt-out: %q", err)
+	}
+	if !strings.Contains(err.Error(), "admin listen") {
+		t.Errorf("expected error wrapped with \"admin listen:\", got %q", err)
+	}
+}
+
+func TestRun_AdminListenSatisfiedByAuthIssuerKey(t *testing.T) {
+	// Configuring wire auth is the other way to satisfy the guard: the
+	// same verifier gates the inspection API, so there is no second
+	// key flag to forget.
+	// Arrange
+	keyPath := writeEd25519PublicKeyPEM(t)
+
+	// Act
+	err := run([]string{
+		"--memory", "--listen", "127.0.0.1:0",
+		"--auth-issuer-key", keyPath,
+		"--admin-listen", ":not-a-port",
+	})
+
+	// Assert
+	if err == nil {
+		t.Fatal("expected a bind error, got nil")
+	}
+	if !strings.Contains(err.Error(), "admin listen") {
+		t.Errorf("expected error wrapped with \"admin listen:\", got %q", err)
+	}
+}
+
+func TestRun_AdminFlagsRequireAdminListen(t *testing.T) {
+	// Every admin-scoped flag is inert without the listener. Accepting
+	// one silently is how an operator ends up believing TLS is on when
+	// nothing is listening at all.
+	cert, key, _ := tlstest.GenerateCertPair(t)
+
+	tests := []struct {
+		name string
+		args []string
+	}{
+		{name: "tls cert and key", args: []string{"--admin-tls-cert", cert, "--admin-tls-key", key}},
+		{name: "cors origin", args: []string{"--admin-cors-origin", "https://ops.example.com"}},
+		{name: "allow anonymous", args: []string{"--admin-allow-anonymous"}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// Act
+			err := run(append([]string{"--memory", "--listen=", "--admin-listen="}, tt.args...))
+
+			// Assert
+			if err == nil {
+				t.Fatalf("expected error for %v without --admin-listen, got nil", tt.args)
+			}
+			if !strings.Contains(err.Error(), "--admin-listen") {
+				t.Errorf("expected error to mention --admin-listen, got %q", err)
+			}
+		})
+	}
+}
+
+func TestRun_AdminTLSCertWithoutKey(t *testing.T) {
+	// Arrange
+	cert, _, _ := tlstest.GenerateCertPair(t)
+
+	// Act
+	err := run([]string{
+		"--memory", "--listen=",
+		"--admin-listen", "127.0.0.1:0", "--admin-allow-anonymous",
+		"--admin-tls-cert", cert,
+	})
+
+	// Assert
+	if err == nil {
+		t.Fatal("expected error for --admin-tls-cert without --admin-tls-key, got nil")
+	}
+}
+
+func TestRun_AdminCORSWildcardRejected(t *testing.T) {
+	// A wildcard origin on a payload-reading API lets any page on the
+	// internet read messages through a visiting operator's browser.
+	// Rejected at startup rather than at the first request.
+
+	// Act
+	err := run([]string{
+		"--memory", "--listen=",
+		"--admin-listen", "127.0.0.1:0", "--admin-allow-anonymous",
+		"--admin-cors-origin", "*",
+	})
+
+	// Assert
+	if err == nil {
+		t.Fatal("expected error for wildcard --admin-cors-origin, got nil")
+	}
+	if !strings.Contains(err.Error(), "*") {
+		t.Errorf("expected error to name the rejected wildcard, got %q", err)
+	}
+}
+
+func TestRun_AdminListenBadAddr(t *testing.T) {
+	// Act
+	err := run([]string{
+		"--memory", "--listen=",
+		"--admin-listen", ":not-a-port", "--admin-allow-anonymous",
+	})
+
+	// Assert
+	if err == nil {
+		t.Fatal("expected error for malformed --admin-listen, got nil")
+	}
+	if !strings.Contains(err.Error(), "admin listen") {
+		t.Errorf("expected error wrapped with \"admin listen:\", got %q", err)
+	}
+}

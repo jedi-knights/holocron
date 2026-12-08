@@ -306,6 +306,135 @@ jobs:
           fi
           echo '--- holocrond log ---'; cat /tmp/holocrond-paho.log || true
 
+  admin-api-smoke:
+    name: Inspection API smoke
+    runs-on: ubuntu-latest
+    # Drives the read-only inspection API end-to-end from the daemon's
+    # CLI, which unit tests cannot: holocrond binds --admin-listen,
+    # holocronctl creates a topic and produces to it over the wire, and
+    # curl asserts the JSON surface. Also pins the two properties that
+    # make the API safe rather than merely functional — GET-only
+    # routing, and the fail-closed guard that refuses to serve message
+    # payloads unauthenticated.
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: broker/go.mod
+          cache: true
+
+      - name: Build
+        run: make build
+
+      - name: Fail-closed guard refuses an unauthenticated listener
+        run: |
+          set -e
+          # No --auth-issuer-key and no --admin-allow-anonymous: must
+          # exit non-zero before binding anything. Run this BEFORE
+          # starting the real daemon so a regression cannot be masked
+          # by a port that is already in use.
+          if ./bin/holocrond --memory --listen= --admin-listen 127.0.0.1:9095 > /tmp/guard.log 2>&1; then
+            echo '::error::holocrond started an unauthenticated inspection API without --admin-allow-anonymous'
+            cat /tmp/guard.log
+            exit 1
+          fi
+          grep -q -- '--admin-allow-anonymous' /tmp/guard.log || {
+            echo '::error::fail-closed error message does not name the opt-out flag'
+            cat /tmp/guard.log
+            exit 1
+          }
+          echo "fail-closed guard ok"
+
+      - name: Start holocrond with the inspection API
+        run: |
+          set -e
+          ./bin/holocrond --memory --listen 127.0.0.1:9092 \
+            --admin-listen 127.0.0.1:9094 \
+            --admin-allow-anonymous > /tmp/holocrond-admin.log 2>&1 &
+          echo "HOLOCROND_PID=$!" >> "$GITHUB_ENV"
+          for i in $(seq 1 50); do
+            if nc -z 127.0.0.1 9094 2>/dev/null; then
+              echo "inspection API up after ${i}00ms"
+              exit 0
+            fi
+            sleep 0.1
+          done
+          echo "::error::inspection API did not come up within 5 s"
+          cat /tmp/holocrond-admin.log || true
+          exit 1
+
+      - name: Seed a topic and a record
+        run: |
+          set -e
+          ./bin/holocronctl topic create --addr 127.0.0.1:9092 --topic smoke --partitions 1
+          ./bin/holocronctl produce --addr 127.0.0.1:9092 --topic smoke --value hello
+
+      - name: Assert the JSON surface
+        run: |
+          set -e
+          base=http://127.0.0.1:9094/api/v1
+
+          curl -fsS "$base/health"   | grep -q '"status":"ok"'
+          curl -fsS "$base/health"   | grep -q '"wire_version":1'
+          curl -fsS "$base/overview" | grep -q '"wire_listener":true'
+
+          # partitions is the COUNT and must stay a number on both the
+          # list and the detail route; the detail route carries the
+          # per-partition data under its own key. A JSON key collision
+          # here silently dropped the count once already.
+          curl -fsS "$base/topics"       | grep -q '"name":"smoke"'
+          curl -fsS "$base/topics"       | grep -q '"partitions":1'
+          curl -fsS "$base/topics/smoke" | grep -q '"partitions":1'
+          curl -fsS "$base/topics/smoke" | grep -q '"partition_watermarks":\[{"partition":0,"high_water":1}\]'
+
+          # "hello" base64-encoded; proves payloads survive the hop.
+          curl -fsS "$base/topics/smoke/partitions/0/records?limit=5" | grep -q '"value_b64":"aGVsbG8="'
+          # The clamp echoes the effective limit back.
+          curl -fsS "$base/topics/smoke/partitions/0/records?limit=99999" | grep -q '"limit":1000'
+
+          # Arrays, never null — a null breaks .map() in any client.
+          test "$(curl -fsS "$base/groups")"  = '[]'
+          test "$(curl -fsS "$base/lag")"     = '[]'
+          test "$(curl -fsS "$base/clients")" != 'null'
+
+          echo "JSON surface ok"
+
+      - name: Assert error codes and GET-only routing
+        run: |
+          set -e
+          base=http://127.0.0.1:9094/api/v1
+          code() { curl -s -o /dev/null -w '%{http_code}' "$@"; }
+
+          test "$(code "$base/topics/nope")" = 404
+          test "$(code "$base/topics/smoke/partitions/9/records")" = 400
+          test "$(code "$base/topics/smoke/partitions/abc/records")" = 400
+          test "$(code "$base/nonsense")" = 404
+
+          # Read-only is structural: the router refuses mutating verbs.
+          for verb in POST PUT PATCH DELETE; do
+            got=$(code -X "$verb" "$base/topics")
+            test "$got" = 405 || {
+              echo "::error::$verb /topics returned $got, want 405"
+              exit 1
+            }
+          done
+
+          # The payload-reading surface must not appear on the metrics
+          # port's conventional path, and vice versa.
+          test "$(code http://127.0.0.1:9094/metrics)" = 404
+
+          echo "error codes and GET-only routing ok"
+
+      - name: Stop holocrond
+        if: always()
+        run: |
+          if [ -n "${HOLOCROND_PID:-}" ]; then
+            kill "$HOLOCROND_PID" 2>/dev/null || true
+            wait "$HOLOCROND_PID" 2>/dev/null || true
+          fi
+          echo '--- holocrond log ---'; cat /tmp/holocrond-admin.log || true
+
   wire-fixtures:
     name: Wire fixtures
     runs-on: ubuntu-latest

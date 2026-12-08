@@ -102,11 +102,12 @@ func TestEmbed_ListenAdmin_ServesTopicsAndWatermarks(t *testing.T) {
 	getJSON(t, base+"/api/v1/topics", &list)
 
 	var detail struct {
-		Name       string `json:"name"`
-		Partitions []struct {
+		Name                string `json:"name"`
+		Partitions          int32  `json:"partitions"`
+		PartitionWatermarks []struct {
 			Partition int32 `json:"partition"`
 			HighWater int64 `json:"high_water"`
-		} `json:"partitions"`
+		} `json:"partition_watermarks"`
 	}
 	getJSON(t, base+"/api/v1/topics/events", &detail)
 
@@ -114,14 +115,17 @@ func TestEmbed_ListenAdmin_ServesTopicsAndWatermarks(t *testing.T) {
 	if len(list) != 1 || list[0].Name != "events" || list[0].Partitions != 2 {
 		t.Fatalf("topics = %+v, want one events topic with 2 partitions", list)
 	}
-	if len(detail.Partitions) != 2 {
-		t.Fatalf("detail partitions = %+v, want 2", detail.Partitions)
+	if detail.Partitions != 2 {
+		t.Errorf("detail partition count = %d, want 2", detail.Partitions)
 	}
-	if detail.Partitions[0].HighWater != 3 {
-		t.Errorf("partition 0 high_water = %d, want 3", detail.Partitions[0].HighWater)
+	if len(detail.PartitionWatermarks) != 2 {
+		t.Fatalf("detail watermarks = %+v, want 2", detail.PartitionWatermarks)
 	}
-	if detail.Partitions[1].HighWater != 0 {
-		t.Errorf("partition 1 high_water = %d, want 0", detail.Partitions[1].HighWater)
+	if detail.PartitionWatermarks[0].HighWater != 3 {
+		t.Errorf("partition 0 high_water = %d, want 3", detail.PartitionWatermarks[0].HighWater)
+	}
+	if detail.PartitionWatermarks[1].HighWater != 0 {
+		t.Errorf("partition 1 high_water = %d, want 0", detail.PartitionWatermarks[1].HighWater)
 	}
 }
 

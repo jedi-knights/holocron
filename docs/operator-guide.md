@@ -47,6 +47,7 @@ Every flag has a `HOLOCRON_*` environment-variable fallback. Flags win when both
 | `--listen` | `HOLOCRON_LISTEN` | `:9092` | TCP address the wire listener binds to. Empty disables the listener. |
 | `--memory` | — | `false` | In-memory store (testing only — data is lost on restart). |
 | `--metrics-listen` | `HOLOCRON_METRICS_LISTEN` | — | TCP address to serve Prometheus `/metrics` on. Empty disables; see [Observability](#observability). |
+| `--admin-listen` | `HOLOCRON_ADMIN_LISTEN` | — | TCP address to serve the read-only JSON inspection API on. Empty disables; see [Inspection API](#inspection-api). |
 
 ### Retention
 
@@ -203,22 +204,53 @@ exist and where their watermarks are, what a partition's recent
 messages actually contain, which consumer groups are behind and by how
 much, and which clients are connected right now.
 
-> **Status:** the Go surface (`embed.ListenAdmin`) ships today. The
-> `holocrond --admin-listen` flag lands in a follow-up change; until
-> then the API is reachable only from an embedded broker.
-
-```go
-addr, err := b.ListenAdmin("127.0.0.1:9094",
-    embed.WithAdminAuthVerifier(auth.NewEd25519Verifier(pub)),
-)
+```bash
+holocrond --data-dir /var/lib/holocron \
+  --listen 0.0.0.0:9092 \
+  --auth-issuer-key /etc/holocron/issuer-key.pem \
+  --admin-listen 127.0.0.1:9094
 ```
+
+Embedded brokers reach the same API via `broker.ListenAdmin(addr, opts...)`
+on an `embed.Broker`.
+
+| Flag | Env | Default | Purpose |
+|---|---|---|---|
+| `--admin-listen` | `HOLOCRON_ADMIN_LISTEN` | — | Bind address. Empty disables. Conventional port `:9094`. |
+| `--admin-allow-anonymous` | `HOLOCRON_ADMIN_ALLOW_ANONYMOUS` | `false` | Serve without authentication. Required to acknowledge the risk — see below. |
+| `--admin-tls-cert` | `HOLOCRON_ADMIN_TLS_CERT` | — | PEM cert chain. Presence enables TLS. |
+| `--admin-tls-key` | `HOLOCRON_ADMIN_TLS_KEY` | — | PEM key matching the cert. |
+| `--admin-tls-client-ca` | `HOLOCRON_ADMIN_TLS_CLIENT_CA` | — | CA bundle for client-cert verification (optional mTLS). |
+| `--admin-tls-require-client-cert` | `HOLOCRON_ADMIN_TLS_REQUIRE_CLIENT_CERT` | `false` | Reject clients without a verified cert. |
+| `--admin-tls-min-version` | `HOLOCRON_ADMIN_TLS_MIN_VERSION` | `1.3` | Minimum TLS version (`1.2` or `1.3`). |
+| `--admin-cors-origin` | `HOLOCRON_ADMIN_CORS_ORIGIN` | — | Comma-separated exact origins allowed cross-origin. `*` is rejected. |
+
+**It will not start unauthenticated by accident.** `--admin-listen` with
+neither `--auth-issuer-key` nor `--admin-allow-anonymous` is a startup
+error, not a warning:
+
+```
+holocrond: --admin-listen serves message payloads and will not start
+unauthenticated: set --auth-issuer-key to require JWTs on it, or pass
+--admin-allow-anonymous to accept that risk explicitly
+```
+
+The gate is authentication, not TLS. TLS protects the bearer token in
+transit but does nothing to stop an unauthenticated caller from reading
+every record, and operators routinely terminate TLS at a proxy — so
+requiring a cert here would block a legitimate shape while permitting
+the dangerous one.
+
+`--admin-allow-anonymous` also overrides a configured verifier, for the
+loopback-dashboard shape where wire auth is on but a local read-only API
+is not worth issuing a token for. Bind it to `127.0.0.1` when you do.
 
 | Route | Returns |
 |---|---|
 | `GET /api/v1/health` | `status`, `node_id`, `is_leader`, `wire_version`, `capabilities` |
 | `GET /api/v1/overview` | topic + partition counts, open connections, event-bus health |
 | `GET /api/v1/topics` | every visible topic with retention, segment size, compaction |
-| `GET /api/v1/topics/{topic}` | the above plus per-partition high water |
+| `GET /api/v1/topics/{topic}` | the above plus `partition_watermarks` (per-partition high water) |
 | `GET /api/v1/topics/{topic}/partitions/{p}/records` | a page of records (`?from=`, `?limit=`) |
 | `GET /api/v1/groups` | consumer groups with generation and member count |
 | `GET /api/v1/groups/{group}` | member assignments plus committed offsets and lag |
@@ -232,15 +264,17 @@ payload-reading surface there would hand every existing deployment an
 exfiltration path without any config change on their side. The two
 listeners never share a mux.
 
-**Authorization.** With `WithAdminAuthVerifier` set, every request needs
+**Authorization.** With `--auth-issuer-key` set (or `WithAdminAuthVerifier`
+on an embedded broker), every request needs
 `Authorization: Bearer <jwt>` and is gated on the `admin` scope.
 Per-topic routes pass the topic as the authorization resource, so a
 token scoped `admin:orders` reaches `orders` and is refused on every
 other topic. Issue one with `holocronctl auth issue --scope 'admin:*'` (see
 [Authorization](authorization.md) for the full command and the scope grammar).
 
-Without a verifier the API is unauthenticated and every account is
-visible — acceptable only on a loopback bind or a closed network.
+Under `--admin-allow-anonymous` the API is unauthenticated and every
+account is visible — acceptable only on a loopback bind or a closed
+network.
 
 **Known gap:** one `admin` scope gates both topology and message
 payloads. A separable `read:records` would be better, since payload

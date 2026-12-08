@@ -255,7 +255,7 @@ func (h *handler) topicDetail(w http.ResponseWriter, r *http.Request, p auth.Pri
 		}
 		parts = append(parts, PartitionInfo{Partition: i, HighWater: hw})
 	}
-	h.writeJSON(w, TopicDetail{TopicSummary: topicSummary(cfg), Partitions: parts})
+	h.writeJSON(w, TopicDetail{TopicSummary: topicSummary(cfg), PartitionWatermarks: parts})
 }
 
 func (h *handler) records(w http.ResponseWriter, r *http.Request, p auth.Principal) {

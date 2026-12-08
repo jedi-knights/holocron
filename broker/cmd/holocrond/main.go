@@ -69,6 +69,14 @@ func run(args []string) error {
 	mqttWSListen := fs.String("mqtt-ws-listen", envOrDefault("HOLOCRON_MQTT_WS_LISTEN", ""), "TCP address for the MQTT-over-WebSocket listener (empty disables WS; conventional value is :8083)")
 	mqttWSPath := fs.String("mqtt-ws-path", envOrDefault("HOLOCRON_MQTT_WS_PATH", "/mqtt"), "URL path the MQTT-over-WebSocket listener handles (default /mqtt)")
 	metricsListen := fs.String("metrics-listen", envOrDefault("HOLOCRON_METRICS_LISTEN", ""), "TCP address to serve Prometheus /metrics on (empty disables; conventional value is :9093)")
+	adminListen := fs.String("admin-listen", envOrDefault("HOLOCRON_ADMIN_LISTEN", ""), "TCP address to serve the read-only JSON inspection API on (empty disables; conventional value is :9094)")
+	adminTLSCert := fs.String("admin-tls-cert", envOrDefault("HOLOCRON_ADMIN_TLS_CERT", ""), "PEM cert chain for the inspection API (presence enables TLS)")
+	adminTLSKey := fs.String("admin-tls-key", envOrDefault("HOLOCRON_ADMIN_TLS_KEY", ""), "PEM private key matching --admin-tls-cert")
+	adminTLSClientCA := fs.String("admin-tls-client-ca", envOrDefault("HOLOCRON_ADMIN_TLS_CLIENT_CA", ""), "PEM CA bundle for inspection-API client-cert verification (optional mTLS unless --admin-tls-require-client-cert)")
+	adminTLSRequireClient := fs.Bool("admin-tls-require-client-cert", boolEnvOrDefault("HOLOCRON_ADMIN_TLS_REQUIRE_CLIENT_CERT", false), "reject inspection-API clients that do not present a cert verified by --admin-tls-client-ca")
+	adminTLSMinVer := fs.String("admin-tls-min-version", envOrDefault("HOLOCRON_ADMIN_TLS_MIN_VERSION", "1.3"), "minimum TLS version for the inspection API: 1.2 or 1.3 (default 1.3)")
+	adminCORSOrigins := fs.String("admin-cors-origin", envOrDefault("HOLOCRON_ADMIN_CORS_ORIGIN", ""), "comma-separated exact origins allowed to read the inspection API cross-origin (\"*\" is rejected; production dashboards should proxy server-side instead)")
+	adminAllowAnonymous := fs.Bool("admin-allow-anonymous", boolEnvOrDefault("HOLOCRON_ADMIN_ALLOW_ANONYMOUS", false), "serve the inspection API without authentication — required to acknowledge that an unauthenticated listener exposes message payloads")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -95,6 +103,47 @@ func run(args []string) error {
 	}
 	if authVerifier != nil && *listen == "" {
 		return errors.New("--auth-issuer-key requires --listen (auth applies to the wire listener; it cannot be configured without one)")
+	}
+
+	adminCORS := splitCommaList(*adminCORSOrigins)
+	adminTLSSet := *adminTLSCert != "" || *adminTLSKey != "" || *adminTLSClientCA != "" || *adminTLSRequireClient
+	if *adminListen == "" {
+		// Every admin-scoped flag is inert without the listener.
+		// Accepting one silently is how an operator ends up believing
+		// TLS is on when nothing is listening at all.
+		switch {
+		case adminTLSSet:
+			return errors.New("--admin-tls-* flags require --admin-listen (they configure the inspection API listener, which is not enabled)")
+		case len(adminCORS) > 0:
+			return errors.New("--admin-cors-origin requires --admin-listen (the inspection API listener is not enabled)")
+		case *adminAllowAnonymous:
+			return errors.New("--admin-allow-anonymous requires --admin-listen (the inspection API listener is not enabled)")
+		}
+	}
+
+	var adminTLSCfg *tls.Config
+	if *adminListen != "" {
+		// Fail closed. The inspection API returns message payloads, so
+		// binding it without deciding about authentication is a
+		// configuration error rather than a default. Note the gate is
+		// authentication, not TLS: TLS protects the bearer token in
+		// transit but does nothing to stop an unauthenticated caller
+		// from reading every record, and operators routinely terminate
+		// TLS at a proxy.
+		if authVerifier == nil && !*adminAllowAnonymous {
+			return errors.New("--admin-listen serves message payloads and will not start unauthenticated: " +
+				"set --auth-issuer-key to require JWTs on it, or pass --admin-allow-anonymous to accept that risk explicitly")
+		}
+		for _, origin := range adminCORS {
+			if origin == "*" {
+				return errors.New("--admin-cors-origin \"*\" is not allowed on a payload-reading API; list exact origins")
+			}
+		}
+		var err error
+		adminTLSCfg, _, err = loadWireTLS(*adminTLSCert, *adminTLSKey, *adminTLSClientCA, *adminTLSRequireClient, *adminTLSMinVer)
+		if err != nil {
+			return fmt.Errorf("admin tls: %w", err)
+		}
 	}
 
 	fmt.Printf("holocrond — stage %s\n", stage)
@@ -252,6 +301,35 @@ func run(args []string) error {
 			return fmt.Errorf("metrics listen: %w", err)
 		}
 		fmt.Printf("metrics listening on %s (/metrics)\n", metricsAddr)
+	}
+
+	if *adminListen != "" {
+		adminOpts := []embed.AdminOption{}
+		if adminTLSCfg != nil {
+			adminOpts = append(adminOpts, embed.WithAdminTLS(adminTLSCfg))
+		}
+		// The inspection API reuses the wire verifier rather than
+		// taking a second key flag — one issuer, one denylist, one
+		// SIGHUP reload path. --admin-allow-anonymous deliberately
+		// overrides it, for the loopback-dashboard shape where wire
+		// auth is on but the local API is not worth a token.
+		if authVerifier != nil && !*adminAllowAnonymous {
+			adminOpts = append(adminOpts, embed.WithAdminAuthVerifier(authVerifier))
+		}
+		if len(adminCORS) > 0 {
+			adminOpts = append(adminOpts, embed.WithAdminCORSOrigins(adminCORS...))
+		}
+		adminAddr, err := b.ListenAdmin(*adminListen, adminOpts...)
+		if err != nil {
+			_ = b.Close()
+			return fmt.Errorf("admin listen: %w", err)
+		}
+		adminAuth := "none (anonymous)"
+		if authVerifier != nil && !*adminAllowAnonymous {
+			adminAuth = "JWT (admin scope required)"
+		}
+		fmt.Printf("inspection API listening on %s (/api/v1, %s, auth=%s)\n",
+			adminAddr, wireSchemeDescription(adminTLSCfg), adminAuth)
 	}
 
 	// SIGHUP reloads the denylist file and rotates the wire TLS cert
@@ -532,4 +610,21 @@ func parsePeers(s string) ([]embed.ClusterPeer, error) {
 		})
 	}
 	return peers, nil
+}
+
+// splitCommaList splits a comma-separated flag value into its non-empty
+// trimmed entries. Matches the shape --peers already uses in this file,
+// so repeatable-flag plumbing is not needed for a list this small.
+func splitCommaList(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if v := strings.TrimSpace(p); v != "" {
+			out = append(out, v)
+		}
+	}
+	return out
 }
