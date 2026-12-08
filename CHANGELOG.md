@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.117.0 (2026-12-08)
+
+### Features
+
+- **jepsen:** disk-fault nemesis + stall-tolerance check (949407b)
+
 ## 0.116.0 (2026-12-08)
 
 ### Features
