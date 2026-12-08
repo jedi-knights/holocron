@@ -999,3 +999,29 @@ func TestCheckCompatibility_Protobuf_ForwardRejectsEnumTagShift(t *testing.T) {
 		t.Errorf("error should mention FORWARD: %v", err)
 	}
 }
+
+// Reserved enforcement across the registry boundary. Writer v1
+// reserves a tag; a candidate v2 that reuses the tag is rejected
+// under BACKWARD even though v2 and v1 alone look structurally
+// fine. This is the main value the reserved clause adds: it
+// catches a misstep that historical wire data would otherwise
+// make silently wrong.
+func TestCheckCompatibility_Protobuf_BackwardRejectsReservedTagReuse(t *testing.T) {
+	svc, _ := newServiceForTest(t)
+	ctx := context.Background()
+	v1 := `syntax = "proto3"; message M { string a = 1; reserved 5; }`
+	if _, err := svc.Register(ctx, "proto-reserved", v1); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.SetCompatibility(ctx, "proto-reserved", registry.CompatibilityBackward); err != nil {
+		t.Fatal(err)
+	}
+	v2 := `syntax = "proto3"; message M { string a = 1; int32 revived = 5; }`
+	_, err := svc.Register(ctx, "proto-reserved", v2)
+	if err == nil {
+		t.Fatal("reusing a writer-reserved tag should fail BACKWARD")
+	}
+	if !strings.Contains(err.Error(), "BACKWARD") || !strings.Contains(err.Error(), "reserved") {
+		t.Errorf("error should mention BACKWARD + reserved: %v", err)
+	}
+}

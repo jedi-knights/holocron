@@ -178,6 +178,63 @@ func TestCheckCompatible(t *testing.T) {
 			`syntax = "proto3"; message M { string a = 1; }`,
 			"",
 		},
+
+		// Reserved enforcement across schemas — a reader must not
+		// reuse a tag or name the writer reserved.
+		{
+			"reader reuses writer-reserved tag",
+			`syntax = "proto3"; message M { int32 count = 5; }`,
+			`syntax = "proto3"; message M { reserved 5; }`,
+			"reuses tag 5 reserved by writer",
+		},
+		{
+			"reader reuses writer-reserved tag inside range",
+			`syntax = "proto3"; message M { int32 count = 7; }`,
+			`syntax = "proto3"; message M { reserved 5 to 10; }`,
+			"reuses tag 7 reserved by writer",
+		},
+		{
+			"reader reuses writer-reserved tag in open-ended range",
+			`syntax = "proto3"; message M { int32 count = 9999; }`,
+			`syntax = "proto3"; message M { reserved 100 to max; }`,
+			"reuses tag 9999 reserved by writer",
+		},
+		{
+			"reader reuses writer-reserved name",
+			`syntax = "proto3"; message M { string old_name = 1; }`,
+			`syntax = "proto3"; message M { reserved "old_name"; }`,
+			`field "old_name" reuses name reserved by writer`,
+		},
+		{
+			"reader avoids writer-reserved tag range — no reuse",
+			`syntax = "proto3"; message M { int32 count = 11; }`,
+			`syntax = "proto3"; message M { reserved 5 to 10; }`,
+			"",
+		},
+		{
+			"reader has its own reserved, writer doesn't — unrelated",
+			`syntax = "proto3"; message M { reserved 5; int32 a = 1; }`,
+			`syntax = "proto3"; message M { int32 a = 1; }`,
+			"",
+		},
+		{
+			"enum: reader reuses writer-reserved value tag",
+			`syntax = "proto3"; enum E { A = 0; B = 1; C = 5; }`,
+			`syntax = "proto3"; enum E { A = 0; B = 1; reserved 5; }`,
+			`enum value "C" reuses tag 5 reserved by writer`,
+		},
+		{
+			"enum: reader reuses writer-reserved value name",
+			`syntax = "proto3"; enum E { A = 0; OLD_VAL = 1; }`,
+			`syntax = "proto3"; enum E { A = 0; reserved "OLD_VAL"; }`,
+			`enum value "OLD_VAL" reuses name reserved by writer`,
+		},
+		{
+			"nested message reserved enforcement recurses",
+			`syntax = "proto3"; message Outer { message Inner { int32 x = 5; } Inner i = 1; }`,
+			`syntax = "proto3"; message Outer { message Inner { reserved 5; } Inner i = 1; }`,
+			`Outer.Inner: field "x" reuses tag 5`,
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
