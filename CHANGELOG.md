@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.134.0 (2026-12-08)
+
+### Features
+
+- **broker:** account-scoped event stream on the inspection API (6335084)
+
+### Bug Fixes
+
+- **broker:** stamp the owning account on every lifecycle event (0501ab1)
+
 ## 0.133.0 (2026-12-08)
 
 ### Features
