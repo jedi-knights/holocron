@@ -25,8 +25,7 @@ import (
 // topic's directory on the same broker is untouched.
 //
 // dirSize is defined in account_retention_bytes_test.go in this
-// same package — tolerant of files vanishing mid-walk (retention
-// sweeper races it).
+// same package.
 
 func TestEmbed_PerTopicCompaction_CompactedTopicShrinksNotTheOther(t *testing.T) {
 	// Arrange: one broker, compaction sweeper on, two topics — one
@@ -34,11 +33,13 @@ func TestEmbed_PerTopicCompaction_CompactedTopicShrinksNotTheOther(t *testing.T)
 	// duplicate keys land in sealed segments where compaction can see
 	// them.
 	dir := t.TempDir()
-	tick := 200 * time.Millisecond
 
 	b, err := embed.NewDisk(dir,
 		embed.WithSegmentBytes(128),
-		embed.WithRetentionInterval(tick),
+		// Sweeper off; driven explicitly below. A running ticker can
+		// compact during the produce loop, so the `before` measurement
+		// is already post-compaction and the shrink assertion fails.
+		embed.WithRetentionInterval(0),
 		embed.WithCompaction(),
 	)
 	if err != nil {
@@ -92,8 +93,10 @@ func TestEmbed_PerTopicCompaction_CompactedTopicShrinksNotTheOther(t *testing.T)
 		t.Fatalf("test needs data on disk before compaction: kv=%d log=%d", kvBefore, logBefore)
 	}
 
-	// Let compaction run several ticks.
-	time.Sleep(4 * tick)
+	// Act: exactly one compaction pass.
+	if err := b.FlushRetention(); err != nil {
+		t.Fatalf("FlushRetention: %v", err)
+	}
 
 	// Assert: compacted topic shrunk; non-compacted topic did not.
 	kvAfter := dirSize(t, filepath.Join(dir, "kv-ish", "0"))
