@@ -386,6 +386,32 @@ func (m *Manager) List() []GroupSummary {
 	return out
 }
 
+// ListAllGroups returns the union of groups with an active session
+// (in the Manager's in-memory table) AND groups with at least one
+// persisted committed offset. The second set captures groups whose
+// members have all died but whose commits survive — operators still
+// need to see their lag on the consumer-lag gauge. Order is
+// unspecified; duplicates (a group that is both active and
+// committed) appear only once.
+func (m *Manager) ListAllGroups() []string {
+	m.mu.Lock()
+	seen := make(map[string]struct{}, len(m.groups))
+	for name := range m.groups {
+		seen[name] = struct{}{}
+	}
+	m.mu.Unlock()
+	// Querying the offsets store doesn't need the manager lock —
+	// stores have their own internal synchronization.
+	for _, name := range m.offsets.ListGroups() {
+		seen[name] = struct{}{}
+	}
+	out := make([]string, 0, len(seen))
+	for name := range seen {
+		out = append(out, name)
+	}
+	return out
+}
+
 // Describe returns the per-member assignment for groupName. Members
 // appear in lexical order so output is deterministic.
 func (m *Manager) Describe(groupName string) (GroupDetails, error) {

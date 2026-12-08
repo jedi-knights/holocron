@@ -22,6 +22,12 @@ type OffsetStore interface {
 	Commit(group, topic string, partition int32, offset int64) error
 	Lookup(group, topic string, partition int32) (int64, error)
 	List(group string) []OffsetEntry
+	// ListGroups returns every group name that has at least one
+	// committed offset. Used by the consumer-lag gauge to surface
+	// groups whose active members have all died — their commits are
+	// still persisted here, and operators need to see the lag even
+	// though Manager.List would no longer return them.
+	ListGroups() []string
 	DeleteGroup(group string) error
 	Close() error
 }
@@ -82,6 +88,16 @@ func (m *MemoryOffsetStore) List(group string) []OffsetEntry {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	return listEntries(m.entries, group)
+}
+
+// ListGroups returns every group that has at least one committed
+// offset. Includes groups whose active members have all died —
+// useful for the lag gauge so operators can still see a stranded
+// group's lag.
+func (m *MemoryOffsetStore) ListGroups() []string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return listAllGroups(m.entries)
 }
 
 // DeleteGroup drops every commit recorded under group. Used by
@@ -164,6 +180,14 @@ func (s *JSONOffsetStore) List(group string) []OffsetEntry {
 	return listEntries(s.entries, group)
 }
 
+// ListGroups returns every group that has at least one committed
+// offset persisted in the JSON file. See MemoryOffsetStore.ListGroups.
+func (s *JSONOffsetStore) ListGroups() []string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return listAllGroups(s.entries)
+}
+
 // DeleteGroup drops every commit recorded under group and rewrites
 // the JSON file so the change survives a restart.
 func (s *JSONOffsetStore) DeleteGroup(group string) error {
@@ -210,6 +234,23 @@ func deleteGroupEntries(entries map[string]int64, group string) {
 			delete(entries, k)
 		}
 	}
+}
+
+// listAllGroups returns the distinct group names present in entries
+// (keyed by joinKey). Shared by Memory/JSON/Topic stores so the
+// group-enumeration logic lives in one place. Order is unspecified;
+// callers that need stable order sort the result.
+func listAllGroups(entries map[string]int64) []string {
+	seen := make(map[string]struct{})
+	for k := range entries {
+		g, _, _ := splitKey(k)
+		seen[g] = struct{}{}
+	}
+	out := make([]string, 0, len(seen))
+	for g := range seen {
+		out = append(out, g)
+	}
+	return out
 }
 
 // listEntries projects entries (keyed by joinKey) down to the subset

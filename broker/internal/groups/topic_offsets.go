@@ -123,6 +123,15 @@ func (s *TopicOffsetStore) List(group string) []OffsetEntry {
 	return listEntries(s.entries, group)
 }
 
+// ListGroups returns every group that has at least one committed
+// offset replayed from the backing compacted topic. See
+// MemoryOffsetStore.ListGroups.
+func (s *TopicOffsetStore) ListGroups() []string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return listAllGroups(s.entries)
+}
+
 // DeleteGroup writes a tombstone record (key = joinKey, Value = nil)
 // for every (group, topic, partition) entry the group owns and drops
 // the entries from the in-memory map. Replay treats nil-value records
