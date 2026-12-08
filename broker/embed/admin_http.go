@@ -151,6 +151,10 @@ func (b *Broker) ListenAdmin(addr string, opts ...AdminOption) (string, error) {
 		handlerOpts = append(handlerOpts, inspect.WithAuthorizer(cfg.authorizer))
 	}
 
+	// The live event stream is account-scoped on this listener, unlike
+	// the unauthenticated one on the metrics port.
+	handlerOpts = append(handlerOpts, inspect.WithEventStream(b.accountScopedEventsHandler))
+
 	handler := adminCORS(cfg.corsOrigins, inspect.NewHandler(&adminSource{b: b}, handlerOpts...))
 	srv := &http.Server{Handler: handler, ReadHeaderTimeout: adminReadHeaderTimeout}
 

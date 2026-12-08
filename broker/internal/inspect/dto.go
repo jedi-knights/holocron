@@ -31,6 +31,7 @@ const (
 	CapabilityLag     = "lag"
 	CapabilityGroups  = "groups"
 	CapabilityClients = "clients"
+	CapabilityEvents  = "events"
 )
 
 // Overview is the single-request dashboard summary.

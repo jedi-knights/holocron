@@ -737,6 +737,81 @@ func TestUnknownRouteIs404(t *testing.T) {
 	}
 }
 
+func TestEventStreamRouteAbsentUnlessConfigured(t *testing.T) {
+	// A broker with no event bus must not answer /api/v1/events at all,
+	// and must not advertise the capability — a client hides the
+	// live-updates feature instead of retrying a route that will never
+	// exist. Advertising it and then failing is the worse contract.
+	// Arrange
+	h := inspect.NewHandler(seededSource())
+
+	// Act
+	streamRec := get(t, h, "/api/v1/events")
+	healthRec := get(t, h, "/api/v1/health")
+
+	// Assert
+	if streamRec.Code != http.StatusNotFound {
+		t.Errorf("GET /events = %d, want 404 when unconfigured", streamRec.Code)
+	}
+	var health struct {
+		Capabilities []string `json:"capabilities"`
+	}
+	decode(t, healthRec, &health)
+	if contains(health.Capabilities, inspect.CapabilityEvents) {
+		t.Errorf("capabilities %v advertises events with no stream configured", health.Capabilities)
+	}
+}
+
+func TestEventStreamRunsBehindTheSameAuthGate(t *testing.T) {
+	// The stream must not be a side door around the gate every other
+	// route goes through.
+	// Arrange
+	var reached bool
+	h := inspect.NewHandler(seededSource(),
+		inspect.WithVerifier(fixedVerifier{p: auth.Principal{
+			Subject: "app", Scopes: []string{"produce:orders"}, Source: "jwt",
+		}}),
+		inspect.WithAuthorizer(auth.ScopeAuthorizer{}),
+		inspect.WithEventStream(func(http.ResponseWriter, *http.Request, auth.Principal) {
+			reached = true
+		}),
+	)
+
+	// Act
+	rec := get(t, h, "/api/v1/events")
+
+	// Assert
+	if rec.Code != http.StatusForbidden {
+		t.Errorf("status = %d, want 403 for a token without the admin scope", rec.Code)
+	}
+	if reached {
+		t.Error("the stream handler ran despite authorization being denied")
+	}
+}
+
+func TestEventStreamReceivesTheAuthenticatedPrincipal(t *testing.T) {
+	// The handler scopes the stream from this Principal, so passing the
+	// wrong one would leak across accounts without any visible error.
+	// Arrange
+	var got auth.Principal
+	want := auth.Principal{Subject: "acme-ops", Account: "acme", Scopes: []string{"admin:*"}, Source: "jwt"}
+	h := inspect.NewHandler(seededSource(),
+		inspect.WithVerifier(fixedVerifier{p: want}),
+		inspect.WithAuthorizer(auth.ScopeAuthorizer{}),
+		inspect.WithEventStream(func(_ http.ResponseWriter, _ *http.Request, p auth.Principal) {
+			got = p
+		}),
+	)
+
+	// Act
+	get(t, h, "/api/v1/events")
+
+	// Assert
+	if got.Account != want.Account || got.Subject != want.Subject {
+		t.Errorf("stream principal = %+v, want subject %q account %q", got, want.Subject, want.Account)
+	}
+}
+
 func TestSecurityHeaders(t *testing.T) {
 	// Arrange
 	h := inspect.NewHandler(seededSource())
