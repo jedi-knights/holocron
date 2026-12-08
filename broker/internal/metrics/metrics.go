@@ -6,8 +6,41 @@ package metrics
 import (
 	"fmt"
 	"io"
+	"sync"
 	"sync/atomic"
 )
+
+// LagSample is one (group, topic, partition) → lag reading, where
+// lag is high_water − committed_offset. Emitted by the broker's
+// LagProvider at scrape time.
+type LagSample struct {
+	Topic     string
+	Partition int32
+	Group     string
+	Lag       int64
+}
+
+// LagProvider computes consumer-lag samples at scrape time. The broker
+// wires one of these during construction; the metrics Registry calls
+// it from WritePrometheus so series reflect the moment of the scrape
+// without the broker having to run a background ticker.
+type LagProvider func() []LagSample
+
+// SetLagProvider installs the scrape-time lag source. Pass nil to
+// disable; with no provider wired, holocron_consumer_lag is absent
+// from the exposition so operators can tell "no groups" (metric
+// missing) apart from "endpoint broken" (scrape fails entirely).
+func (r *Registry) SetLagProvider(fn LagProvider) {
+	r.lagMu.Lock()
+	defer r.lagMu.Unlock()
+	r.lagProvider = fn
+}
+
+func (r *Registry) loadLagProvider() LagProvider {
+	r.lagMu.RLock()
+	defer r.lagMu.RUnlock()
+	return r.lagProvider
+}
 
 // ErrorReason categorizes a failed RPC so operators can tell a cluster
 // failover window (not_leader) apart from a validation storm apart from
@@ -77,6 +110,9 @@ type Registry struct {
 
 	produceErrors errorCounters
 	fetchErrors   errorCounters
+
+	lagMu       sync.RWMutex
+	lagProvider LagProvider
 }
 
 // New returns a fresh Registry. Equivalent to &Registry{}; provided so
@@ -172,6 +208,27 @@ func (r *Registry) WritePrometheus(w io.Writer) error {
 		"Total failed Fetch RPCs by reason.",
 		&r.fetchErrors); err != nil {
 		return err
+	}
+	if fn := r.loadLagProvider(); fn != nil {
+		if err := writeLagGauge(w, fn()); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func writeLagGauge(w io.Writer, samples []LagSample) error {
+	const name = "holocron_consumer_lag"
+	if _, err := fmt.Fprintf(w,
+		"# HELP %s Consumer group lag (high_water − committed_offset) per (topic, partition, group).\n# TYPE %s gauge\n",
+		name, name); err != nil {
+		return err
+	}
+	for _, s := range samples {
+		if _, err := fmt.Fprintf(w, "%s{topic=%q,partition=\"%d\",group=%q} %d\n",
+			name, s.Topic, s.Partition, s.Group, s.Lag); err != nil {
+			return err
+		}
 	}
 	return nil
 }

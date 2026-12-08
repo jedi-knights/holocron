@@ -100,3 +100,61 @@ func TestRegistry_ErrorCount_Accessors(t *testing.T) {
 		t.Errorf("FetchErrorCount(validation): got %d, want 1", got)
 	}
 }
+
+// LagProvider is invoked at scrape time so the exposition reflects the
+// broker's current {group, topic, partition} commit state without a
+// background ticker. With no provider set, no series are emitted — the
+// metric is absent, not present-with-zero-series (operators can tell
+// "no groups" apart from "lag endpoint broken").
+func TestRegistry_PrometheusFormat_IncludesConsumerLag(t *testing.T) {
+	// Arrange
+	r := New()
+	r.SetLagProvider(func() []LagSample {
+		return []LagSample{
+			{Topic: "events", Partition: 0, Group: "workers", Lag: 42},
+			{Topic: "events", Partition: 1, Group: "workers", Lag: 0},
+			{Topic: "orders", Partition: 0, Group: "billing", Lag: 1_000_000},
+		}
+	})
+
+	// Act
+	var buf bytes.Buffer
+	if err := r.WritePrometheus(&buf); err != nil {
+		t.Fatal(err)
+	}
+	out := buf.String()
+
+	// Assert — HELP/TYPE present once, each sample emitted with full
+	// label set, numeric values match.
+	for _, want := range []string{
+		"# TYPE holocron_consumer_lag gauge",
+		`holocron_consumer_lag{topic="events",partition="0",group="workers"} 42`,
+		`holocron_consumer_lag{topic="events",partition="1",group="workers"} 0`,
+		`holocron_consumer_lag{topic="orders",partition="0",group="billing"} 1000000`,
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q in output:\n%s", want, out)
+		}
+	}
+	// Exactly one HELP/TYPE pair for the gauge, no duplicates.
+	if got := strings.Count(out, "# TYPE holocron_consumer_lag gauge"); got != 1 {
+		t.Errorf("expected exactly one TYPE line for holocron_consumer_lag, got %d:\n%s", got, out)
+	}
+}
+
+func TestRegistry_PrometheusFormat_NoLagProviderEmitsNoSeries(t *testing.T) {
+	// Arrange
+	r := New()
+
+	// Act
+	var buf bytes.Buffer
+	if err := r.WritePrometheus(&buf); err != nil {
+		t.Fatal(err)
+	}
+	out := buf.String()
+
+	// Assert — no gauge line at all when no provider is wired.
+	if strings.Contains(out, "holocron_consumer_lag") {
+		t.Errorf("unexpected holocron_consumer_lag in output when no provider set:\n%s", out)
+	}
+}
