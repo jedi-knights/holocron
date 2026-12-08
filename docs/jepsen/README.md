@@ -1,10 +1,9 @@
 # Jepsen-style fault injection
 
-This directory holds Holocron's fault-injection test suite and the
-reports it produces. The goal is to back the project's core thesis
-— *real per-partition ordering across any nemesis sequence* — with
-our own evidence, not a comparison to JetStream's third-party
-Jepsen result.
+This directory documents Holocron's fault-injection test suite. The
+goal is to back the project's core thesis — *real per-partition
+ordering across any nemesis sequence* — with our own evidence,
+not a comparison to JetStream's third-party Jepsen result.
 
 ## What we test
 
@@ -28,7 +27,7 @@ We do **not** test:
 
 ## Approach
 
-The first wave of tests lives in-tree as Go tests under
+The tests live in-tree as Go tests under
 [`broker/internal/cluster/`](../../broker/internal/cluster/),
 using one of five harnesses, each suited to a class of nemesis:
 
@@ -69,28 +68,20 @@ result credible is (a) a real distributed deployment, (b) a real
 fault model, (c) a strong invariant checker, and (d) a reproducible
 report. The in-tree harness provides all four.
 
-## Reports
+## Artifacts
 
-Each test run emits a structured report to
-[`reports/`](reports/) (added as tests land). The report format is
-one Markdown file per nemesis class:
+The tests themselves are the report. Each `TestJepsen_*` function is
+a self-describing, executable artifact — its docstring states the
+nemesis, workload, and invariants; assertion failures state what
+would have violated the invariant. The CI log for every main-branch
+commit records a pass/fail stamp with a git SHA; `make jepsen` is
+the single-command reproducer.
 
-```
-docs/jepsen/reports/
-  leader-crash.md          # process-level crash nemesis
-  network-partition.md     # (TBD) partition nemesis
-  clock-skew.md            # (TBD) clock skew nemesis
-```
+If the project ever needs a Markdown narrative per nemesis (release
+notes, external material, a Jepsen-style writeup), that gets
+generated from the test files, not maintained in parallel.
 
-Each report includes:
-
-- **Nemesis description** — what's injected, when, for how long.
-- **Workload description** — producer concurrency, record shape,
-  partition count, total record count.
-- **Invariant checks** — what we assert post-nemesis.
-- **Last run** — date, git SHA, pass/fail summary.
-
-## Roadmap
+## Nemeses
 
 | Nemesis | PR | Status |
 |---|---|---|
@@ -100,21 +91,21 @@ Each report includes:
 | Repeated partition (oscillating fault) | #212 | shipped |
 | Majority partition (2 of 3 isolated, bidirectional) | #213 | shipped |
 | Rolling follower restart (disk-backed, state survives) | #214 | shipped |
-| Disk-full / slow-disk (follower fault, cluster stall tolerance) | this PR | in flight |
+| Disk-full / slow-disk (follower fault, cluster stall tolerance) | #215 | shipped |
 | Clock skew | TBD | planned — needs raft clock-injection seam (likely out-of-reach without upstream changes) |
 
-**FSM apply-error visibility — step 1 of repair, shipped:** the
-FSM's `applyAppend` used to silently drop storage errors, leaving
-follower-side gaps that no operator could detect. The FSM now bumps
-`holocron_fsm_apply_errors_total{reason=...}` on every apply
-failure, exposed via Prometheus and alerted on by
+**FSM apply-error visibility — step 1 of repair, shipped (#218):**
+the FSM's `applyAppend` used to silently drop storage errors,
+leaving follower-side gaps that no operator could detect. The FSM
+now bumps `holocron_fsm_apply_errors_total{reason=...}` on every
+apply failure, exposed via Prometheus and alerted on by
 `HolocronFSMApplyErrors` (severity: critical). The disk-fault
-Jepsen test now asserts that counter advances on the
-fault-injected node — the condition is observable, not silent.
-**Repair itself is still future work:** the counter surfaces the
-divergence but no automatic mechanism closes the gap (operator
-recourse is drain + replace the node). A Stage-9-style periodic
-catch-up for divergent followers is the natural follow-on.
+Jepsen test now asserts that counter advances on the fault-injected
+node — the condition is observable, not silent. **Repair itself is
+still future work:** the counter surfaces the divergence but no
+automatic mechanism closes the gap (operator recourse is drain +
+replace the node). A Stage-9-style periodic catch-up for divergent
+followers is the natural follow-on.
 
 ## Running
 
