@@ -63,6 +63,12 @@ type watchEvent struct {
 	RetentionMs  int64     `json:"retention_ms,omitempty"`
 	SegmentBytes int64     `json:"segment_bytes,omitempty"`
 	Account      string    `json:"account,omitempty"`
+	// Activity-window fields.
+	WindowMs        int64 `json:"window_ms,omitempty"`
+	RecordsProduced int64 `json:"records_produced,omitempty"`
+	RecordsConsumed int64 `json:"records_consumed,omitempty"`
+	BytesProduced   int64 `json:"bytes_produced,omitempty"`
+	BytesConsumed   int64 `json:"bytes_consumed,omitempty"`
 }
 
 // streamSSE scans an SSE body, decodes each `data:` line as an
@@ -116,6 +122,18 @@ func formatEvent(ev watchEvent) string {
 		}
 		if ev.SegmentBytes > 0 {
 			parts = append(parts, fmt.Sprintf("segment=%dB", ev.SegmentBytes))
+		}
+		detail = strings.Join(parts, " ")
+	case "topic.activity":
+		parts := []string{}
+		if ev.RecordsProduced > 0 {
+			parts = append(parts, fmt.Sprintf("produced=%d(%dB)", ev.RecordsProduced, ev.BytesProduced))
+		}
+		if ev.RecordsConsumed > 0 {
+			parts = append(parts, fmt.Sprintf("consumed=%d(%dB)", ev.RecordsConsumed, ev.BytesConsumed))
+		}
+		if ev.WindowMs > 0 {
+			parts = append(parts, fmt.Sprintf("window=%dms", ev.WindowMs))
 		}
 		detail = strings.Join(parts, " ")
 	}

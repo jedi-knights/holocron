@@ -106,3 +106,29 @@ func TestFormatEvent_TopicCreatedWithDetails(t *testing.T) {
 		}
 	}
 }
+
+// TestFormatEvent_TopicActivityWithCounters covers the renderer for
+// a topic.activity event — produced/consumed totals plus window.
+func TestFormatEvent_TopicActivityWithCounters(t *testing.T) {
+	// Arrange
+	ev := watchEvent{
+		Kind:            "topic.activity",
+		Topic:           "orders",
+		Timestamp:       time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC),
+		WindowMs:        1000,
+		RecordsProduced: 120,
+		BytesProduced:   4096,
+		RecordsConsumed: 95,
+		BytesConsumed:   3200,
+	}
+
+	// Act
+	line := formatEvent(ev)
+
+	// Assert
+	for _, want := range []string{"topic.activity", "orders", "produced=120(4096B)", "consumed=95(3200B)", "window=1000ms"} {
+		if !strings.Contains(line, want) {
+			t.Errorf("missing %q in %q", want, line)
+		}
+	}
+}

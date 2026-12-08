@@ -36,6 +36,14 @@ const (
 	KindTopicUpdated Kind = "topic.updated"
 	// KindTopicDeleted fires once per successful DeleteTopic.
 	KindTopicDeleted Kind = "topic.deleted"
+	// KindTopicActivity fires on the broker's background tick
+	// (default DefaultActivityInterval), once per topic that saw
+	// any produce or consume activity in the window. Payload
+	// includes produced/consumed record and byte counts plus the
+	// window width in milliseconds. Topics with zero activity
+	// emit nothing so the stream stays quiet when the broker is
+	// quiet.
+	KindTopicActivity Kind = "topic.activity"
 )
 
 // Event is one lifecycle fact. Timestamp is UTC. Kind-specific
@@ -59,6 +67,21 @@ type Event struct {
 
 	// Account is the owning tenant account, empty for anonymous.
 	Account string `json:"account,omitempty"`
+
+	// WindowMs is the width of the aggregation window in
+	// milliseconds, set only on KindTopicActivity.
+	WindowMs int64 `json:"window_ms,omitempty"`
+
+	// RecordsProduced / RecordsConsumed count observed Publish and
+	// Fetch activity during the window. Set only on
+	// KindTopicActivity.
+	RecordsProduced int64 `json:"records_produced,omitempty"`
+	RecordsConsumed int64 `json:"records_consumed,omitempty"`
+
+	// BytesProduced / BytesConsumed sum record-value byte sizes in
+	// the window. Set only on KindTopicActivity.
+	BytesProduced int64 `json:"bytes_produced,omitempty"`
+	BytesConsumed int64 `json:"bytes_consumed,omitempty"`
 }
 
 // subscriberBuffer is the per-subscriber channel capacity. A slow

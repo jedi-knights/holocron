@@ -189,17 +189,24 @@ const defaultSessionSweepInterval = 30 * time.Second
 // topic registry, and the pub/sub coordinator, and exposes the SDK
 // Transport that producers and consumers connect through.
 type Broker struct {
-	store        storage.Store
-	registry     *topic.Registry
-	core         *broker.Broker
-	transport    *inproc.Transport
-	cluster      *cluster.Cluster
-	metrics      *metrics.Registry
-	eventBus     *events.Bus
-	queues       *brokerqueue.Manager
-	pubsub       *pubsub.Router
-	sessions     *session.Store
-	mqttListener *mqtt.Listener
+	store           storage.Store
+	registry        *topic.Registry
+	core            *broker.Broker
+	transport       *inproc.Transport
+	cluster         *cluster.Cluster
+	metrics         *metrics.Registry
+	eventBus        *events.Bus
+	activityTracker *events.ActivityTracker
+	// stopActivityEmit stops the background topic.activity ticker;
+	// nil before startActivityEmitter runs. Same stop-and-wait
+	// pattern as the retention sweeper.
+	stopActivityEmit   context.CancelFunc
+	activityEmitDoneCh chan struct{}
+	activityInterval   time.Duration
+	queues             *brokerqueue.Manager
+	pubsub             *pubsub.Router
+	sessions           *session.Store
+	mqttListener       *mqtt.Listener
 	// pubsubDropped is the broker-global pub/sub drop metric.
 	// Incremented every time a slow subscriber's buffer overflows
 	// (ADR-0011). Exposed via SweepPubSubDropped for tests.
@@ -260,10 +267,12 @@ func NewMemory() *Broker {
 	gm := groups.NewManager(groups.NewMemoryOffsetStore(), registry.PartitionsFor)
 	m := metrics.New()
 	eventBus := events.NewBus()
+	activityTracker := events.NewActivityTracker()
 	core := broker.New(store, registry,
 		broker.WithGroupManager(gm),
 		broker.WithMetrics(m),
 		broker.WithEventBus(eventBus),
+		broker.WithActivityTracker(activityTracker),
 	)
 	m.SetLagProvider(func() []metrics.LagSample { return core.LagSnapshot(context.Background()) })
 	queues := brokerqueue.NewManager(
@@ -281,12 +290,15 @@ func NewMemory() *Broker {
 		transport:            tr,
 		metrics:              m,
 		eventBus:             eventBus,
+		activityTracker:      activityTracker,
+		activityInterval:     events.DefaultActivityInterval,
 		pubsub:               router,
 		sessions:             sessions,
 		queues:               queues,
 		sessionSweepInterval: defaultSessionSweepInterval,
 	}
 	b.startSessionSweeper()
+	b.startActivityEmitter()
 	return b
 }
 
@@ -431,10 +443,12 @@ func NewDisk(dir string, opts ...DiskOption) (*Broker, error) {
 
 	m := metrics.New()
 	eventBus := events.NewBus()
+	activityTracker := events.NewActivityTracker()
 	brokerOpts := []broker.Option{
 		broker.WithGroupManager(gm),
 		broker.WithMetrics(m),
 		broker.WithEventBus(eventBus),
+		broker.WithActivityTracker(activityTracker),
 		broker.WithDedupTopic(dedupTopic),
 	}
 	var cl *cluster.Cluster
@@ -501,6 +515,8 @@ func NewDisk(dir string, opts ...DiskOption) (*Broker, error) {
 		cluster:              cl,
 		metrics:              m,
 		eventBus:             eventBus,
+		activityTracker:      activityTracker,
+		activityInterval:     events.DefaultActivityInterval,
 		pubsub:               router,
 		sessions:             sessions,
 		queues:               queues,
@@ -508,6 +524,7 @@ func NewDisk(dir string, opts ...DiskOption) (*Broker, error) {
 		sessionSweepInterval: defaultSessionSweepInterval,
 	}
 	b.startSessionSweeper()
+	b.startActivityEmitter()
 
 	if cfg.retention > 0 || cfg.retentionBytes > 0 || cfg.compactionEnabled || len(cfg.accountRetentionBytes) > 0 {
 		ctx, cancel := context.WithCancel(context.Background())
@@ -989,6 +1006,7 @@ func (b *Broker) Close() error {
 		stopSess()
 		<-sessDone
 	}
+	b.stopActivityEmitter()
 
 	var firstErr error
 	// Persist the session table before dropping connections so a

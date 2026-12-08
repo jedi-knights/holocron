@@ -2937,3 +2937,93 @@ func waitForFrame(t *testing.T, frames <-chan string, seen *bytes.Buffer, substr
 		}
 	}
 }
+
+// TestListenMetrics_EventsStreamSurfacesActivity: produce and
+// consume records, drive FlushActivity (the test hook that
+// bypasses the background ticker so timing is deterministic),
+// confirm a topic.activity event arrives on /events with correct
+// per-topic counts.
+func TestListenMetrics_EventsStreamSurfacesActivity(t *testing.T) {
+	// Arrange
+	b := embed.NewMemory()
+	defer b.Close()
+	if err := b.CreateTopic(embed.TopicSpec{Name: "widgets", PartitionCount: 1}); err != nil {
+		t.Fatal(err)
+	}
+	addr, err := b.ListenMetrics("127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, "GET", "http://"+addr+"/events", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status: got %d", resp.StatusCode)
+	}
+
+	frames := make(chan string, 32)
+	go func() {
+		defer close(frames)
+		buf := make([]byte, 4096)
+		for {
+			n, err := resp.Body.Read(buf)
+			if n > 0 {
+				frames <- string(buf[:n])
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+	seen := &bytes.Buffer{}
+	// Discard the topic.created event that fires when we created
+	// "widgets" above. The subscription attached AFTER CreateTopic
+	// returned, so that event normally wouldn't appear here —
+	// however if the handler's opening comment hasn't flushed yet,
+	// we might still see earlier events in the buffer. Drain until
+	// the opening comment, then any topic.created doesn't matter.
+	waitForFrame(t, frames, seen, ": holocron events stream opened")
+
+	// Act: produce two records, consume them, then flush activity.
+	producer, _ := sdk.NewProducer(b.Transport())
+	defer producer.Close()
+	produceCtx, produceCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer produceCancel()
+	for range 2 {
+		if _, err := producer.Send(produceCtx, "widgets", proto.Record{Value: []byte("12345")}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	consumer, _ := sdk.NewConsumer(b.Transport())
+	defer consumer.Close()
+	if err := consumer.Subscribe(produceCtx, "widgets", 0); err != nil {
+		t.Fatal(err)
+	}
+	records, err := consumer.Poll(produceCtx, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(records) != 2 {
+		t.Fatalf("Poll: got %d records, want 2", len(records))
+	}
+
+	b.FlushActivity()
+
+	// Assert: a topic.activity event for widgets arrives with the
+	// correct counts.
+	waitForFrame(t, frames, seen, `event: topic.activity`)
+	waitForFrame(t, frames, seen, `"topic":"widgets"`)
+	waitForFrame(t, frames, seen, `"records_produced":2`)
+	waitForFrame(t, frames, seen, `"bytes_produced":10`)
+	waitForFrame(t, frames, seen, `"records_consumed":2`)
+	waitForFrame(t, frames, seen, `"bytes_consumed":10`)
+}

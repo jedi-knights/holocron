@@ -173,7 +173,14 @@ The daemon exposes the endpoint when `--metrics-listen <addr>` (or `HOLOCRON_MET
 
 ### Live event stream
 
-The same HTTP listener serves `GET /events` — a Server-Sent Events stream of broker lifecycle events: `topic.created`, `topic.updated`, `topic.deleted`. Each event is a JSON payload inside an SSE `data:` line. On a clustered broker every node emits its own stream when the FSM applies the change, so you can subscribe to any node and see the state move.
+The same HTTP listener serves `GET /events` — a Server-Sent Events stream of broker lifecycle and activity events. Each event is a JSON payload inside an SSE `data:` line. Kinds:
+
+- `topic.created` — new topic (payload includes `partitions`, `retention_ms`, `segment_bytes`, `account`)
+- `topic.updated` — retention or segment-size change
+- `topic.deleted` — topic removed
+- `topic.activity` — per-topic produce/consume rollup emitted every 1 s (default). Payload: `records_produced`, `records_consumed`, `bytes_produced`, `bytes_consumed`, `window_ms`. Topics with zero activity in a window emit nothing.
+
+On a clustered broker every node emits its own stream when the FSM applies the change, so you can subscribe to any node and see the state move.
 
 ```bash
 # Human-formatted tail — one aligned line per event, Ctrl-C to stop.

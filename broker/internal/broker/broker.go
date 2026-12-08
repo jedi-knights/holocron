@@ -51,6 +51,7 @@ type Broker struct {
 	cluster    *cluster.Cluster
 	metrics    *metrics.Registry
 	events     *events.Bus
+	activity   *events.ActivityTracker
 	dedupTTL   time.Duration // 0 disables eviction
 	dedupTopic string        // empty disables persistence
 
@@ -126,6 +127,15 @@ func WithMetrics(m *metrics.Registry) Option {
 // nothing. See broker/internal/events.
 func WithEventBus(e *events.Bus) Option {
 	return func(b *Broker) { b.events = e }
+}
+
+// WithActivityTracker attaches a per-topic produce/consume
+// accumulator. The broker increments on every Publish / Read; the
+// embed layer (or any other owner) owns the ticker that drains
+// and emits topic.activity events. Decoupling tracker and emitter
+// lets tests drive the drain synchronously.
+func WithActivityTracker(a *events.ActivityTracker) Option {
+	return func(b *Broker) { b.activity = a }
 }
 
 // WithDedupTTL bounds how long the broker holds a per-producer
@@ -355,6 +365,7 @@ func (b *Broker) Publish(ctx context.Context, p proto.PartitionRef, r proto.Reco
 	if b.metrics != nil {
 		b.metrics.IncProduce(int64(len(r.Value)))
 	}
+	b.activity.IncProduce(p.Topic, int64(len(r.Value)))
 
 	// Wake any long-poll Fetch waiters. Lazy: when no caller has
 	// registered a notify since the last Publish, ps.notify is nil
@@ -513,12 +524,15 @@ func (b *Broker) Read(ctx context.Context, p proto.PartitionRef, fromOffset int6
 		b.incFetchError(metrics.ErrReasonStorage)
 		return nil, err
 	}
-	if b.metrics != nil && len(records) > 0 {
+	if len(records) > 0 {
 		var bytes int64
 		for _, r := range records {
 			bytes += int64(len(r.Value))
 		}
-		b.metrics.IncFetch(int64(len(records)), bytes)
+		if b.metrics != nil {
+			b.metrics.IncFetch(int64(len(records)), bytes)
+		}
+		b.activity.IncConsume(p.Topic, len(records), bytes)
 	}
 	return records, nil
 }
@@ -677,6 +691,7 @@ func (b *Broker) pump(ctx context.Context, p proto.PartitionRef, fromOffset, hwA
 		for _, r := range records {
 			select {
 			case out <- r:
+				b.activity.IncConsume(p.Topic, 1, int64(len(r.Value)))
 			case <-ctx.Done():
 				return
 			}
@@ -702,6 +717,7 @@ func (b *Broker) pump(ctx context.Context, p proto.PartitionRef, fromOffset, hwA
 			select {
 			case out <- r:
 				cursor = r.Offset + 1
+				b.activity.IncConsume(p.Topic, 1, int64(len(r.Value)))
 			case <-ctx.Done():
 				return
 			}
