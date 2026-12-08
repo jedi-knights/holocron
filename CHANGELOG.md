@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.121.0 (2026-12-08)
+
+### Features
+
+- **registry:** Avro schema parser + register-time validation (e104a71)
+
 ## 0.120.0 (2026-12-08)
 
 ### Features
