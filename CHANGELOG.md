@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.138.1 (2026-12-09)
+
+### Bug Fixes
+
+- **sdk:** keep the flush pipeline open when the queue drains (2df54e3)
+
 ## 0.138.0 (2026-12-09)
 
 ### Features
