@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.139.0 (2026-12-09)
+
+### Features
+
+- **docker:** put the dashboard in the compose stack, and fix the stack (171881f)
+
 ## 0.138.1 (2026-12-09)
 
 ### Bug Fixes
