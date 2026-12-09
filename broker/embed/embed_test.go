@@ -3007,13 +3007,9 @@ func TestListenMetrics_EventsStreamSurfacesActivity(t *testing.T) {
 	if err := consumer.Subscribe(produceCtx, "widgets", 0); err != nil {
 		t.Fatal(err)
 	}
-	records, err := consumer.Poll(produceCtx, 10)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(records) != 2 {
-		t.Fatalf("Poll: got %d records, want 2", len(records))
-	}
+	// Both records must be consumed before FlushActivity, or the
+	// records_consumed assertion below reads a short rollup.
+	pollUntil(t, produceCtx, consumer, 2)
 
 	b.FlushActivity()
 
@@ -3038,4 +3034,36 @@ func closeBrokers(bs []*embed.Broker) {
 			_ = b.Close()
 		}
 	}
+}
+
+// pollUntil accumulates records across Poll calls until it has want of
+// them, failing with the count reached if the context expires first.
+//
+// Poll returns "up to maxRecords currently-available records": it
+// blocks for the first record, then drains whatever else is already
+// ready, non-blockingly. One call is therefore guaranteed to return
+// one record — not all of them. Asserting an exact count above one
+// against a single call is a race the test loses whenever the later
+// records have not reached the fetch path yet, which is how
+// TestListenMetrics_EventsStreamSurfacesActivity failed in CI with
+// "got 1 records, want 2" while passing everywhere else.
+//
+// A single expected record needs no helper: Poll blocks for it.
+func pollUntil(t *testing.T, ctx context.Context, c *sdk.Consumer, want int) []proto.Record {
+	t.Helper()
+	var got []proto.Record
+	for len(got) < want {
+		batch, err := c.Poll(ctx, want-len(got))
+		if err != nil {
+			t.Fatalf("Poll: got %d of %d records: %v", len(got), want, err)
+		}
+		if len(batch) == 0 {
+			// Poll blocks for the first record, so an empty return
+			// means the context is done; the error above is normally
+			// non-nil in that case, but do not spin if it is not.
+			t.Fatalf("Poll returned no records: got %d of %d", len(got), want)
+		}
+		got = append(got, batch...)
+	}
+	return got
 }
