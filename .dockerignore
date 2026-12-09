@@ -1,0 +1,12 @@
+# The build copies the whole workspace (see Dockerfile), so the context
+# has to exclude everything that is not source.
+.git
+.github
+bin/
+*.test
+coverage.out
+coverage.html
+node_modules
+.DS_Store
+TODO.md
+docs/

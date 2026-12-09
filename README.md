@@ -175,12 +175,37 @@ Run the full suite with the race detector before merging:
 go test -race ./broker/... ./sdk/... ./proto/... ./examples/... ./cli/...
 ```
 
-Container builds:
+### Container stack
+
+`docker compose` brings up the broker together with the
+[holocron-ui](https://github.com/jedi-knights/holocron-ui) dashboard, so you
+can watch topics, partitions, messages, connections and consumer-group lag
+while you work. Pick a profile — no profile starts nothing:
 
 ```bash
-docker compose --profile single up      # single broker on :9092
-docker compose --profile cluster up     # 3-node Raft cluster on :9091/:9092/:9093
+docker compose --profile single up --build     # broker on :9092 + dashboard on :3000
+docker compose --profile registry up --build   # the above + schema registry on :8081
+docker compose --profile cluster up --build    # 3-node Raft cluster + dashboard
 ```
+
+Then open <http://localhost:3000> for the dashboard, or read the same data raw
+at <http://localhost:9094/api/v1/overview>. Producers and consumers run from the
+host against the published wire port exactly as before — `go run
+./examples/producer` — and appear in the dashboard's Clients view as they
+connect.
+
+The dashboard is built from its own repository. To build it from a sibling
+checkout instead, and to point it at a specific cluster node:
+
+```bash
+HOLOCRON_UI_CONTEXT=../holocron-ui docker compose --profile single up --build
+HOLOCRON_UI_TARGET=n1 docker compose --profile cluster up --build
+```
+
+The compose stack enables the inspection API with
+`--admin-allow-anonymous`, which serves message payloads to anyone who can
+reach the port. It is scoped to local development; do not carry that flag into
+a deployment reachable from outside a private network.
 
 ## Documentation
 
