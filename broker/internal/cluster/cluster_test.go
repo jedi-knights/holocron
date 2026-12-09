@@ -117,11 +117,87 @@ func leader(t *testing.T, nodes []*node, timeout time.Duration) *node {
 
 func TestCluster_SingleNodeBootstrapElectsLeader(t *testing.T) {
 	nodes := startCluster(t, 1)
-	if err := nodes[0].cluster.WaitForLeader(2 * time.Second); err != nil {
+	// 5 s budget: with the stage-5 hardened defaults (2 s heartbeat,
+	// 2 s election) a fresh node needs ~2-3 s before its first election
+	// fires. Tests of the old 1 s-heartbeat defaults could get away
+	// with 2 s; raise to match the production startup reality.
+	if err := nodes[0].cluster.WaitForLeader(5 * time.Second); err != nil {
 		t.Fatal(err)
 	}
 	if !nodes[0].cluster.IsLeader() {
 		t.Fatal("single-node cluster did not elect itself")
+	}
+}
+
+// TestCluster_Defaults_ApplyHardenedRaftConfig proves the Config
+// zero-values resolve to the stage-5 hardened defaults, not
+// hashicorp/raft's own 1s-heartbeat / 64-MaxAppendEntries defaults.
+// The vs-cluster bench (see #236) showed stock defaults lose leadership
+// under sustained apply load on APFS; raising the timeouts and the
+// batch size is the stability baseline production clusters need.
+func TestCluster_Defaults_ApplyHardenedRaftConfig(t *testing.T) {
+	nodes := startCluster(t, 1)
+	resolved := nodes[0].cluster.cfg
+	// Timeouts: raised from hashicorp/raft's 1s default.
+	if resolved.HeartbeatTimeout != defaultHeartbeatTimeout {
+		t.Errorf("HeartbeatTimeout: got %s, want %s", resolved.HeartbeatTimeout, defaultHeartbeatTimeout)
+	}
+	if resolved.ElectionTimeout != defaultElectionTimeout {
+		t.Errorf("ElectionTimeout: got %s, want %s", resolved.ElectionTimeout, defaultElectionTimeout)
+	}
+	if resolved.LeaderLeaseTimeout != defaultLeaderLeaseTimeout {
+		t.Errorf("LeaderLeaseTimeout: got %s, want %s", resolved.LeaderLeaseTimeout, defaultLeaderLeaseTimeout)
+	}
+	// Batching: raised from hashicorp/raft's 64 default.
+	if resolved.MaxAppendEntries != defaultMaxAppendEntries {
+		t.Errorf("MaxAppendEntries: got %d, want %d", resolved.MaxAppendEntries, defaultMaxAppendEntries)
+	}
+	// Fsync cadence: default is the async-periodic mode.
+	if resolved.LogStoreFsyncInterval != defaultLogStoreFsyncInterval {
+		t.Errorf("LogStoreFsyncInterval: got %s, want %s", resolved.LogStoreFsyncInterval, defaultLogStoreFsyncInterval)
+	}
+}
+
+// TestCluster_Defaults_PreservesExplicitOverrides proves a caller's
+// non-zero Config fields survive to the resolved Config (defaults
+// only fill zero-value fields). Operators with faster storage or
+// different reliability trade-offs need to tighten these back down.
+func TestCluster_Defaults_PreservesExplicitOverrides(t *testing.T) {
+	// Arrange — build a 1-node cluster with every tunable set to a
+	// non-default value.
+	addrs := []string{freePort(t)}
+	peers := []Peer{{ID: "n1", Addr: addrs[0]}}
+	dir := filepath.Join(t.TempDir(), "n1")
+	store := storage.NewMemoryStore()
+	registry := topic.NewRegistry()
+	fsm := NewFSM(store, registry)
+	cfg := Config{
+		NodeID:                "n1",
+		BindAddr:              addrs[0],
+		DataDir:               dir,
+		Peers:                 peers,
+		Bootstrap:             true,
+		HeartbeatTimeout:      500 * time.Millisecond,
+		ElectionTimeout:       500 * time.Millisecond,
+		LeaderLeaseTimeout:    250 * time.Millisecond,
+		MaxAppendEntries:      128,
+		LogStoreFsyncInterval: -1, // force synchronous fsync
+	}
+	cl, err := New(cfg, fsm)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cl.Close() })
+
+	// Assert — every override survives to the resolved Config.
+	if cl.cfg.HeartbeatTimeout != 500*time.Millisecond {
+		t.Errorf("HeartbeatTimeout override not preserved: got %s", cl.cfg.HeartbeatTimeout)
+	}
+	if cl.cfg.MaxAppendEntries != 128 {
+		t.Errorf("MaxAppendEntries override not preserved: got %d", cl.cfg.MaxAppendEntries)
+	}
+	if cl.cfg.LogStoreFsyncInterval != -1 {
+		t.Errorf("LogStoreFsyncInterval override not preserved: got %s", cl.cfg.LogStoreFsyncInterval)
 	}
 }
 
@@ -477,8 +553,9 @@ func TestCluster_TLSTransport_BootstrapsWithTLS(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = cl.Close() })
 
-	// Act / Assert
-	if err := cl.WaitForLeader(3 * time.Second); err != nil {
+	// Act / Assert — 5 s budget matches the hardened-defaults
+	// heartbeat/election timings documented at TestCluster_SingleNode…
+	if err := cl.WaitForLeader(5 * time.Second); err != nil {
 		t.Fatal(err)
 	}
 	if !cl.IsLeader() {

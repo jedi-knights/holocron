@@ -21,6 +21,30 @@ import (
 const (
 	defaultApplyTimeout = 5 * time.Second
 	defaultRaftTimeout  = 10 * time.Second
+
+	// defaultHeartbeatTimeout raises hashicorp/raft's 1 s default.
+	// The vs-cluster bench (see #236) hit "leadership lost while
+	// committing log" under sustained apply load on APFS at 1 s;
+	// 2 s matches what nats-server, Consul, and Vault use on their
+	// production profiles. Tighten only on NVMe or RAM-backed
+	// storage where per-record apply doesn't stall the heartbeat
+	// goroutine.
+	defaultHeartbeatTimeout   = 2 * time.Second
+	defaultElectionTimeout    = 2 * time.Second
+	defaultLeaderLeaseTimeout = 1 * time.Second
+
+	// defaultMaxAppendEntries raises hashicorp/raft's 64 default so
+	// the leader can catch slow followers up in fewer AppendEntries
+	// RPCs, shrinking the window in which a follower might start an
+	// unnecessary election after a transient slow Apply.
+	defaultMaxAppendEntries = 256
+
+	// defaultLogStoreFsyncInterval is the cadence of the periodic
+	// BoltStore.Sync goroutine. With NoSync=true on the log store,
+	// a clean crash loses at most this much of acknowledged log
+	// entries — Raft protocol then recovers them from the surviving
+	// quorum peers, which is exactly what replication is for.
+	defaultLogStoreFsyncInterval = 100 * time.Millisecond
 )
 
 // Peer identifies one node in a cluster.
@@ -58,6 +82,41 @@ type Config struct {
 	// Accept and Dial (e.g. simulating a true bidirectional network
 	// partition); do not set in production.
 	StreamLayer raft.StreamLayer
+
+	// HeartbeatTimeout bounds how long a follower waits before
+	// starting an election if no leader AppendEntries lands. Zero
+	// uses the stage-5 default (2 s). Tighten only on storage where
+	// per-record apply doesn't stall the heartbeat goroutine.
+	HeartbeatTimeout time.Duration
+
+	// ElectionTimeout is paired with HeartbeatTimeout per
+	// hashicorp/raft config validation. Zero uses the stage-5
+	// default (2 s).
+	ElectionTimeout time.Duration
+
+	// LeaderLeaseTimeout bounds the leader-lease validity window.
+	// Must be <= HeartbeatTimeout per hashicorp/raft's validator.
+	// Zero uses the stage-5 default (1 s).
+	LeaderLeaseTimeout time.Duration
+
+	// MaxAppendEntries caps how many log entries one AppendEntries
+	// RPC carries. Zero uses the stage-5 default (256). Raising from
+	// hashicorp/raft's 64 lets the leader catch slow followers up in
+	// fewer RPCs.
+	MaxAppendEntries int
+
+	// LogStoreFsyncInterval controls raft-boltdb fsync cadence.
+	//
+	//   - 0 (default): NoSync=true on the BoltStore + a periodic
+	//     Sync goroutine at defaultLogStoreFsyncInterval. A clean
+	//     crash loses at most that much of acknowledged log entries;
+	//     Raft recovers them from surviving quorum peers.
+	//   - Positive duration: same shape, custom interval.
+	//   - Negative (-1): NoSync=false — every append fsyncs (hashicorp's
+	//     original behavior). Safer for single-node clusters where
+	//     there is no quorum to recover from; roughly 5× slower per
+	//     append on APFS.
+	LogStoreFsyncInterval time.Duration
 }
 
 // Cluster is a Raft-replicated wrapper around an FSM. It exposes Apply
@@ -72,6 +131,12 @@ type Cluster struct {
 	snaps     *raft.FileSnapshotStore
 	raft      *raft.Raft
 	logger    *slog.Logger
+
+	// syncStop signals the periodic BoltStore.Sync goroutine to
+	// exit; nil when LogStoreFsyncInterval is negative (synchronous
+	// fsync mode uses no goroutine).
+	syncStop chan struct{}
+	syncDone chan struct{}
 }
 
 // New brings up a Raft cluster with the given configuration and FSM.
@@ -91,6 +156,21 @@ func New(cfg Config, fsm *FSM) (*Cluster, error) {
 	}
 	if cfg.ApplyTimeout == 0 {
 		cfg.ApplyTimeout = defaultApplyTimeout
+	}
+	if cfg.HeartbeatTimeout == 0 {
+		cfg.HeartbeatTimeout = defaultHeartbeatTimeout
+	}
+	if cfg.ElectionTimeout == 0 {
+		cfg.ElectionTimeout = defaultElectionTimeout
+	}
+	if cfg.LeaderLeaseTimeout == 0 {
+		cfg.LeaderLeaseTimeout = defaultLeaderLeaseTimeout
+	}
+	if cfg.MaxAppendEntries == 0 {
+		cfg.MaxAppendEntries = defaultMaxAppendEntries
+	}
+	if cfg.LogStoreFsyncInterval == 0 {
+		cfg.LogStoreFsyncInterval = defaultLogStoreFsyncInterval
 	}
 
 	if err := os.MkdirAll(cfg.DataDir, 0o755); err != nil {
@@ -137,7 +217,14 @@ func New(cfg Config, fsm *FSM) (*Cluster, error) {
 		}
 	}
 
-	logStore, err := raftboltdb.NewBoltStore(filepath.Join(cfg.DataDir, "raft-log.db"))
+	// Async log fsync is the default (see Config.LogStoreFsyncInterval
+	// doc). Negative interval opts into the hashicorp default of
+	// per-append synchronous fsync.
+	logStoreNoSync := cfg.LogStoreFsyncInterval >= 0
+	logStore, err := raftboltdb.New(raftboltdb.Options{
+		Path:   filepath.Join(cfg.DataDir, "raft-log.db"),
+		NoSync: logStoreNoSync,
+	})
 	if err != nil {
 		_ = transport.Close()
 		return nil, fmt.Errorf("cluster: log store: %w", err)
@@ -161,6 +248,10 @@ func New(cfg Config, fsm *FSM) (*Cluster, error) {
 	// Snapshots are no-ops in Stage 5 (FSM persists nothing through Raft);
 	// keep the threshold high so the Raft log isn't trimmed prematurely.
 	rcfg.SnapshotThreshold = 1 << 30
+	rcfg.HeartbeatTimeout = cfg.HeartbeatTimeout
+	rcfg.ElectionTimeout = cfg.ElectionTimeout
+	rcfg.LeaderLeaseTimeout = cfg.LeaderLeaseTimeout
+	rcfg.MaxAppendEntries = cfg.MaxAppendEntries
 
 	gate := NewApplyGate(fsm)
 	r, err := raft.NewRaft(rcfg, gate, logStore, stable, snaps, transport)
@@ -185,6 +276,11 @@ func New(cfg Config, fsm *FSM) (*Cluster, error) {
 		snaps:     snaps,
 		raft:      r,
 		logger:    logger,
+	}
+	if logStoreNoSync {
+		c.syncStop = make(chan struct{})
+		c.syncDone = make(chan struct{})
+		go c.runPeriodicLogSync()
 	}
 
 	if cfg.Bootstrap {
@@ -366,10 +462,43 @@ func (c *Cluster) StartSync() { c.gate.StartSync() }
 // while draining.
 func (c *Cluster) FinishSync() error { return c.gate.FinishSync() }
 
+// runPeriodicLogSync calls BoltStore.Sync on cfg.LogStoreFsyncInterval
+// until syncStop is closed. Only started when NoSync is on (the
+// default). A final Sync runs before the goroutine returns so any
+// writes that arrived after the last tick but before Close still
+// make it to disk — barring an abrupt crash the window of
+// potentially-lost acked writes stays bounded.
+func (c *Cluster) runPeriodicLogSync() {
+	defer close(c.syncDone)
+	tick := time.NewTicker(c.cfg.LogStoreFsyncInterval)
+	defer tick.Stop()
+	for {
+		select {
+		case <-tick.C:
+			if err := c.logStore.Sync(); err != nil {
+				c.logger.Warn("cluster: periodic log sync failed", "error", err)
+			}
+		case <-c.syncStop:
+			if err := c.logStore.Sync(); err != nil {
+				c.logger.Warn("cluster: final log sync failed", "error", err)
+			}
+			return
+		}
+	}
+}
+
 // Close shuts down Raft, the transport, and the bolt stores. After Close
 // the Cluster cannot be reused.
 func (c *Cluster) Close() error {
 	var firstErr error
+	// Stop the periodic log-sync goroutine first so its final Sync
+	// runs before logStore.Close, and the goroutine isn't racing
+	// Close on a half-closed BoltStore.
+	if c.syncStop != nil {
+		close(c.syncStop)
+		<-c.syncDone
+		c.syncStop = nil
+	}
 	if c.raft != nil {
 		if err := c.raft.Shutdown().Error(); err != nil {
 			firstErr = err
