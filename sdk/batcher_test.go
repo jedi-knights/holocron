@@ -699,9 +699,12 @@ func TestProducer_CloseDrainsInflightFlush(t *testing.T) {
 	if err := p.SendNoWait(context.Background(), "t", proto.Record{Value: []byte("x")}); err != nil {
 		t.Fatalf("SendNoWait: %v", err)
 	}
-	// Give the spawned flush goroutine a scheduling tick so it has
-	// actually entered PublishBatch before we close.
-	time.Sleep(10 * time.Millisecond)
+	// Wait for the spawned flush goroutine to actually enter
+	// PublishBatch before closing. Polled, not slept: if Close ran
+	// first the test would assert against a drain that had nothing to
+	// drain, and quietly stop testing anything.
+	waitForCount(t, "flush goroutines parked in PublishBatch",
+		gated.inflight.Load, 1, 5*time.Second)
 
 	closeReturned := make(chan struct{})
 	go func() {
@@ -778,13 +781,17 @@ func TestProducer_Linger_MultiInFlight(t *testing.T) {
 			t.Fatalf("SendNoWait %d: %v", i, err)
 		}
 	}
-	time.Sleep(100 * time.Millisecond)
-
-	// Three PublishBatch calls should be parked on the gate now. If
-	// this fails at 1, the batcher is still serializing.
-	if n := gated.inflight.Load(); n != 3 {
-		t.Fatalf("in-flight PublishBatch count: got %d, want 3 (pipelining broken?)", n)
-	}
+	// Three PublishBatch calls should park on the gate. If this
+	// settles at 1, the batcher is still serializing.
+	//
+	// Polled rather than slept on: the flush goroutines reach
+	// inflight.Add(1) whenever the scheduler runs them, and any fixed
+	// sleep is a guess about how long that takes. The old
+	// 100 ms guess held locally — it survived 25 isolated runs, and 12
+	// more with every core saturated — and still lost to a two-core CI
+	// runner, reporting "got 2, want 3" on an unrelated PR.
+	waitForCount(t, "in-flight PublishBatch count (pipelining broken?)",
+		gated.inflight.Load, 3, 5*time.Second)
 
 	// Release three to let the first batch finish, freeing one slot.
 	// The 4th batch should promptly enter PublishBatch; inflight
@@ -792,10 +799,31 @@ func TestProducer_Linger_MultiInFlight(t *testing.T) {
 	for i := 0; i < 5; i++ {
 		released <- struct{}{}
 	}
-	time.Sleep(50 * time.Millisecond)
-	if n := atomic.LoadInt32(&tr.batchCalls); n != 5 {
-		t.Fatalf("after all releases: got %d batch calls, want 5", n)
+	waitForCount(t, "batch calls after all releases",
+		func() int32 { return atomic.LoadInt32(&tr.batchCalls) }, 5, 5*time.Second)
+}
+
+// waitForCount polls until fn reports want, failing with the last value
+// seen if it never does.
+//
+// Prefer this to sleeping before an assertion about concurrent work. A
+// sleep long enough to be reliable on the slowest runner wastes that
+// time on every other run, and one tuned to a fast machine fails
+// intermittently on a slow one — which is how the pipelining assertion
+// above came to fail only in CI. Polling costs the real settling time
+// and no more, while tolerating a runner an order of magnitude slower.
+func waitForCount(t *testing.T, what string, fn func() int32, want int32, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	var got int32
+	for time.Now().Before(deadline) {
+		got = fn()
+		if got == want {
+			return
+		}
+		time.Sleep(time.Millisecond)
 	}
+	t.Fatalf("%s: got %d, want %d after %s", what, got, want, timeout)
 }
 
 // TestProducer_LingerSerializesFlushPerBatcher proves the linger
@@ -852,7 +880,23 @@ func TestProducer_LingerSerializesFlushPerBatcher(t *testing.T) {
 	// record from the test's view, which this test previously
 	// flaked on. Closing the gate lets every sub-goroutine drain.
 	close(released)
-	time.Sleep(100 * time.Millisecond)
+
+	// Wait for the drain instead of sleeping through it. The
+	// "all burst records were delivered" invariant below is exactly
+	// what an under-long sleep breaks: sizes is read mid-drain, total
+	// comes up short, and the test reports dropped records that are
+	// merely still in flight. A timeout here means they really were
+	// dropped, or the drain stalled.
+	waitForCount(t, "records delivered after draining the gate",
+		func() int32 {
+			tr.mu.Lock()
+			defer tr.mu.Unlock()
+			var n int32
+			for _, s := range tr.batchSizes {
+				n += int32(s)
+			}
+			return n
+		}, burst, 5*time.Second)
 
 	tr.mu.Lock()
 	sizes := append([]int(nil), tr.batchSizes...)
