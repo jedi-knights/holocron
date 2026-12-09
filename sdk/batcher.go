@@ -40,6 +40,20 @@ type batcher struct {
 	timer    *time.Timer
 	closed   bool
 	flushing bool // one in-flight flush goroutine owns the batcher
+	// inFlightSubs counts flush sub-goroutines that have been spawned
+	// and not yet finished. The flush loop needs this separately from
+	// its WaitGroup because it must distinguish "idle, safe to exit"
+	// from "idle, but batches are still out" without blocking on the
+	// latter — see flushLoop.
+	inFlightSubs int
+
+	// wake carries an edge-triggered "batcher state changed" signal to
+	// a flush loop parked on the drained branch: a record was queued,
+	// or a sub-goroutine finished. Buffered depth 1 and sent
+	// non-blockingly, so a signal is never lost and never blocks the
+	// sender; a coalesced or stale wake is harmless because the loop
+	// re-reads the real state under the lock.
+	wake chan struct{}
 }
 
 // queuedLocked returns the number of records waiting to be flushed.
@@ -52,7 +66,18 @@ type batchResult struct {
 }
 
 func newBatcher(p *Producer, pref proto.PartitionRef) *batcher {
-	return &batcher{producer: p, pref: pref}
+	return &batcher{producer: p, pref: pref, wake: make(chan struct{}, 1)}
+}
+
+// signalWake nudges a flush loop parked on the drained branch. Safe to
+// call with or without b.mu held, and from any goroutine. The send is
+// non-blocking: a full buffer already means "state changed, re-check",
+// which is all a second signal would say.
+func (b *batcher) signalWake() {
+	select {
+	case b.wake <- struct{}{}:
+	default:
+	}
 }
 
 // add enqueues r and waits for the eventual flush. Returns the broker-
@@ -72,6 +97,10 @@ func (b *batcher) add(ctx context.Context, r proto.Record) (int64, error) {
 		b.startLingerTimerLocked()
 	}
 	b.mu.Unlock()
+	// A loop already running may be parked waiting for work; tell it
+	// there is some. ensureFlushLoop below only helps when no loop is
+	// running at all.
+	b.signalWake()
 
 	if shouldFlush {
 		b.ensureFlushLoop()
@@ -145,10 +174,37 @@ func (b *batcher) flushLoop(ctx context.Context) error {
 	for {
 		b.mu.Lock()
 		if b.queuedLocked() == 0 {
+			// Nothing queued right now, but batches may still be out.
+			// Do not barrier on them: records can arrive while they
+			// run, and since flushing is still true no other
+			// goroutine will start a loop to carry them. Park until
+			// the first of "a record arrived" or "a batch finished",
+			// then re-evaluate — which keeps the remaining slots
+			// usable instead of idling until the pipeline fully
+			// drains.
+			if b.inFlightSubs > 0 {
+				b.mu.Unlock()
+				select {
+				case <-b.wake:
+					continue
+				case <-ctx.Done():
+					// Shutting down. Drain and exit rather than
+					// looping: ctx.Done() stays ready, so continuing
+					// here would spin until the batches land.
+				}
+				subWG.Wait()
+				b.mu.Lock()
+				b.flushing = false
+				b.stopLingerTimerLocked()
+				b.mu.Unlock()
+				return ctx.Err()
+			}
 			b.mu.Unlock()
-			// Wait for any in-flight sub-goroutines to finish so no
-			// record is left unacked when we clear flushing — a
-			// later shouldFlush can then relaunch the loop cleanly.
+			// Genuinely idle: nothing queued and nothing in flight.
+			// Wait anyway so a sub-goroutine that decremented the
+			// counter but has not yet returned is finished before we
+			// clear flushing — a later shouldFlush can then relaunch
+			// the loop cleanly.
 			subWG.Wait()
 			b.mu.Lock()
 			if b.queuedLocked() > 0 {
@@ -187,10 +243,24 @@ func (b *batcher) flushLoop(ctx context.Context) error {
 		// loop iteration enqueue the next batch before the current
 		// one's ack lands — the pipelining win.
 		slots <- struct{}{}
+		b.mu.Lock()
+		b.inFlightSubs++
+		b.mu.Unlock()
 		subWG.Add(1)
+		// Deferred cleanup runs LIFO, so subWG.Done lands last: by the
+		// time Wait returns, every sub-goroutine has already dropped
+		// its slot and left the count, which is what makes the
+		// drain-and-exit path above safe.
 		go func(batch []proto.Record, results []chan batchResult) {
 			defer subWG.Done()
-			defer func() { <-slots }()
+			defer func() {
+				b.mu.Lock()
+				b.inFlightSubs--
+				b.mu.Unlock()
+				<-slots
+				// A freed slot is news to a parked loop.
+				b.signalWake()
+			}()
 			_ = b.publishBatchAndResolve(ctx, batch, results)
 		}(batch, results)
 	}
@@ -263,6 +333,7 @@ func (b *batcher) addNoWait(_ context.Context, r proto.Record) error {
 		b.startLingerTimerLocked()
 	}
 	b.mu.Unlock()
+	b.signalWake() // see add.
 
 	if shouldFlush {
 		b.ensureFlushLoop()
