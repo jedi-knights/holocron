@@ -227,13 +227,18 @@ type Broker struct {
 	sessionSweepDoneCh   chan struct{}
 	sessionSweepInterval time.Duration
 
-	mu          sync.Mutex
-	closed      bool
-	stopRet     context.CancelFunc
-	retDoneCh   chan struct{}
-	srv         *server.Server
-	metricsSrv  *http.Server
-	metricsAddr net.Addr
+	mu        sync.Mutex
+	closed    bool
+	stopRet   context.CancelFunc
+	retDoneCh chan struct{}
+	// sweepRetention runs one full retention/compaction pass. Set at
+	// construction whenever any sweeper setting is on, independently of
+	// whether the background ticker was started, so FlushRetention
+	// works on a broker whose interval is disabled.
+	sweepRetention func() error
+	srv            *server.Server
+	metricsSrv     *http.Server
+	metricsAddr    net.Addr
 	// adminSrv serves the read-only JSON inspection API. Separate
 	// from metricsSrv on purpose — see ListenAdmin.
 	adminSrv  *http.Server
@@ -552,10 +557,21 @@ func NewDisk(dir string, opts ...DiskOption) (*Broker, error) {
 	b.startActivityEmitter()
 
 	if cfg.retention > 0 || cfg.retentionBytes > 0 || cfg.compactionEnabled || len(cfg.accountRetentionBytes) > 0 {
-		ctx, cancel := context.WithCancel(context.Background())
-		b.stopRet = cancel
-		b.retDoneCh = make(chan struct{})
-		go b.runRetention(ctx, cfg.retention, cfg.retentionBytes, cfg.accountRetentionBytes, cfg.compactionEnabled, cfg.retentionTickInt)
+		b.sweepRetention = func() error {
+			return b.sweepOnce(cfg.retention, cfg.retentionBytes,
+				cfg.accountRetentionBytes, cfg.compactionEnabled)
+		}
+		// A non-positive interval leaves the sweeper available through
+		// FlushRetention but never fires it on its own. Tests that need
+		// to observe the before/after of a single pass use that: with a
+		// ticker running, the "before" measurement races the sweep it is
+		// supposed to precede.
+		if cfg.retentionTickInt > 0 {
+			ctx, cancel := context.WithCancel(context.Background())
+			b.stopRet = cancel
+			b.retDoneCh = make(chan struct{})
+			go b.runRetention(ctx, cfg.retentionTickInt)
+		}
 	}
 	return b, nil
 }
@@ -1080,7 +1096,7 @@ func (b *Broker) Close() error {
 	return firstErr
 }
 
-func (b *Broker) runRetention(ctx context.Context, retention time.Duration, retentionBytes int64, accountCaps map[string]int64, compactionEnabled bool, tick time.Duration) {
+func (b *Broker) runRetention(ctx context.Context, tick time.Duration) {
 	defer close(b.retDoneCh)
 	t := time.NewTicker(tick)
 	defer t.Stop()
@@ -1089,35 +1105,66 @@ func (b *Broker) runRetention(ctx context.Context, retention time.Duration, rete
 		case <-ctx.Done():
 			return
 		case <-t.C:
-			fs, ok := b.store.(*storage.FileStore)
-			if !ok {
-				return
-			}
-			if retention > 0 {
-				if err := fs.EnforceRetention(retention); err != nil {
-					if !errors.Is(err, context.Canceled) {
-						_ = fmt.Errorf("retention: %w", err)
-					}
-				}
-			}
-			if retentionBytes > 0 || len(accountCaps) > 0 {
-				capFn := b.sizeRetentionCapFn(retentionBytes, accountCaps)
-				if err := fs.EnforceSizeRetentionPerPartition(capFn); err != nil {
-					if !errors.Is(err, context.Canceled) {
-						_ = fmt.Errorf("size retention: %w", err)
-					}
-				}
-			}
-			if compactionEnabled {
-				pred := b.topicCompactedPred()
-				if err := fs.CompactPartitions(pred); err != nil {
-					if !errors.Is(err, context.Canceled) {
-						_ = fmt.Errorf("compaction: %w", err)
-					}
-				}
-			}
+			// Discarded deliberately: this is a background sweeper with
+			// no logger wired, and a failed pass is retried on the next
+			// tick. FlushRetention returns the same error so a test can
+			// assert on it.
+			_ = b.sweepRetention()
 		}
 	}
+}
+
+// FlushRetention runs one retention and compaction pass immediately,
+// bypassing the ticker, and returns the first error it hit.
+//
+// Intended for tests that need to observe a single pass. Measuring a
+// partition directory before a sweep is impossible while a ticker is
+// running — the sweep the measurement is supposed to precede may
+// already have happened — so tests pass a non-positive
+// WithRetentionInterval and drive the sweeper from here. Callers of the
+// public API should rely on the background ticker.
+//
+// Returns nil on a broker with no sweeper settings enabled.
+func (b *Broker) FlushRetention() error {
+	if b.sweepRetention == nil {
+		return nil
+	}
+	return b.sweepRetention()
+}
+
+// sweepOnce runs one full pass: age-based retention, size-based
+// retention (global and per-account), then compaction. Returns the
+// first error; a later stage still runs so one failing cap does not
+// starve compaction forever.
+func (b *Broker) sweepOnce(retention time.Duration, retentionBytes int64,
+	accountCaps map[string]int64, compactionEnabled bool) error {
+	fs, ok := b.store.(*storage.FileStore)
+	if !ok {
+		return nil
+	}
+	var firstErr error
+	// keep records the first real failure. context.Canceled is a normal
+	// shutdown signal, not a sweep failure, so it is not reported.
+	keep := func(stage string, err error) {
+		if err == nil || errors.Is(err, context.Canceled) {
+			return
+		}
+		if firstErr == nil {
+			firstErr = fmt.Errorf("%s: %w", stage, err)
+		}
+	}
+
+	if retention > 0 {
+		keep("retention", fs.EnforceRetention(retention))
+	}
+	if retentionBytes > 0 || len(accountCaps) > 0 {
+		keep("size retention", fs.EnforceSizeRetentionPerPartition(
+			b.sizeRetentionCapFn(retentionBytes, accountCaps)))
+	}
+	if compactionEnabled {
+		keep("compaction", fs.CompactPartitions(b.topicCompactedPred()))
+	}
+	return firstErr
 }
 
 // topicCompactedPred resolves whether a given partition's topic has

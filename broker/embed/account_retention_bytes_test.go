@@ -23,11 +23,15 @@ func TestEmbed_AccountRetentionBytes_PrunesPerAccountCap(t *testing.T) {
 	// Arrange: alice's per-partition bytes cap is tight; segments are
 	// small so pruning the oldest two leaves the active + maybe one.
 	dir := t.TempDir()
-	tick := 200 * time.Millisecond
 	cap := int64(512)
 
 	b, err := embed.NewDisk(dir,
-		embed.WithRetentionInterval(tick),
+		// Sweeper off; this test drives it with FlushRetention. With a
+		// ticker running, the `before` measurement below races the very
+		// sweep it is meant to precede — the sweeper would often have
+		// pruned during the produce loop, leaving `before` under the
+		// precondition and failing the test on its own setup.
+		embed.WithRetentionInterval(0),
 		embed.WithSegmentBytes(128),
 		embed.WithAccountRetentionBytes(map[string]int64{"alice": cap}),
 	)
@@ -64,8 +68,10 @@ func TestEmbed_AccountRetentionBytes_PrunesPerAccountCap(t *testing.T) {
 		t.Fatalf("test needs enough data to exceed cap; got %d bytes, want >= %d", before, 2*cap)
 	}
 
-	// Act: let retention run a few ticks.
-	time.Sleep(4 * tick)
+	// Act: exactly one retention pass.
+	if err := b.FlushRetention(); err != nil {
+		t.Fatalf("FlushRetention: %v", err)
+	}
 
 	// Assert: directory shrunk and is within a small multiple of the cap
 	// (slack for the active segment, which is unprunable).
@@ -82,10 +88,9 @@ func TestEmbed_AccountRetentionBytes_UnmatchedAccountNotPruned(t *testing.T) {
 	// Arrange: alice has a cap; bob does not. Bob's topic must not be
 	// pruned just because the sweeper is running.
 	dir := t.TempDir()
-	tick := 200 * time.Millisecond
 
 	b, err := embed.NewDisk(dir,
-		embed.WithRetentionInterval(tick),
+		embed.WithRetentionInterval(0), // driven by FlushRetention
 		embed.WithSegmentBytes(128),
 		embed.WithAccountRetentionBytes(map[string]int64{"alice": 512}),
 	)
@@ -119,8 +124,11 @@ func TestEmbed_AccountRetentionBytes_UnmatchedAccountNotPruned(t *testing.T) {
 	partDir := filepath.Join(dir, "bob.events", "0")
 	before := dirSize(t, partDir)
 
-	// Act
-	time.Sleep(4 * tick)
+	// Act — a real sweep runs, which is stronger than the sleep this
+	// replaced: that only hoped a tick had fired.
+	if err := b.FlushRetention(); err != nil {
+		t.Fatalf("FlushRetention: %v", err)
+	}
 
 	// Assert: bob's partition is untouched — alice's cap must not apply
 	// to any other account's topic.
@@ -134,12 +142,13 @@ func TestEmbed_AccountRetentionBytes_AccountCapOverridesGlobal(t *testing.T) {
 	// Arrange: a loose global cap and a tight alice-specific cap. The
 	// tighter per-account value must win on alice's topic.
 	dir := t.TempDir()
-	tick := 200 * time.Millisecond
 	globalCap := int64(1 << 20) // 1 MiB — well above produced volume
 	aliceCap := int64(512)
 
 	b, err := embed.NewDisk(dir,
-		embed.WithRetentionInterval(tick),
+		// Same self-race as PrunesPerAccountCap above; this test had it
+		// too and simply had not been caught yet.
+		embed.WithRetentionInterval(0),
 		embed.WithSegmentBytes(128),
 		embed.WithSizeRetention(globalCap),
 		embed.WithAccountRetentionBytes(map[string]int64{"alice": aliceCap}),
@@ -175,7 +184,9 @@ func TestEmbed_AccountRetentionBytes_AccountCapOverridesGlobal(t *testing.T) {
 	before := dirSize(t, partDir)
 
 	// Act
-	time.Sleep(4 * tick)
+	if err := b.FlushRetention(); err != nil {
+		t.Fatalf("FlushRetention: %v", err)
+	}
 
 	// Assert: the tight alice-cap (512) pruned, not the loose 1 MiB global.
 	after := dirSize(t, partDir)
