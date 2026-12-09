@@ -606,3 +606,76 @@ func TestFSM_AppendNotifierSkipsDedupedApplies(t *testing.T) {
 		t.Fatalf("deduped apply fired notifier: got %d calls", len(got))
 	}
 }
+
+// TestCluster_AppendBatch_AppliesAllRecordsInOrder proves one Raft
+// log entry carrying N records lands on every node with the records
+// in the submitted order. The point of CmdAppendBatch (#233) is to
+// amortize the Raft propose/commit cost across the whole batch; this
+// test proves the FSM-apply shape is equivalent to N sequential
+// CmdAppend entries.
+func TestCluster_AppendBatch_AppliesAllRecordsInOrder(t *testing.T) {
+	nodes := startCluster(t, 3)
+	for _, n := range nodes {
+		if err := n.cluster.WaitForLeader(5 * time.Second); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ldr := leader(t, nodes, 5*time.Second)
+
+	if _, err := ldr.cluster.Apply(context.Background(), EncodeCreateTopic(CreateTopicCommand{
+		Name:           "events",
+		PartitionCount: 1,
+	})); err != nil {
+		t.Fatal(err)
+	}
+
+	const n = 10
+	records := make([]proto.Record, n)
+	for i := range records {
+		records[i] = proto.Record{
+			Key:   []byte{byte(i)},
+			Value: []byte(fmt.Sprintf("rec-%d", i)),
+		}
+	}
+	if _, err := ldr.cluster.Apply(context.Background(), EncodeAppendBatch(AppendBatchCommand{
+		Topic:      "events",
+		Partition:  0,
+		BaseOffset: OffsetUnstamped,
+		Records:    records,
+	})); err != nil {
+		t.Fatal(err)
+	}
+
+	// Every node's local store now holds all N records in order.
+	pref := proto.PartitionRef{Topic: "events", Index: 0}
+	deadline := time.Now().Add(5 * time.Second)
+	for _, nd := range nodes {
+		var hw int64
+		for time.Now().Before(deadline) {
+			hw, _ = nd.store.HighWater(context.Background(), pref)
+			if hw == n {
+				break
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		if hw != n {
+			t.Errorf("node %s high water = %d, want %d", nd.id, hw, n)
+			continue
+		}
+		recs, err := nd.store.Read(context.Background(), pref, 0, n)
+		if err != nil {
+			t.Fatalf("node %s Read: %v", nd.id, err)
+		}
+		if len(recs) != n {
+			t.Fatalf("node %s Read returned %d records, want %d", nd.id, len(recs), n)
+		}
+		for i, got := range recs {
+			if got.Offset != int64(i) {
+				t.Errorf("node %s rec[%d].Offset = %d, want %d", nd.id, i, got.Offset, i)
+			}
+			if !bytes.Equal(got.Value, records[i].Value) {
+				t.Errorf("node %s rec[%d].Value = %q, want %q", nd.id, i, got.Value, records[i].Value)
+			}
+		}
+	}
+}

@@ -46,6 +46,13 @@ const (
 	// settings. Partition count is immutable; only the soft knobs
 	// are touched.
 	CmdUpdateTopicConfig CommandKind = 4
+	// CmdAppendBatch records N produces in one Raft log entry:
+	// append each record in `Records` to (Topic, Partition) in order.
+	// The point of this variant is to amortize the Raft apply cost
+	// across the whole batch — one Raft propose/commit per
+	// PublishBatch RPC instead of N. See the single-vs-cluster bench
+	// (docs/bench/vs-cluster.md) for the gap this closes.
+	CmdAppendBatch CommandKind = 5
 )
 
 // AppendCommand is the FSM payload for an append.
@@ -67,6 +74,23 @@ type AppendCommand struct {
 	Partition int32
 	Offset    int64
 	Record    proto.Record
+}
+
+// AppendBatchCommand is the FSM payload for N appends in one Raft
+// log entry. Followers' FSMs iterate Records and call store.Append
+// per record under the per-partition lock, assigning sequential
+// offsets starting at BaseOffset.
+//
+// BaseOffset carries the same OffsetUnstamped sentinel meaning as
+// AppendCommand.Offset — until the leader-side stamping of Stage 9
+// milestone 3 lands, every batch is unstamped and the FSM's dedup
+// guard is inert (store.Append assigns the offsets locally on every
+// node).
+type AppendBatchCommand struct {
+	Topic      string
+	Partition  int32
+	BaseOffset int64
+	Records    []proto.Record
 }
 
 // CreateTopicCommand is the FSM payload for a topic creation.
@@ -98,6 +122,50 @@ func EncodeAppend(c AppendCommand) []byte {
 	// stable. Followers decode via DecodeProduceRequest.
 	buf = append(buf, rec...)
 	return buf
+}
+
+// EncodeAppendBatch serializes an AppendBatchCommand. Layout:
+//
+//	[1]  kind = CmdAppendBatch
+//	[8]  base offset (int64 BE)
+//	[proto.ProduceBatchRequest.Encode() with Codec=CodecNone]
+//
+// Reuses proto's batch encoding for the records tail so there's one
+// serialization format to maintain. Codec is forced to CodecNone —
+// compression on the wire is a client-facing cost; followers decode
+// the Raft log on every node and compression would move CPU from
+// one node to all of them.
+func EncodeAppendBatch(c AppendBatchCommand) []byte {
+	buf := []byte{byte(CmdAppendBatch)}
+	buf = binary.BigEndian.AppendUint64(buf, uint64(c.BaseOffset))
+	batch := proto.ProduceBatchRequest{
+		Topic:     c.Topic,
+		Partition: c.Partition,
+		Codec:     proto.CodecNone,
+		Records:   c.Records,
+	}.Encode()
+	buf = append(buf, batch...)
+	return buf
+}
+
+// DecodeAppendBatch parses an AppendBatchCommand body (kind byte
+// already consumed).
+func DecodeAppendBatch(body []byte) (AppendBatchCommand, error) {
+	if len(body) < 8 {
+		return AppendBatchCommand{}, errors.New("cluster: short append-batch command")
+	}
+	baseOffset := int64(binary.BigEndian.Uint64(body[:8]))
+	body = body[8:]
+	batch, err := proto.DecodeProduceBatchRequest(body)
+	if err != nil {
+		return AppendBatchCommand{}, fmt.Errorf("cluster: append-batch records: %w", err)
+	}
+	return AppendBatchCommand{
+		Topic:      batch.Topic,
+		Partition:  batch.Partition,
+		BaseOffset: baseOffset,
+		Records:    batch.Records,
+	}, nil
 }
 
 // EncodeCreateTopic serializes a CreateTopicCommand.

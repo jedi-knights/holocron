@@ -41,6 +41,60 @@ func TestBroker_PublishAssignsOffsets(t *testing.T) {
 	}
 }
 
+// TestBroker_PublishBatchNonCluster_MatchesSequentialPublish proves
+// PublishBatch on a non-cluster broker lands the same offsets as the
+// equivalent sequential Publish loop. #233 introduces PublishBatch
+// to amortize cluster-mode Raft apply cost; the non-cluster path
+// must preserve the historical loop-over-Publish behavior (including
+// per-record dedup, subscriber fan-out, and offset assignment) so
+// handleProduceBatch can route through PublishBatch unconditionally.
+func TestBroker_PublishBatchNonCluster_MatchesSequentialPublish(t *testing.T) {
+	b, p := newTestBroker(t, "t", 1)
+	ctx := context.Background()
+	records := []proto.Record{
+		{Value: []byte("a")},
+		{Value: []byte("b")},
+		{Value: []byte("c")},
+	}
+	base, err := b.PublishBatch(ctx, p, records)
+	if err != nil {
+		t.Fatalf("PublishBatch: %v", err)
+	}
+	if base != 0 {
+		t.Errorf("baseOffset: got %d, want 0", base)
+	}
+	got, err := b.Read(ctx, p, 0, len(records))
+	if err != nil {
+		t.Fatalf("Read: %v", err)
+	}
+	if len(got) != len(records) {
+		t.Fatalf("read %d records, want %d", len(got), len(records))
+	}
+	for i, r := range got {
+		if r.Offset != int64(i) {
+			t.Errorf("records[%d].Offset: got %d, want %d", i, r.Offset, i)
+		}
+		if string(r.Value) != string(records[i].Value) {
+			t.Errorf("records[%d].Value: got %q, want %q", i, r.Value, records[i].Value)
+		}
+	}
+}
+
+// TestBroker_PublishBatchNonCluster_EmptyNoop proves an empty batch
+// is a no-op — handleProduceBatch guards against this at the server
+// boundary today, but the broker-level contract should match so a
+// future caller that submits an empty batch directly doesn't trip.
+func TestBroker_PublishBatchNonCluster_EmptyNoop(t *testing.T) {
+	b, p := newTestBroker(t, "t", 1)
+	off, err := b.PublishBatch(context.Background(), p, nil)
+	if err != nil {
+		t.Fatalf("PublishBatch(nil): %v", err)
+	}
+	if off != 0 {
+		t.Errorf("empty-batch offset: got %d, want 0", off)
+	}
+}
+
 // TestBroker_DedupEvictsStaleProducerEntries proves the per-broker
 // dedup table prunes entries for producers that have been silent
 // longer than the configured TTL. Without eviction the map would
