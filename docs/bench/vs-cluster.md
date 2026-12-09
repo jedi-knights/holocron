@@ -69,12 +69,17 @@ those pages:
 
 Record sizes: 100 B, 1 KiB, 10 KiB, 100 KiB.
 
-## Snapshot (2026-12-08, Apple M2 Ultra, darwin/arm64, native)
+## Pre-fix snapshot (2026-12-08, Apple M2 Ultra, darwin/arm64, native)
 
 Raw bench output: [`reports/2026-12-08T11-36-57Z-single-vs-cluster/`](reports/).
 Cluster leader was `n1` (bootstrap); bench dialed `n2`, so every
 publish traverses n2 → n1 → quorum (n1 + one of {n2,n3}) → n1 ack →
 n2 → client.
+
+**These are the numbers that motivated #233 and #236.** The post-fix
+snapshot further down shows the resolved shape after both fixes
+landed; everything in this section is preserved as the historical
+record of the broken state the engineering change was reacting to.
 
 ### Synchronous single-record publish (per-message ack)
 
@@ -147,7 +152,95 @@ failed on `CreateTopic`. Numbers not available means not available
 |         | p99.9 |   7.94 ms | — |
 |         | max   |  36.29 ms | — |
 
+## Post-fix snapshot (2026-12-08, same box, #233 + #236 stacked)
+
+Same bench subset, same hardware, both fixes applied (local merge of
+[PR #239](https://github.com/jedi-knights/holocron/pull/239) +
+[PR #242](https://github.com/jedi-knights/holocron/pull/242)). 100 KiB
+percentile size was skipped this run — the laptop's temp disk filled
+up at ~97%; the other three sizes are the critical ones (10 KiB was
+the leadership-loss failure point pre-fix) and they cover the shape.
+
+### Synchronous single-record publish (per-message ack)
+
+| Record size | Single-node | 3-node Raft cluster | **Cluster slower by** |
+|---|---:|---:|---:|
+| 100 B   |  33.2 µs |  278.7 µs | **8.4×** |
+| 1 KiB   |  35.8 µs |  291.7 µs | **8.1×** |
+| 10 KiB  |  49.8 µs |  382.9 µs | **7.7×** |
+| 100 KiB | 114.6 µs |   1.07 ms | **9.4×** |
+
+Pre-fix: 191-773×. Post-fix: 7.7-9.4×. The ratio floor is now set by
+the Raft commit + loopback RTT + follower apply, with no per-apply
+fsync — essentially the honest "what does durability-with-quorum
+cost at the protocol level" number.
+
+### Pipelined batched publish (`PublishBatch`, 100 records / RPC)
+
+| Record size | Single-node | 3-node cluster | **Throughput ratio** |
+|---|---:|---:|---:|
+| 100 B   |  93.6 µs |  454.8 µs | **4.9×** |
+| 1 KiB   | 281.7 µs |   1.20 ms | **4.3×** |
+| 10 KiB  |   1.83 ms |   7.79 ms | **4.3×** |
+| 100 KiB |  17.58 ms | 182.6 ms  | **10.4×** |
+
+Pre-fix: 215-24,000×. Post-fix: 4.3-10.4×. The 100 KiB row is now
+disk-bandwidth-bound on both sides (10 MB/batch at ~55-60 MB/s
+loopback-through-stdlib `os.File`) rather than Raft-overhead-bound.
+
+### SDK linger-and-batch (5 ms linger, 5 in-flight)
+
+| Record size | Single-node | 3-node cluster | **Throughput ratio** |
+|---|---:|---:|---:|
+| 100 B   |   1.16 µs |   3.75 µs | **3.2×** |
+| 1 KiB   |   6.70 µs |  36.0 µs | **5.4×** |
+| 10 KiB  |  54.0 µs | 364.0 µs | **6.7×** |
+| 100 KiB | 255.3 µs |   2.58 ms | **10.1×** |
+
+Pre-fix: 141-21,432×. Post-fix: 3.2-10.1×. 100 B linger at 3.75 µs
+means a single SDK producer on a single connection against a 3-node
+Raft cluster can land ~270 K small records per second — the regime
+where measured comparison against NATS JetStream R=3 and Redpanda
+RF=3 becomes a fair fight.
+
+### Percentile latency
+
+`TestLatency_Produce_Network` — same 10 K-sample ping-pong harness.
+**No `leadership lost while committing log` events** across the
+full run (grep for `stepping down` / `leadership lost` in the log:
+zero occurrences); #236's hardened timeouts + async fsync and
+#233's batched apply compose cleanly.
+
+| Size | Metric | Single-node | 3-node Raft cluster |
+|---|---|---:|---:|
+| 100 B   | p50   |  39.42 µs | 241.29 µs |
+|         | p95   |  67.71 µs | 358.33 µs |
+|         | p99   |  92.62 µs |   3.76 ms |
+|         | p99.9 | 186.12 µs |  14.06 ms |
+|         | max   | 375.17 µs |  81.52 ms |
+| 1 KiB   | p50   |  46.46 µs | 256.96 µs |
+|         | p95   |  94.29 µs | 451.67 µs |
+|         | p99   | 158.25 µs |   2.21 ms |
+|         | p99.9 | 310.21 µs |   4.41 ms |
+|         | max   | 106.85 ms |   9.90 ms |
+| 10 KiB  | p50   | 107.17 µs | 632.83 µs |
+|         | p95   | 242.67 µs |   1.83 ms |
+|         | p99   | 322.33 µs |   5.79 ms |
+|         | p99.9 |   3.10 ms |  14.49 ms |
+|         | max   |   4.82 ms |  52.76 ms |
+| 100 KiB |  —    |  skipped — disk pressure this run |  — |
+
+Pre-fix 10 KiB cluster percentile was **not available** (the test
+failed mid-run with leadership loss). Post-fix p50 is 632 µs, p99.9
+is 14.49 ms. This is the single sharpest acceptance signal.
+
 ## Interpretation
+
+> **The interpretation below is historical** — it describes what the
+> pre-fix snapshot found and why. The post-fix snapshot above is the
+> resolved state after #233 and #236. Everything in this section is
+> preserved because the engineering decisions downstream (and the
+> review conversations in the PRs) referenced it.
 
 **Cluster mode looks like per-record Raft apply, not per-batch.**
 The sync publish steady-state (~23 ms/record) is the single clearest
@@ -221,109 +314,81 @@ Tracked in [#233](https://github.com/jedi-knights/holocron/issues/233)
 
 ## What this means
 
-For durability-with-quorum on today's Holocron implementation, the
-headline number is **not** the Raft commit cost itself (~23 ms on
-this hardware is in the normal range for a 3-node loopback cluster
-on consumer SSD). The headline is that **batching does not amortize
-that cost** — a producer sending 10 K records at 100 B through the
-ergonomic SDK path pays 10 K × 23 ms = 3.8 minutes against the
-cluster vs 10 K × 1.05 µs = 10.5 ms against single-node.
+The pre-fix snapshot answered "how much does durability-with-quorum
+cost on Holocron today?" with two numbers: ~23 ms per record and
+"leadership falls over under 9 minutes of sustained apply." The
+post-fix snapshot answers the same question with **~250-650 µs per
+record and zero leadership-loss events across the full run.**
 
-That gap is a concrete engineering target: a `PublishBatch` or
-linger-driven batch should land as **one** Raft log entry (containing
-N records) rather than N entries. Fixing it would bring the
-cluster-mode numbers from "24,000× overhead at 100 B batched" to the
-"~200-500× sync overhead" that the single-record row already shows —
-which is the regime a Jepsen-grade comparison against NATS JetStream
-R=3 or Redpanda RF=3 can fairly be fought in.
-
-The leadership-loss observation reinforces the same conclusion
-from a stability angle: without batched apply, per-record Raft
-contention eventually squeezes the heartbeat path and the cluster
-loses its leader under sustained load. Both findings point at the
-same fix.
+That is the regime where a measured cross-system R=3 comparison
+against NATS JetStream (with `Replicas: 3`) and Redpanda (RF=3)
+becomes a fair fight. The remaining 7-10× cluster-vs-single-node
+overhead is honest Raft commit + loopback RTT + follower apply
+cost — the price of durability-with-quorum — not implementation
+accident.
 
 **Caveats, loudly**:
 
 1. **One hardware target** (Apple M2 Ultra, macOS 25.6, APFS).
    Fsync latency and loopback RTT both differ on Linux bare metal;
-   absolute numbers will change (both sides narrow toward µs
-   territory on NVMe + direct loopback).
-2. **Default `hashicorp/raft` config** — no tuning of
-   `CommitTimeout`, `MaxAppendEntries`, `BatchApplyCh`, or the
-   `raft-boltdb` fsync policy. A production profile would turn
-   these knobs.
-3. **Single producer, single connection, single partition.** All
+   absolute numbers will narrow toward µs territory on NVMe +
+   direct loopback. Ratio shape should hold.
+2. **Single producer, single connection, single partition.** All
    throughput measured runs through one Raft group (one partition).
    Multi-partition cluster throughput — where each partition would
    be its own Raft group and could parallelize independently — is
-   not in this snapshot.
-4. **n2 (follower-dialed) vs leader-pinned.** The bench dials n2;
+   a separate follow-up.
+3. **n2 (follower-dialed) vs leader-pinned.** The bench dials n2;
    n1 won election. Every publish adds one intra-process forward.
    The cost of that forward is small compared to the Raft commit,
    but a leader-pinned run would still be marginally faster.
-5. **Cold data dirs, warm leader.** The script waits 5 s after
+4. **Cold data dirs, warm leader.** The script waits 5 s after
    cluster start for election. First-publish cold-start cost is
    not measured here.
-
-## What this means
-
-For the question *"how much does durability-with-quorum cost on
-Holocron's current implementation?"*, these numbers are the first
-data point. They set a per-record ceiling for 3-node deployments
-on this hardware class, and they frame the gap we'd need to close
-if a future Jepsen-grade comparison against NATS JetStream R=3 or
-Redpanda R=3 is to be a fair fight.
-
-**Caveats, loudly**:
-
-1. **One hardware target** (Apple M2 Ultra) and one containerization
-   layer (macOS Docker Desktop's Linux VM). A dedicated Linux bench
-   target narrows the absolute numbers; see `vs-nats.md` follow-ups.
-2. **Single producer, single connection.** Multi-producer and
-   multi-partition scaling are not in this snapshot. Partition
-   count = 1 per topic, so all throughput is on one Raft group.
-3. **No leader pinning.** The bench dials `:9092` (n2); whichever
-   node is leader after bootstrap is where publishes end up executing.
-   If n2 happens to be the leader, there's no forward hop; if n2 is a
-   follower, each publish adds one intra-container forward. This is a
-   realistic deployment shape but means results carry some "which
-   node answered first" variance.
-4. **Freshly-elected leader, warm cache.** The script waits 10s after
-   cluster bring-up for leader election to settle before the first
-   publish. Cold-start publish latency is not measured here.
+5. **Post-fix fsync policy trades 100 ms of acked-but-unflushed
+   log entries for per-apply throughput** (#236's default — Raft
+   recovers them from quorum peers on clean crash). Strict-durability
+   single-node deployments should set `LogStoreFsyncInterval: -1`
+   to restore hashicorp's per-append fsync and pay the ~5× cost.
 
 ## Follow-ups
 
-Directly actionable from this snapshot:
+### Landed
 
-1. **Batched Raft apply** ([#233](https://github.com/jedi-knights/holocron/issues/233)) —
-   add an `AppendBatchCommand` variant and wire `handleProduceBatch`
-   and `publishClustered` to apply N records in one Raft log entry.
-   Expected to flip the batched-row ratios from 24,000× / 6,830× /
-   1,278× / 215× toward the single-record row's 773× / 667× / 467× /
-   191× (and better, since the bytes-per-entry amortization kicks in
-   too).
-2. **Raft tuning for sustained-load stability** ([#236](https://github.com/jedi-knights/holocron/issues/236)) —
-   raise `HeartbeatTimeout` and `ElectionTimeout` to 2-3 s from the
-   1 s default, and move `raft-boltdb` fsync off the hot Apply path.
-   The 10 KiB percentile size that failed with "leadership lost" is
-   the direct symptom this addresses.
+1. **Batched Raft apply** —
+   [#233](https://github.com/jedi-knights/holocron/issues/233),
+   PR [#239](https://github.com/jedi-knights/holocron/pull/239).
+   `AppendBatchCommand` carries N records in one Raft log entry.
+   Batched-row ratios collapsed from 24,000× / 6,830× / 1,278× /
+   215× to 4.9× / 4.3× / 4.3× / 10.4×.
+2. **Raft tuning for sustained-load stability** —
+   [#236](https://github.com/jedi-knights/holocron/issues/236),
+   PR [#242](https://github.com/jedi-knights/holocron/pull/242).
+   HeartbeatTimeout / ElectionTimeout raised 1 s → 2 s;
+   MaxAppendEntries raised 64 → 256; `raft-boltdb` NoSync=true
+   with 100 ms periodic fsync. Zero stepping-down events across
+   the post-fix run, including the 10 KiB percentile that
+   previously failed with `leadership lost while committing log`.
+
+### Still open
+
 3. **Linux bare-metal target** — removes the macOS APFS fsync
    latency on both sides. Absolute numbers should narrow toward
    lower-µs/lower-ms territory.
 4. **Cross-system R=3 comparison** — NATS JetStream with
    `Replicas: 3` on the stream, Redpanda with RF=3, Holocron
-   `--cluster`, same scenarios, same box. This is the measurement
-   `vs-nats.md`'s follow-up list has been pointing at — and should
-   land **after** follow-ups 1 and 2 above, so the comparison
-   reflects the broker's real design rather than today's
-   per-record-apply ceiling.
+   `--cluster`, same scenarios, same box. This is now viable
+   with #233 + #236 landed; it's the measurement `vs-nats.md`'s
+   follow-up list has been pointing at.
 5. **Partition-count sweep under cluster mode** — does throughput
    scale linearly with partitions when every partition is a
    separate Raft group?
 6. **Leader-pinned vs follower-forwarded** — isolate the cost of
    the forward hop by dialing the known leader vs a known follower.
+7. **100 KiB percentile** — skipped in the post-fix run due to
+   temp-disk pressure on the laptop. Not a load concern (1 KiB and
+   10 KiB both pass) but worth filling in for completeness once a
+   canonical bench target lands.
 
 See the raw bench output under
 [`reports/<timestamp>-single-vs-cluster/`](reports/) for the run that
