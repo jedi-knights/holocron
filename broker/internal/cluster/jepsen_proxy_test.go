@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/jedi-knights/holocron/broker/internal/nettest"
 	"github.com/jedi-knights/holocron/broker/internal/storage"
 	"github.com/jedi-knights/holocron/broker/internal/topic"
 )
@@ -142,43 +143,54 @@ func (p *nodeProxy) Close() {
 // slices — nodes[i] is proxied by proxies[i].
 func startClusterWithProxies(t *testing.T, n int) ([]*node, []*nodeProxy) {
 	t.Helper()
-	raftAddrs := make([]string, n)
-	for i := range n {
-		raftAddrs[i] = freePort(t)
-	}
-	proxies := make([]*nodeProxy, n)
-	for i := range n {
-		proxies[i] = newNodeProxy(t, raftAddrs[i])
-	}
-	peers := make([]Peer, n)
-	for i := range n {
-		peers[i] = Peer{ID: fmt.Sprintf("n%d", i+1), Addr: proxies[i].addr()}
-	}
-	nodes := make([]*node, n)
-	for i := range n {
-		dir := filepath.Join(t.TempDir(), fmt.Sprintf("n%d", i+1))
-		store := storage.NewMemoryStore()
-		registry := topic.NewRegistry()
-		fsm := NewFSM(store, registry)
-		cl, err := New(Config{
-			NodeID:        peers[i].ID,
-			BindAddr:      raftAddrs[i],
-			AdvertiseAddr: proxies[i].addr(),
-			DataDir:       dir,
-			Peers:         peers,
-			Bootstrap:     i == 0,
-		}, fsm)
-		if err != nil {
-			t.Fatalf("new cluster node %s: %v", peers[i].ID, err)
+	var nodes []*node
+	var proxies []*nodeProxy
+	nettest.WithFreshPorts(t, n, func(raftAddrs []string) error {
+		proxies = make([]*nodeProxy, n)
+		for i := range n {
+			proxies[i] = newNodeProxy(t, raftAddrs[i])
 		}
-		nodes[i] = &node{
-			id:      peers[i].ID,
-			dir:     dir,
-			store:   store,
-			regsity: registry,
-			cluster: cl,
+		peers := make([]Peer, n)
+		for i := range n {
+			peers[i] = Peer{ID: fmt.Sprintf("n%d", i+1), Addr: proxies[i].addr()}
 		}
-	}
+		nodes = make([]*node, 0, n)
+		for i := range n {
+			dir := filepath.Join(t.TempDir(), fmt.Sprintf("n%d", i+1))
+			store := storage.NewMemoryStore()
+			registry := topic.NewRegistry()
+			fsm := NewFSM(store, registry)
+			cl, err := New(Config{
+				NodeID:        peers[i].ID,
+				BindAddr:      raftAddrs[i],
+				AdvertiseAddr: proxies[i].addr(),
+				DataDir:       dir,
+				Peers:         peers,
+				Bootstrap:     i == 0,
+			}, fsm)
+			if err != nil {
+				// Leave nothing running: this may be retried. The
+				// proxies go too — they front the addresses we are
+				// about to stop using.
+				for _, built := range nodes {
+					_ = built.cluster.Close()
+				}
+				for _, p := range proxies {
+					p.Close()
+				}
+				nodes, proxies = nil, nil
+				return err
+			}
+			nodes = append(nodes, &node{
+				id:      peers[i].ID,
+				dir:     dir,
+				store:   store,
+				regsity: registry,
+				cluster: cl,
+			})
+		}
+		return nil
+	})
 	t.Cleanup(func() {
 		for _, n := range nodes {
 			_ = n.cluster.Close()

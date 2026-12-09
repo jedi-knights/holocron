@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jedi-knights/holocron/broker/internal/nettest"
 	"github.com/jedi-knights/holocron/broker/internal/storage"
 	"github.com/jedi-knights/holocron/broker/internal/topic"
 )
@@ -39,46 +40,51 @@ type diskNode struct {
 func startDiskCluster(t *testing.T, n int) []*diskNode {
 	t.Helper()
 	root := t.TempDir()
-	addrs := make([]string, n)
-	for i := range n {
-		addrs[i] = freePort(t)
-	}
-	peers := make([]Peer, n)
-	for i := range n {
-		peers[i] = Peer{ID: fmt.Sprintf("n%d", i+1), Addr: addrs[i]}
-	}
-	nodes := make([]*diskNode, n)
-	for i := range n {
-		dir := filepath.Join(root, peers[i].ID)
-		storeDir := filepath.Join(dir, "storage")
-		store, err := storage.NewFileStore(storeDir)
-		if err != nil {
-			t.Fatalf("new file store %s: %v", peers[i].ID, err)
+	var nodes []*diskNode
+	nettest.WithFreshPorts(t, n, func(addrs []string) error {
+		peers := make([]Peer, n)
+		for i := range n {
+			peers[i] = Peer{ID: fmt.Sprintf("n%d", i+1), Addr: addrs[i]}
 		}
-		registry := topic.NewRegistry()
-		fsm := NewFSM(store, registry)
-		cl, err := New(Config{
-			NodeID:    peers[i].ID,
-			BindAddr:  addrs[i],
-			DataDir:   dir,
-			Peers:     peers,
-			Bootstrap: i == 0,
-		}, fsm)
-		if err != nil {
-			t.Fatalf("new cluster node %s: %v", peers[i].ID, err)
+		nodes = make([]*diskNode, 0, n)
+		for i := range n {
+			dir := filepath.Join(root, peers[i].ID)
+			storeDir := filepath.Join(dir, "storage")
+			store, err := storage.NewFileStore(storeDir)
+			if err != nil {
+				t.Fatalf("new file store %s: %v", peers[i].ID, err)
+			}
+			registry := topic.NewRegistry()
+			fsm := NewFSM(store, registry)
+			cl, err := New(Config{
+				NodeID:    peers[i].ID,
+				BindAddr:  addrs[i],
+				DataDir:   dir,
+				Peers:     peers,
+				Bootstrap: i == 0,
+			}, fsm)
+			if err != nil {
+				// Leave nothing running: this may be retried.
+				for _, built := range nodes {
+					_ = built.cluster.Close()
+				}
+				nodes = nil
+				return err
+			}
+			nodes = append(nodes, &diskNode{
+				id:       peers[i].ID,
+				addr:     addrs[i],
+				dir:      dir,
+				storeDir: storeDir,
+				peers:    peers,
+				fsm:      fsm,
+				store:    store,
+				registry: registry,
+				cluster:  cl,
+			})
 		}
-		nodes[i] = &diskNode{
-			id:       peers[i].ID,
-			addr:     addrs[i],
-			dir:      dir,
-			storeDir: storeDir,
-			peers:    peers,
-			fsm:      fsm,
-			store:    store,
-			registry: registry,
-			cluster:  cl,
-		}
-	}
+		return nil
+	})
 	t.Cleanup(func() {
 		for _, n := range nodes {
 			if n.cluster != nil {

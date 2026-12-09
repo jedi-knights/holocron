@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/jedi-knights/holocron/broker/internal/metrics"
+	"github.com/jedi-knights/holocron/broker/internal/nettest"
 	"github.com/jedi-knights/holocron/broker/internal/storage"
 	"github.com/jedi-knights/holocron/broker/internal/topic"
 	"github.com/jedi-knights/holocron/proto"
@@ -27,50 +28,57 @@ import (
 func startClusterWithStores(t *testing.T, stores []*faultStore) ([]*node, []*metrics.Registry) {
 	t.Helper()
 	n := len(stores)
-	addrs := make([]string, n)
-	for i := range n {
-		addrs[i] = freePort(t)
-	}
-	peers := make([]Peer, n)
-	for i := range n {
-		peers[i] = Peer{ID: fmt.Sprintf("n%d", i+1), Addr: addrs[i]}
-	}
 	nodes := make([]*node, n)
 	regs := make([]*metrics.Registry, n)
-	for i := range n {
-		dir := filepath.Join(t.TempDir(), peers[i].ID)
-		registry := topic.NewRegistry()
-		fsm := NewFSM(stores[i], registry)
-		regs[i] = metrics.New()
-		fsm.SetMetrics(regs[i])
-		cl, err := New(Config{
-			NodeID:    peers[i].ID,
-			BindAddr:  addrs[i],
-			DataDir:   dir,
-			Peers:     peers,
-			Bootstrap: i == 0,
-		}, fsm)
-		if err != nil {
-			t.Fatalf("new cluster node %s: %v", peers[i].ID, err)
+	nettest.WithFreshPorts(t, n, func(addrs []string) error {
+		peers := make([]Peer, n)
+		for i := range n {
+			peers[i] = Peer{ID: fmt.Sprintf("n%d", i+1), Addr: addrs[i]}
 		}
-		// node.store is typed as *storage.MemoryStore for the existing
-		// test helpers (verifyContiguousKeys reads from it directly).
-		// The faultStore wraps a MemoryStore inside, so expose the
-		// inner handle on node.store — reads bypass the fault gate
-		// (which only blocks writes) and go straight to the backing
-		// memory so test assertions are deterministic.
-		inner, ok := stores[i].inner.(*storage.MemoryStore)
-		if !ok {
-			t.Fatalf("startClusterWithStores: fault wrapper %d does not wrap a *storage.MemoryStore", i)
+		clear(nodes)
+		for i := range n {
+			dir := filepath.Join(t.TempDir(), peers[i].ID)
+			registry := topic.NewRegistry()
+			fsm := NewFSM(stores[i], registry)
+			regs[i] = metrics.New()
+			fsm.SetMetrics(regs[i])
+			cl, err := New(Config{
+				NodeID:    peers[i].ID,
+				BindAddr:  addrs[i],
+				DataDir:   dir,
+				Peers:     peers,
+				Bootstrap: i == 0,
+			}, fsm)
+			if err != nil {
+				// Leave nothing running: this may be retried.
+				for _, built := range nodes {
+					if built != nil {
+						_ = built.cluster.Close()
+					}
+				}
+				clear(nodes)
+				return err
+			}
+			// node.store is typed as *storage.MemoryStore for the existing
+			// test helpers (verifyContiguousKeys reads from it directly).
+			// The faultStore wraps a MemoryStore inside, so expose the
+			// inner handle on node.store — reads bypass the fault gate
+			// (which only blocks writes) and go straight to the backing
+			// memory so test assertions are deterministic.
+			inner, ok := stores[i].inner.(*storage.MemoryStore)
+			if !ok {
+				t.Fatalf("startClusterWithStores: fault wrapper %d does not wrap a *storage.MemoryStore", i)
+			}
+			nodes[i] = &node{
+				id:      peers[i].ID,
+				dir:     dir,
+				store:   inner,
+				regsity: registry,
+				cluster: cl,
+			}
 		}
-		nodes[i] = &node{
-			id:      peers[i].ID,
-			dir:     dir,
-			store:   inner,
-			regsity: registry,
-			cluster: cl,
-		}
-	}
+		return nil
+	})
 	t.Cleanup(func() {
 		for _, n := range nodes {
 			_ = n.cluster.Close()
