@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -26,6 +27,24 @@ func brokers() []string {
 		return strings.Split(v, ",")
 	}
 	return []string{"127.0.0.1:9092"}
+}
+
+// redpandaReplicationFactor returns the topic replication factor.
+// Default 1 matches the single-container start script; the
+// cross-system R=3 orchestration sets REDPANDA_BENCH_REPLICATION_FACTOR=3
+// against the 3-node docker-compose profile. Invalid values fail
+// loudly rather than silently defaulting.
+func redpandaReplicationFactor(tb testing.TB) int16 {
+	tb.Helper()
+	v := os.Getenv("REDPANDA_BENCH_REPLICATION_FACTOR")
+	if v == "" {
+		return 1
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n < 1 || n > 32767 {
+		tb.Fatalf("REDPANDA_BENCH_REPLICATION_FACTOR=%q: must be a positive int16", v)
+	}
+	return int16(n)
 }
 
 // connectClient builds a Kafka client producing to a single-partition
@@ -55,7 +74,7 @@ func connectClient(tb testing.TB) *kgo.Client {
 	topic := kmsg.NewCreateTopicsRequestTopic()
 	topic.Topic = "bench"
 	topic.NumPartitions = 1
-	topic.ReplicationFactor = 1
+	topic.ReplicationFactor = redpandaReplicationFactor(tb)
 	req.Topics = append(req.Topics, topic)
 	resp, err := req.RequestWith(context.Background(), cl)
 	if err != nil {
@@ -95,7 +114,7 @@ func connectClientBatched(b *testing.B) *kgo.Client {
 	topic := kmsg.NewCreateTopicsRequestTopic()
 	topic.Topic = "bench"
 	topic.NumPartitions = 1
-	topic.ReplicationFactor = 1
+	topic.ReplicationFactor = redpandaReplicationFactor(b)
 	req.Topics = append(req.Topics, topic)
 	resp, err := req.RequestWith(context.Background(), cl)
 	if err != nil {

@@ -1,0 +1,136 @@
+# Cross-system R=3 bench profiles.
+#
+# Two opt-in profiles — `nats-r3` and `redpanda-r3` — each start a
+# 3-node cluster suitable for the comparative bench under
+# ./scripts/bench-cross-system-r3.sh.
+#
+# Profiles are separate so the orchestration script can bring one
+# system up at a time (the laptop can't host 9 broker containers
+# at once without resource contention dominating the measurement).
+#
+# Holocron's cluster side is NOT in this file — it runs as native
+# ./bin/holocrond processes via scripts/bench-cross-system-r3.sh.
+#
+# Usage:
+#   docker compose -f docker-compose.bench-r3.yml --profile nats-r3 up -d
+#   docker compose -f docker-compose.bench-r3.yml --profile nats-r3 down -v
+#   docker compose -f docker-compose.bench-r3.yml --profile redpanda-r3 up -d
+#   docker compose -f docker-compose.bench-r3.yml --profile redpanda-r3 down -v
+
+networks:
+  bench-nats:
+    driver: bridge
+  bench-redpanda:
+    driver: bridge
+
+services:
+  # ----- NATS JetStream R=3 (--profile nats-r3) -----
+  # Each node is nats:2.10 with -js and -cluster routing. Only nats-1
+  # publishes port 4222 to the host; bench clients dial that node and
+  # JetStream forwards writes to whichever node owns the stream
+  # leader after election.
+  nats-1:
+    profiles: ["nats-r3"]
+    image: nats:2.10
+    container_name: bench-nats-1
+    networks: [bench-nats]
+    ports:
+      - "4222:4222"
+    command:
+      - "-js"
+      - "--server_name=nats-1"
+      - "--cluster_name=bench"
+      - "--cluster=nats://0.0.0.0:6222"
+      - "--routes=nats://nats-1:6222,nats://nats-2:6222,nats://nats-3:6222"
+
+  nats-2:
+    profiles: ["nats-r3"]
+    image: nats:2.10
+    container_name: bench-nats-2
+    networks: [bench-nats]
+    depends_on: [nats-1]
+    command:
+      - "-js"
+      - "--server_name=nats-2"
+      - "--cluster_name=bench"
+      - "--cluster=nats://0.0.0.0:6222"
+      - "--routes=nats://nats-1:6222,nats://nats-2:6222,nats://nats-3:6222"
+
+  nats-3:
+    profiles: ["nats-r3"]
+    image: nats:2.10
+    container_name: bench-nats-3
+    networks: [bench-nats]
+    depends_on: [nats-1]
+    command:
+      - "-js"
+      - "--server_name=nats-3"
+      - "--cluster_name=bench"
+      - "--cluster=nats://0.0.0.0:6222"
+      - "--routes=nats://nats-1:6222,nats://nats-2:6222,nats://nats-3:6222"
+
+  # ----- Redpanda RF=3 (--profile redpanda-r3) -----
+  # All three nodes use `--mode dev-container` so memory and CPU
+  # pinning stay off (the default is strict — not what we want for
+  # three containers sharing a laptop). rp-1 publishes kafka port
+  # 9092 to the host; rp-2 and rp-3 stay on the internal network.
+  rp-1:
+    profiles: ["redpanda-r3"]
+    image: docker.redpanda.com/redpandadata/redpanda:v24.2.1
+    container_name: bench-rp-1
+    networks: [bench-redpanda]
+    ports:
+      - "9092:9092"
+    command:
+      - "redpanda"
+      - "start"
+      - "--mode=dev-container"
+      - "--smp=1"
+      - "--memory=1G"
+      - "--overprovisioned"
+      - "--node-id=1"
+      - "--seeds=rp-1:33145,rp-2:33145,rp-3:33145"
+      - "--rpc-addr=0.0.0.0:33145"
+      - "--advertise-rpc-addr=rp-1:33145"
+      - "--kafka-addr=PLAINTEXT://0.0.0.0:9092"
+      - "--advertise-kafka-addr=PLAINTEXT://127.0.0.1:9092"
+
+  rp-2:
+    profiles: ["redpanda-r3"]
+    image: docker.redpanda.com/redpandadata/redpanda:v24.2.1
+    container_name: bench-rp-2
+    networks: [bench-redpanda]
+    depends_on: [rp-1]
+    command:
+      - "redpanda"
+      - "start"
+      - "--mode=dev-container"
+      - "--smp=1"
+      - "--memory=1G"
+      - "--overprovisioned"
+      - "--node-id=2"
+      - "--seeds=rp-1:33145,rp-2:33145,rp-3:33145"
+      - "--rpc-addr=0.0.0.0:33145"
+      - "--advertise-rpc-addr=rp-2:33145"
+      - "--kafka-addr=PLAINTEXT://0.0.0.0:9092"
+      - "--advertise-kafka-addr=PLAINTEXT://rp-2:9092"
+
+  rp-3:
+    profiles: ["redpanda-r3"]
+    image: docker.redpanda.com/redpandadata/redpanda:v24.2.1
+    container_name: bench-rp-3
+    networks: [bench-redpanda]
+    depends_on: [rp-1]
+    command:
+      - "redpanda"
+      - "start"
+      - "--mode=dev-container"
+      - "--smp=1"
+      - "--memory=1G"
+      - "--overprovisioned"
+      - "--node-id=3"
+      - "--seeds=rp-1:33145,rp-2:33145,rp-3:33145"
+      - "--rpc-addr=0.0.0.0:33145"
+      - "--advertise-rpc-addr=rp-3:33145"
+      - "--kafka-addr=PLAINTEXT://0.0.0.0:9092"
+      - "--advertise-kafka-addr=PLAINTEXT://rp-3:9092"
