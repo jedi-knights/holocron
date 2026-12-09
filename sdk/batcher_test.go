@@ -969,24 +969,12 @@ func TestProducer_Linger_PipelineResumesAfterQueueDrains(t *testing.T) {
 		_ = p.Close()
 	})
 
-	poll := func(want int32, what string) {
-		t.Helper()
-		deadline := time.Now().Add(5 * time.Second)
-		for time.Now().Before(deadline) {
-			if gated.inflight.Load() == want {
-				return
-			}
-			time.Sleep(time.Millisecond)
-		}
-		t.Fatalf("%s: got %d, want %d", what, gated.inflight.Load(), want)
-	}
-
 	// Act: one record, then wait for the loop to have taken it and
 	// genuinely run out of queued work while that batch is parked.
 	if err := p.SendNoWait(context.Background(), "t", proto.Record{Value: []byte{0}}); err != nil {
 		t.Fatalf("SendNoWait 0: %v", err)
 	}
-	poll(1, "first batch in flight")
+	waitForCount(t, "first batch in flight", gated.inflight.Load, 1, 5*time.Second)
 
 	// The loop is now at the drained branch with 1 batch outstanding.
 	// Two more records arrive; two free slots remain.
@@ -999,5 +987,6 @@ func TestProducer_Linger_PipelineResumesAfterQueueDrains(t *testing.T) {
 	// Assert: both reach the wire while the first is still parked. A
 	// loop that barriered on the first batch leaves these queued and
 	// this settles at 1.
-	poll(3, "in-flight after post-drain arrivals (pipeline stalled?)")
+	waitForCount(t, "in-flight after post-drain arrivals (pipeline stalled?)",
+		gated.inflight.Load, 3, 5*time.Second)
 }
