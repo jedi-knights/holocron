@@ -7,8 +7,11 @@ name: Release
 # resulting v* tag then triggers goreleaser.yml for binary distribution.
 #
 # Branch protection on main is the gate — only PRs with green CI reach
-# main — so a separate CI-on-main run before this would duplicate work
-# already done on the PR.
+# main. ci.yml also runs on pushes to main, because a PR is tested
+# against the base it branched from: a stale branch, or several PRs
+# merging in close succession, can land a combination no run covered.
+# That CI run and this one are independent; this one does not wait for
+# it.
 #
 # workflow_dispatch is kept as a manual escape hatch for the rare case
 # the push trigger gets suppressed (GitHub Actions treats the substring
@@ -44,6 +47,20 @@ jobs:
         with:
           # Full history is required for commit analysis across all tags.
           fetch-depth: 0
+          # Check out main's current tip, not the SHA that triggered this
+          # run. The concurrency group above serializes runs, so by the
+          # time a queued run executes, main has usually moved past its
+          # trigger — several PRs merging in quick succession is enough.
+          # Checking out the stale trigger SHA means the commit
+          # semantic-release pushes is behind origin/main and the push is
+          # rejected non-fast-forward, which is how two releases failed on
+          # 2026-12-08 after four PRs merged inside 16 seconds.
+          #
+          # Releasing from the tip is also the correct semantics: version
+          # and changelog describe every commit since the last tag, not
+          # one merge. A run whose commits a previous run already
+          # released finds no new ones and exits as a no-op.
+          ref: main
           # Use PAT so go-semantic-release can push the VERSION/CHANGELOG
           # commit and the tag back to main.
           token: ${{ secrets.GH_TOKEN }}
