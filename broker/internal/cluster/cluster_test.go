@@ -20,24 +20,11 @@ import (
 
 	"github.com/hashicorp/raft"
 
+	"github.com/jedi-knights/holocron/broker/internal/nettest"
 	"github.com/jedi-knights/holocron/broker/internal/storage"
 	"github.com/jedi-knights/holocron/broker/internal/topic"
 	"github.com/jedi-knights/holocron/proto"
 )
-
-// freePort returns a localhost address with an OS-chosen port. The
-// listener is closed before return; tests racing for the same port are
-// rare enough at the scales this suite runs.
-func freePort(t *testing.T) string {
-	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	addr := ln.Addr().String()
-	_ = ln.Close()
-	return addr
-}
 
 type node struct {
 	id      string
@@ -56,40 +43,46 @@ func startCluster(t *testing.T, n int) []*node {
 // tests can capture Apply lines into a buffer.
 func startClusterWithLogger(t *testing.T, n int, logger *slog.Logger) []*node {
 	t.Helper()
-	addrs := make([]string, n)
-	for i := range n {
-		addrs[i] = freePort(t)
-	}
-	peers := make([]Peer, n)
-	for i := range n {
-		peers[i] = Peer{ID: fmt.Sprintf("n%d", i+1), Addr: addrs[i]}
-	}
+	var nodes []*node
+	nettest.WithFreshPorts(t, n, func(addrs []string) error {
+		peers := make([]Peer, n)
+		for i := range n {
+			peers[i] = Peer{ID: fmt.Sprintf("n%d", i+1), Addr: addrs[i]}
+		}
 
-	nodes := make([]*node, n)
-	for i := range n {
-		dir := filepath.Join(t.TempDir(), fmt.Sprintf("n%d", i+1))
-		store := storage.NewMemoryStore()
-		registry := topic.NewRegistry()
-		fsm := NewFSM(store, registry)
-		cl, err := New(Config{
-			NodeID:    peers[i].ID,
-			BindAddr:  addrs[i],
-			DataDir:   dir,
-			Peers:     peers,
-			Bootstrap: i == 0,
-			Logger:    logger,
-		}, fsm)
-		if err != nil {
-			t.Fatal(err)
+		nodes = make([]*node, 0, n)
+		for i := range n {
+			dir := filepath.Join(t.TempDir(), fmt.Sprintf("n%d", i+1))
+			store := storage.NewMemoryStore()
+			registry := topic.NewRegistry()
+			fsm := NewFSM(store, registry)
+			cl, err := New(Config{
+				NodeID:    peers[i].ID,
+				BindAddr:  addrs[i],
+				DataDir:   dir,
+				Peers:     peers,
+				Bootstrap: i == 0,
+				Logger:    logger,
+			}, fsm)
+			if err != nil {
+				// Hand back a clean slate: withFreshPorts may call
+				// this again with different addresses.
+				for _, built := range nodes {
+					_ = built.cluster.Close()
+				}
+				nodes = nil
+				return err
+			}
+			nodes = append(nodes, &node{
+				id:      peers[i].ID,
+				dir:     dir,
+				store:   store,
+				regsity: registry,
+				cluster: cl,
+			})
 		}
-		nodes[i] = &node{
-			id:      peers[i].ID,
-			dir:     dir,
-			store:   store,
-			regsity: registry,
-			cluster: cl,
-		}
-	}
+		return nil
+	})
 	t.Cleanup(func() {
 		for _, n := range nodes {
 			_ = n.cluster.Close()
@@ -165,28 +158,27 @@ func TestCluster_Defaults_ApplyHardenedRaftConfig(t *testing.T) {
 func TestCluster_Defaults_PreservesExplicitOverrides(t *testing.T) {
 	// Arrange — build a 1-node cluster with every tunable set to a
 	// non-default value.
-	addrs := []string{freePort(t)}
-	peers := []Peer{{ID: "n1", Addr: addrs[0]}}
 	dir := filepath.Join(t.TempDir(), "n1")
 	store := storage.NewMemoryStore()
 	registry := topic.NewRegistry()
 	fsm := NewFSM(store, registry)
-	cfg := Config{
-		NodeID:                "n1",
-		BindAddr:              addrs[0],
-		DataDir:               dir,
-		Peers:                 peers,
-		Bootstrap:             true,
-		HeartbeatTimeout:      500 * time.Millisecond,
-		ElectionTimeout:       500 * time.Millisecond,
-		LeaderLeaseTimeout:    250 * time.Millisecond,
-		MaxAppendEntries:      128,
-		LogStoreFsyncInterval: -1, // force synchronous fsync
-	}
-	cl, err := New(cfg, fsm)
-	if err != nil {
-		t.Fatal(err)
-	}
+	var cl *Cluster
+	nettest.WithFreshPorts(t, 1, func(addrs []string) error {
+		var err error
+		cl, err = New(Config{
+			NodeID:                "n1",
+			BindAddr:              addrs[0],
+			DataDir:               dir,
+			Peers:                 []Peer{{ID: "n1", Addr: addrs[0]}},
+			Bootstrap:             true,
+			HeartbeatTimeout:      500 * time.Millisecond,
+			ElectionTimeout:       500 * time.Millisecond,
+			LeaderLeaseTimeout:    250 * time.Millisecond,
+			MaxAppendEntries:      128,
+			LogStoreFsyncInterval: -1, // force synchronous fsync
+		}, fsm)
+		return err
+	})
 	t.Cleanup(func() { _ = cl.Close() })
 
 	// Assert — every override survives to the resolved Config.
@@ -534,23 +526,24 @@ func raftTLSConfig(t *testing.T) *tls.Config {
 // node can dial itself for things like leadership probes.
 func TestCluster_TLSTransport_BootstrapsWithTLS(t *testing.T) {
 	// Arrange
-	addr := freePort(t)
 	dir := t.TempDir()
 	store := storage.NewMemoryStore()
 	registry := topic.NewRegistry()
 	fsm := NewFSM(store, registry)
 
-	cl, err := New(Config{
-		NodeID:    "tls-1",
-		BindAddr:  addr,
-		DataDir:   dir,
-		Peers:     []Peer{{ID: "tls-1", Addr: addr}},
-		Bootstrap: true,
-		TLSConfig: raftTLSConfig(t),
-	}, fsm)
-	if err != nil {
-		t.Fatal(err)
-	}
+	var cl *Cluster
+	nettest.WithFreshPorts(t, 1, func(addrs []string) error {
+		var err error
+		cl, err = New(Config{
+			NodeID:    "tls-1",
+			BindAddr:  addrs[0],
+			DataDir:   dir,
+			Peers:     []Peer{{ID: "tls-1", Addr: addrs[0]}},
+			Bootstrap: true,
+			TLSConfig: raftTLSConfig(t),
+		}, fsm)
+		return err
+	})
 	t.Cleanup(func() { _ = cl.Close() })
 
 	// Act / Assert — 5 s budget matches the hardened-defaults

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/jedi-knights/holocron/broker/embed"
+	"github.com/jedi-knights/holocron/broker/internal/nettest"
 	"github.com/jedi-knights/holocron/broker/internal/tlsconfig/tlstest"
 	"github.com/jedi-knights/holocron/proto"
 	"github.com/jedi-knights/holocron/sdk"
@@ -24,33 +25,36 @@ func TestEmbed_ClusterTLS_LeaderElection(t *testing.T) {
 	// Arrange
 	tlsCfg := raftClusterTLSConfig(t)
 
-	raftAddrs := make([]string, 3)
-	wireAddrs := make([]string, 3)
-	for i := range 3 {
-		raftAddrs[i] = mustFreePort(t)
-		wireAddrs[i] = mustFreePort(t)
-	}
-	peers := []embed.ClusterPeer{
-		{ID: "tls-n1", Addr: raftAddrs[0], WireAddr: wireAddrs[0]},
-		{ID: "tls-n2", Addr: raftAddrs[1], WireAddr: wireAddrs[1]},
-		{ID: "tls-n3", Addr: raftAddrs[2], WireAddr: wireAddrs[2]},
-	}
-
-	brokers := make([]*embed.Broker, 3)
-	for i := range 3 {
-		b, err := embed.NewDisk(t.TempDir(), embed.WithCluster(embed.ClusterConfig{
-			NodeID:    peers[i].ID,
-			BindAddr:  raftAddrs[i],
-			Peers:     peers,
-			Bootstrap: i == 0,
-			TLSConfig: tlsCfg.Clone(),
-		}))
-		if err != nil {
-			t.Fatalf("NewDisk node %d: %v", i, err)
+	// Peers carry every node's Raft and wire address, so all six are
+	// fixed before the first node starts — see the note in
+	// TestCluster_ThreeNodeReplicatesViaNetworkSDK.
+	var brokers []*embed.Broker
+	nettest.WithFreshPorts(t, 6, func(addrs []string) error {
+		raftAddrs, wire := addrs[:3], addrs[3:]
+		peers := []embed.ClusterPeer{
+			{ID: "tls-n1", Addr: raftAddrs[0], WireAddr: wire[0]},
+			{ID: "tls-n2", Addr: raftAddrs[1], WireAddr: wire[1]},
+			{ID: "tls-n3", Addr: raftAddrs[2], WireAddr: wire[2]},
 		}
-		brokers[i] = b
-		t.Cleanup(func() { _ = b.Close() })
-	}
+		brokers = make([]*embed.Broker, 0, 3)
+		for i := range 3 {
+			b, err := embed.NewDisk(t.TempDir(), embed.WithCluster(embed.ClusterConfig{
+				NodeID:    peers[i].ID,
+				BindAddr:  raftAddrs[i],
+				Peers:     peers,
+				Bootstrap: i == 0,
+				TLSConfig: tlsCfg.Clone(),
+			}))
+			if err != nil {
+				closeBrokers(brokers)
+				brokers = nil
+				return err
+			}
+			brokers = append(brokers, b)
+		}
+		return nil
+	})
+	t.Cleanup(func() { closeBrokers(brokers) })
 
 	// Act
 	for i, b := range brokers {
@@ -80,36 +84,40 @@ func TestEmbed_ClusterTLS_ProduceReplicates(t *testing.T) {
 	// Arrange
 	tlsCfg := raftClusterTLSConfig(t)
 
-	raftAddrs := make([]string, 3)
-	wireAddrs := make([]string, 3)
-	for i := range 3 {
-		raftAddrs[i] = mustFreePort(t)
-		wireAddrs[i] = mustFreePort(t)
-	}
-	peers := []embed.ClusterPeer{
-		{ID: "rep-n1", Addr: raftAddrs[0], WireAddr: wireAddrs[0]},
-		{ID: "rep-n2", Addr: raftAddrs[1], WireAddr: wireAddrs[1]},
-		{ID: "rep-n3", Addr: raftAddrs[2], WireAddr: wireAddrs[2]},
-	}
-
-	brokers := make([]*embed.Broker, 3)
-	for i := range 3 {
-		b, err := embed.NewDisk(t.TempDir(), embed.WithCluster(embed.ClusterConfig{
-			NodeID:    peers[i].ID,
-			BindAddr:  raftAddrs[i],
-			Peers:     peers,
-			Bootstrap: i == 0,
-			TLSConfig: tlsCfg.Clone(),
-		}))
-		if err != nil {
-			t.Fatalf("NewDisk node %d: %v", i, err)
+	var brokers []*embed.Broker
+	var wireAddrs []string
+	nettest.WithFreshPorts(t, 6, func(addrs []string) error {
+		raftAddrs, wire := addrs[:3], addrs[3:]
+		peers := []embed.ClusterPeer{
+			{ID: "rep-n1", Addr: raftAddrs[0], WireAddr: wire[0]},
+			{ID: "rep-n2", Addr: raftAddrs[1], WireAddr: wire[1]},
+			{ID: "rep-n3", Addr: raftAddrs[2], WireAddr: wire[2]},
 		}
-		brokers[i] = b
-		t.Cleanup(func() { _ = b.Close() })
-		if _, err := b.Listen(wireAddrs[i]); err != nil {
-			t.Fatalf("Listen node %d: %v", i, err)
+		brokers = make([]*embed.Broker, 0, 3)
+		for i := range 3 {
+			b, err := embed.NewDisk(t.TempDir(), embed.WithCluster(embed.ClusterConfig{
+				NodeID:    peers[i].ID,
+				BindAddr:  raftAddrs[i],
+				Peers:     peers,
+				Bootstrap: i == 0,
+				TLSConfig: tlsCfg.Clone(),
+			}))
+			if err != nil {
+				closeBrokers(brokers)
+				brokers = nil
+				return err
+			}
+			brokers = append(brokers, b)
+			if _, err := b.Listen(wire[i]); err != nil {
+				closeBrokers(brokers)
+				brokers = nil
+				return err
+			}
 		}
-	}
+		wireAddrs = wire
+		return nil
+	})
+	t.Cleanup(func() { closeBrokers(brokers) })
 
 	for i, b := range brokers {
 		if err := b.WaitForLeader(10 * time.Second); err != nil {

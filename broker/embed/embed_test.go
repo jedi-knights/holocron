@@ -21,6 +21,7 @@ import (
 
 	"github.com/jedi-knights/holocron/broker/embed"
 	"github.com/jedi-knights/holocron/broker/internal/auth"
+	"github.com/jedi-knights/holocron/broker/internal/nettest"
 	"github.com/jedi-knights/holocron/proto"
 	"github.com/jedi-knights/holocron/sdk"
 	holocronnet "github.com/jedi-knights/holocron/sdk/net"
@@ -315,41 +316,50 @@ func TestConsumerGroup_CommitSurvivesRestart(t *testing.T) {
 }
 
 func TestCluster_ThreeNodeReplicatesViaNetworkSDK(t *testing.T) {
-	// Allocate three Raft + three wire ports up front.
-	raftAddrs := make([]string, 3)
-	wireAddrs := make([]string, 3)
-	for i := range 3 {
-		raftAddrs[i] = mustFreePort(t)
-		wireAddrs[i] = mustFreePort(t)
-	}
-	peers := []embed.ClusterPeer{
-		{ID: "n1", Addr: raftAddrs[0], WireAddr: wireAddrs[0]},
-		{ID: "n2", Addr: raftAddrs[1], WireAddr: wireAddrs[1]},
-		{ID: "n3", Addr: raftAddrs[2], WireAddr: wireAddrs[2]},
-	}
-
 	dirs := make([]string, 3)
 	for i := range 3 {
 		dirs[i] = t.TempDir()
 	}
 
-	brokers := make([]*embed.Broker, 3)
-	for i := range 3 {
-		b, err := embed.NewDisk(dirs[i], embed.WithCluster(embed.ClusterConfig{
-			NodeID:    peers[i].ID,
-			BindAddr:  raftAddrs[i],
-			Peers:     peers,
-			Bootstrap: i == 0,
-		}))
-		if err != nil {
-			t.Fatal(err)
+	// Both address sets have to be decided before any node starts:
+	// every peer's Raft and wire address goes into the Peers list that
+	// all three brokers are constructed with, so "127.0.0.1:0" and
+	// read-back is not available here.
+	var brokers []*embed.Broker
+	var wireAddrs []string
+	nettest.WithFreshPorts(t, 6, func(addrs []string) error {
+		raftAddrs, wire := addrs[:3], addrs[3:]
+		peers := []embed.ClusterPeer{
+			{ID: "n1", Addr: raftAddrs[0], WireAddr: wire[0]},
+			{ID: "n2", Addr: raftAddrs[1], WireAddr: wire[1]},
+			{ID: "n3", Addr: raftAddrs[2], WireAddr: wire[2]},
 		}
-		brokers[i] = b
-		t.Cleanup(func() { _ = b.Close() })
-		if _, err := b.Listen(wireAddrs[i]); err != nil {
-			t.Fatal(err)
+		brokers = make([]*embed.Broker, 0, 3)
+		for i := range 3 {
+			b, err := embed.NewDisk(dirs[i], embed.WithCluster(embed.ClusterConfig{
+				NodeID:    peers[i].ID,
+				BindAddr:  raftAddrs[i],
+				Peers:     peers,
+				Bootstrap: i == 0,
+			}))
+			if err != nil {
+				closeBrokers(brokers)
+				brokers = nil
+				return err
+			}
+			brokers = append(brokers, b)
+			if _, err := b.Listen(wire[i]); err != nil {
+				// Close this one too: it bound Raft before Listen
+				// failed, and a retry re-runs the whole bootstrap.
+				closeBrokers(brokers)
+				brokers = nil
+				return err
+			}
 		}
-	}
+		wireAddrs = wire
+		return nil
+	})
+	t.Cleanup(func() { closeBrokers(brokers) })
 
 	for _, b := range brokers {
 		if err := b.WaitForLeader(10 * time.Second); err != nil {
@@ -415,17 +425,6 @@ func TestCluster_ThreeNodeReplicatesViaNetworkSDK(t *testing.T) {
 			t.Errorf("topic not replicated to a node")
 		}
 	}
-}
-
-func mustFreePort(t *testing.T) string {
-	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	addr := ln.Addr().String()
-	_ = ln.Close()
-	return addr
 }
 
 // TestConsumer_Run_HandlerErrorStopsLoop verifies Run propagates a
@@ -3026,4 +3025,17 @@ func TestListenMetrics_EventsStreamSurfacesActivity(t *testing.T) {
 	waitForFrame(t, frames, seen, `"bytes_produced":10`)
 	waitForFrame(t, frames, seen, `"records_consumed":2`)
 	waitForFrame(t, frames, seen, `"bytes_consumed":10`)
+}
+
+// closeBrokers closes every broker in bs, tolerating nil entries and a
+// nil slice. Used on both the retry path in cluster tests — where a
+// partially-built cluster must be torn down before the next attempt —
+// and the final t.Cleanup, so a broker closed on retry is simply
+// closed again, which embed.Broker.Close allows.
+func closeBrokers(bs []*embed.Broker) {
+	for _, b := range bs {
+		if b != nil {
+			_ = b.Close()
+		}
+	}
 }
