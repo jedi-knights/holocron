@@ -1,4 +1,12 @@
-# Cross-system R=3 bench profiles.
+# The PEER systems for the cross-system R=3 bench — NATS and Redpanda.
+#
+# Nothing in this file is Holocron, and nothing in it composes with
+# docker-compose.yml. That file is Holocron's own stack (broker,
+# dashboard, registry) and is what `docker compose up` loads by default;
+# this one is loaded only with an explicit -f, by the bench script and
+# by docs/bench/vs-cluster-r3.md. The name says "peers" because the
+# earlier `docker-compose.bench-r3.yml` read like a variant of the main
+# stack sitting next to it in the directory listing.
 #
 # Two opt-in profiles — `nats-r3` and `redpanda-r3` — each start a
 # 3-node cluster suitable for the comparative bench under
@@ -12,10 +20,10 @@
 # ./bin/holocrond processes via scripts/bench-cross-system-r3.sh.
 #
 # Usage:
-#   docker compose -f docker-compose.bench-r3.yml --profile nats-r3 up -d
-#   docker compose -f docker-compose.bench-r3.yml --profile nats-r3 down -v
-#   docker compose -f docker-compose.bench-r3.yml --profile redpanda-r3 up -d
-#   docker compose -f docker-compose.bench-r3.yml --profile redpanda-r3 down -v
+#   docker compose -f docker-compose.bench-peers-r3.yml --profile nats-r3 up -d
+#   docker compose -f docker-compose.bench-peers-r3.yml --profile nats-r3 down -v
+#   docker compose -f docker-compose.bench-peers-r3.yml --profile redpanda-r3 up -d
+#   docker compose -f docker-compose.bench-peers-r3.yml --profile redpanda-r3 down -v
 
 networks:
   bench-nats:

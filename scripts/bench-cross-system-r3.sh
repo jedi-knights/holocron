@@ -34,7 +34,7 @@ STAMP="$(date -u +%Y-%m-%dT%H-%M-%SZ)"
 OUT="docs/bench/reports/${STAMP}-cross-system-r3"
 mkdir -p "$OUT"
 
-COMPOSE="docker compose -f docker-compose.bench-r3.yml"
+COMPOSE="docker compose -f docker-compose.bench-peers-r3.yml"
 
 # Shared bench subset — single-record publish, batched publish of 100,
 # and the percentile-latency harness at 100 B / 1 KiB / 10 KiB (skip

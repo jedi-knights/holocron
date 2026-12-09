@@ -20,7 +20,7 @@ containers simultaneously on a laptop would produce numbers
 dominated by resource contention, not architecture.
 
 > **Status: SCAFFOLDING ONLY.** The compose files
-> ([`docker-compose.bench-r3.yml`](../../docker-compose.bench-r3.yml)),
+> ([`docker-compose.bench-peers-r3.yml`](../../docker-compose.bench-peers-r3.yml)),
 > bench extensions (`NATS_BENCH_REPLICAS`,
 > `REDPANDA_BENCH_REPLICATION_FACTOR` env-var hatches), and
 > orchestration script
@@ -40,7 +40,7 @@ Raft on `19191` / `19192` / `19193`. Bench client dials `:19092`.
 ### NATS JetStream R=3
 
 ```
-docker compose -f docker-compose.bench-r3.yml --profile nats-r3 up -d
+docker compose -f docker-compose.bench-peers-r3.yml --profile nats-r3 up -d
 ```
 
 Three `nats:2.10` containers (`bench-nats-1,2,3`) sharing cluster
@@ -51,7 +51,7 @@ via `NATS_BENCH_REPLICAS=3` on `jetstream.StreamConfig`.
 ### Redpanda RF=3
 
 ```
-docker compose -f docker-compose.bench-r3.yml --profile redpanda-r3 up -d
+docker compose -f docker-compose.bench-peers-r3.yml --profile redpanda-r3 up -d
 ```
 
 Three `redpandadata/redpanda:v24.2.1` containers
@@ -241,5 +241,5 @@ Add ~5 min per system if the 100 KiB percentile size is re-enabled
 - [`vs-nats.md`](vs-nats.md) — pairwise Holocron-vs-NATS at R=1.
 - [`vs-redpanda.md`](vs-redpanda.md) — pairwise Holocron-vs-Redpanda at R=1.
 - [`vs-cluster.md`](vs-cluster.md) — Holocron single-node vs Holocron 3-node Raft (pre- and post-fix).
-- [`docker-compose.bench-r3.yml`](../../docker-compose.bench-r3.yml) — the two R=3 cluster profiles this doc depends on.
+- [`docker-compose.bench-peers-r3.yml`](../../docker-compose.bench-peers-r3.yml) — the two R=3 cluster profiles this doc depends on.
 - [`scripts/bench-cross-system-r3.sh`](../../scripts/bench-cross-system-r3.sh) — the orchestration this doc's Snapshot section will quote once run.
