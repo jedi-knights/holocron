@@ -1,0 +1,41 @@
+# profile=single  stamp=2026-12-08T11-36-57Z
+# go: go version go1.26.2 darwin/arm64
+# bench: HOLOCRON_BENCH_ADDR=127.0.0.1:19092 go test ./bench -bench BenchmarkProduce_Network|BenchmarkProduceBatch_Network|BenchmarkProduceLinger_Network -benchtime=5s -run=^$ -count=1
+
+goos: darwin
+goarch: arm64
+pkg: github.com/jedi-knights/holocron/bench
+cpu: Apple M2 Ultra
+BenchmarkProduce_Network/100B-24     	  180174	     30814 ns/op	   3.25 MB/s	     384 B/op	       7 allocs/op
+BenchmarkProduce_Network/1024B-24    	  173740	     33689 ns/op	  30.40 MB/s	    1344 B/op	       7 allocs/op
+BenchmarkProduce_Network/10240B-24   	  116932	     51383 ns/op	 199.29 MB/s	   11082 B/op	       7 allocs/op
+BenchmarkProduce_Network/102400B-24  	   45721	    144109 ns/op	 710.57 MB/s	  106798 B/op	       7 allocs/op
+BenchmarkProduceBatch_Network/100B-24         	   54447	     99827 ns/op	 100.17 MB/s	   27203 B/op	       5 allocs/op
+BenchmarkProduceBatch_Network/1024B-24        	   21283	    323535 ns/op	 316.50 MB/s	  213252 B/op	       5 allocs/op
+BenchmarkProduceBatch_Network/10240B-24       	    3357	   1848721 ns/op	 553.90 MB/s	 2066654 B/op	       7 allocs/op
+BenchmarkProduceBatch_Network/102400B-24      	     444	  13065615 ns/op	 783.74 MB/s	20499706 B/op	       8 allocs/op
+BenchmarkProduceLinger_Network/100B-24        	 8248227	      1051 ns/op	  95.11 MB/s	     872 B/op	       0 allocs/op
+BenchmarkProduceLinger_Network/1024B-24       	 1000000	      6326 ns/op	 161.88 MB/s	    2781 B/op	       0 allocs/op
+BenchmarkProduceLinger_Network/10240B-24      	  101835	     76780 ns/op	 133.37 MB/s	   21138 B/op	       0 allocs/op
+BenchmarkProduceLinger_Network/102400B-24     	   31033	    201618 ns/op	 507.89 MB/s	  207091 B/op	       0 allocs/op
+PASS
+ok  	github.com/jedi-knights/holocron/bench	93.292s
+
+# latency: HOLOCRON_BENCH_ADDR=127.0.0.1:19092 go test ./bench -run ^TestLatency_Produce_Network$ -v -count=1
+
+=== RUN   TestLatency_Produce_Network
+=== RUN   TestLatency_Produce_Network/100B
+    latency_test.go:167: Produce/Network/100B  n=10000  p50= 29.25µs  p95= 52.21µs  p99= 66.50µs  p99.9=148.96µs  max=354.83µs
+=== RUN   TestLatency_Produce_Network/1024B
+    latency_test.go:167: Produce/Network/1024B  n=10000  p50= 33.00µs  p95= 86.92µs  p99=124.96µs  p99.9=238.08µs  max= 10.03ms
+=== RUN   TestLatency_Produce_Network/10240B
+    latency_test.go:167: Produce/Network/10240B  n=10000  p50= 81.88µs  p95=215.79µs  p99=277.75µs  p99.9=  2.74ms  max=  3.26ms
+=== RUN   TestLatency_Produce_Network/102400B
+    latency_test.go:167: Produce/Network/102400B  n=10000  p50=200.58µs  p95=778.17µs  p99=  2.33ms  p99.9=  7.94ms  max= 36.29ms
+--- PASS: TestLatency_Produce_Network (5.43s)
+    --- PASS: TestLatency_Produce_Network/100B (0.38s)
+    --- PASS: TestLatency_Produce_Network/1024B (0.48s)
+    --- PASS: TestLatency_Produce_Network/10240B (1.15s)
+    --- PASS: TestLatency_Produce_Network/102400B (3.42s)
+PASS
+ok  	github.com/jedi-knights/holocron/bench	5.781s

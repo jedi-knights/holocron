@@ -11,7 +11,6 @@ import (
 	"github.com/jedi-knights/holocron/broker/embed"
 	"github.com/jedi-knights/holocron/proto"
 	"github.com/jedi-knights/holocron/sdk"
-	holocronnet "github.com/jedi-knights/holocron/sdk/net"
 )
 
 // Fetch benchmarks measure consumer-side cost. Since Fetch reads
@@ -142,33 +141,18 @@ func BenchmarkFetch_Inproc(b *testing.B) {
 func BenchmarkFetch_Network(b *testing.B) {
 	for _, size := range payloadSizes {
 		b.Run(fmt.Sprintf("%dB", size), func(b *testing.B) {
-			broker := embed.NewMemory()
-			b.Cleanup(func() { _ = broker.Close() })
-			addr, err := broker.Listen("127.0.0.1:0")
-			if err != nil {
-				b.Fatalf("Listen: %v", err)
-			}
-			seedTr, err := holocronnet.Dial(addr)
-			if err != nil {
-				b.Fatalf("Dial seed: %v", err)
-			}
-			b.Cleanup(func() { _ = seedTr.Close() })
+			seedTr := openBenchTransport(b)
+			topic := benchTopic(b, "bench")
+			ensureTopic(b, seedTr, topic, 1)
 			ctx := context.Background()
-			if err := seedTr.CreateTopic(ctx, sdk.TopicSpec{Name: "bench", PartitionCount: 1}); err != nil {
-				b.Fatalf("CreateTopic: %v", err)
-			}
 			var cursor atomic.Int64
-			stop := seedProducer(ctx, seedTr, "bench", size, 1024, &cursor, 4096)
+			stop := seedProducer(ctx, seedTr, topic, size, 1024, &cursor, 4096)
 			b.Cleanup(stop)
 
 			// Reader on its own connection so its RTT isn't shared
 			// with the producer.
-			readTr, err := holocronnet.Dial(addr)
-			if err != nil {
-				b.Fatalf("Dial read: %v", err)
-			}
-			b.Cleanup(func() { _ = readTr.Close() })
-			part := proto.PartitionRef{Topic: "bench", Index: 0}
+			readTr := openBenchTransport(b)
+			part := proto.PartitionRef{Topic: topic, Index: 0}
 
 			b.ReportAllocs()
 			b.SetBytes(int64(size))
@@ -196,33 +180,18 @@ func BenchmarkFetchBatch_Network(b *testing.B) {
 	const batchSize = 100
 	for _, size := range payloadSizes {
 		b.Run(fmt.Sprintf("%dB", size), func(b *testing.B) {
-			broker := embed.NewMemory()
-			b.Cleanup(func() { _ = broker.Close() })
-			addr, err := broker.Listen("127.0.0.1:0")
-			if err != nil {
-				b.Fatalf("Listen: %v", err)
-			}
-			seedTr, err := holocronnet.Dial(addr)
-			if err != nil {
-				b.Fatalf("Dial seed: %v", err)
-			}
-			b.Cleanup(func() { _ = seedTr.Close() })
+			seedTr := openBenchTransport(b)
+			topic := benchTopic(b, "bench")
+			ensureTopic(b, seedTr, topic, 1)
 			ctx := context.Background()
-			if err := seedTr.CreateTopic(ctx, sdk.TopicSpec{Name: "bench", PartitionCount: 1}); err != nil {
-				b.Fatalf("CreateTopic: %v", err)
-			}
 			// Keep the reader well ahead — initial seed is at least
 			// b.N * batchSize to avoid the retry path dominating.
 			var cursor atomic.Int64
-			stop := seedProducer(ctx, seedTr, "bench", size, 8*batchSize, &cursor, 4096)
+			stop := seedProducer(ctx, seedTr, topic, size, 8*batchSize, &cursor, 4096)
 			b.Cleanup(stop)
 
-			readTr, err := holocronnet.Dial(addr)
-			if err != nil {
-				b.Fatalf("Dial read: %v", err)
-			}
-			b.Cleanup(func() { _ = readTr.Close() })
-			part := proto.PartitionRef{Topic: "bench", Index: 0}
+			readTr := openBenchTransport(b)
+			part := proto.PartitionRef{Topic: topic, Index: 0}
 
 			b.ReportAllocs()
 			b.SetBytes(int64(size) * int64(batchSize))
