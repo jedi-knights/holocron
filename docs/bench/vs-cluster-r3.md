@@ -134,20 +134,91 @@ Three reasons, same order of priority they're documented elsewhere:
 
 ### How to run this when a canonical target lands
 
-On a Linux bare-metal or dedicated-VM host with Docker installed:
+Target: **Linux bare-metal or dedicated-vCPU VM** (Hetzner CCX / AX,
+EC2 c6i/c7i, OVH advance, or equivalent). Avoid shared-tenant
+Firecracker/burstable instances — the point of running off-laptop is
+to escape the noisy-neighbor tax, not relocate it. Minimum spec:
+
+| Resource | Minimum | Why |
+|---|---|---|
+| CPU | 8 dedicated vCPU | Each cluster runs 3 broker processes; bench client is another; we want them all on real cores, not SMT siblings. |
+| RAM | 8 GiB | Three Redpanda containers at `--memory 1G` each + ~1 GiB per NATS node + ~2 GiB Holocron total. |
+| Disk | ≥50 GiB free | The 100 KiB percentile size writes ~4 GiB per profile and APFS temp pressure on the laptop blew us up at that size; Linux `tmpfs`/`/tmp` gets it right. |
+| OS | Ubuntu 24.04 LTS or equivalent | Anything with a recent Docker + Go. |
+
+#### Fresh-host setup
+
+Prerequisites on a bare Ubuntu 24.04 (adjust for other distros):
+
+```bash
+sudo apt-get update
+sudo apt-get install -y \
+  ca-certificates curl gnupg git build-essential netcat-openbsd
+
+# Docker Engine (keep in sync with https://docs.docker.com/engine/install/ubuntu/)
+sudo install -m 0755 -d /etc/apt/keyrings
+curl -fsSL https://download.docker.com/linux/ubuntu/gpg \
+  | sudo gpg --dearmor -o /etc/apt/keyrings/docker.gpg
+echo "deb [arch=$(dpkg --print-architecture) \
+  signed-by=/etc/apt/keyrings/docker.gpg] \
+  https://download.docker.com/linux/ubuntu $(lsb_release -cs) stable" \
+  | sudo tee /etc/apt/sources.list.d/docker.list > /dev/null
+sudo apt-get update
+sudo apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+sudo usermod -aG docker "$USER"
+newgrp docker  # or log out + back in
+
+# Go 1.23 (holocron's go.work targets this minor version)
+curl -fsSL https://go.dev/dl/go1.23.4.linux-amd64.tar.gz \
+  | sudo tar -C /usr/local -xz
+echo 'export PATH=/usr/local/go/bin:$PATH' >> ~/.bashrc
+export PATH=/usr/local/go/bin:$PATH
+```
+
+Verify:
+
+```bash
+docker info | grep -i 'Server Version'   # should print a version, no daemon error
+go version                               # should print go1.23.x linux/amd64
+```
+
+#### Clone + build + run
+
+```bash
+git clone https://github.com/jedi-knights/holocron.git
+cd holocron
+make build                               # produces bin/holocrond, bin/holocronctl
+./scripts/bench-cross-system-r3.sh       # the orchestration
+```
+
+Output:
 
 ```
-./scripts/bench-cross-system-r3.sh
-# → docs/bench/reports/<timestamp>-cross-system-r3/
-#     ├─ holocron.txt
-#     ├─ nats.txt
-#     └─ redpanda.txt
+docs/bench/reports/<timestamp>-cross-system-r3/
+├─ holocron.txt     + holocron.n{1,2,3}.log  (native process stdout+stderr; gitignored)
+├─ nats.txt
+└─ redpanda.txt
 ```
 
-Expected wall time: minutes for image builds + ~10 min per system
-(three systems sequentially) + the percentile harness. All-in
-~45-60 min for the subset above; add ~20 min per profile for the
-full 4-size percentile sweep if disk allows.
+Expected wall time:
+
+| Phase | Time |
+|---|---|
+| First-run Docker image pulls (nats:2.10 + redpanda:v24.2.1) | 1-3 min |
+| Holocron side: `start_cluster` + benches + percentile (3 sizes) | ~5-7 min |
+| NATS side: compose up + benches + percentile | ~8-10 min |
+| Redpanda side: compose up + benches + percentile | ~10-12 min |
+| **Total** | **~25-35 min** |
+
+Add ~5 min per system if the 100 KiB percentile size is re-enabled
+(edit `LATENCY_RE` in the orchestration script).
+
+#### After the run
+
+1. **Sanity-check each system's output.** `grep -cE "stepping down|leadership lost|FAIL" docs/bench/reports/*/*.txt` — each should return `0`.
+2. **Capture the numbers.** Open a branch, fill in the TBD tables in `docs/bench/vs-cluster-r3.md`, copy the per-system `.txt` files into `docs/bench/reports/<timestamp>-cross-system-r3/`, open a PR titled `docs(bench): populate vs-cluster-r3 with measured numbers from <host-class>`.
+3. **Drop the "SCAFFOLDING ONLY" banner** at the top of this doc as part of the same PR.
+4. **If anything goes sideways** (one system refuses to form a cluster, a bench hangs), the per-node Docker logs + native Raft logs land under the same reports dir — attach them to the PR.
 
 ### Follow-ups once the snapshot lands
 
