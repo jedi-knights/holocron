@@ -227,6 +227,10 @@ Comparative end-to-end numbers vs NATS JetStream and Redpanda live in
 Numbers for single-node vs 3-node Raft cluster — the cost of durability-
 with-quorum on today's implementation — live in
 [`vs-cluster.md`](vs-cluster.md).
+Three-way, R=3 cross-system comparison (Holocron `--cluster`, NATS
+JetStream `Replicas: 3`, Redpanda `--replicas 3`) is scaffolded in
+[`vs-cluster-r3.md`](vs-cluster-r3.md) — the compose, bench extensions,
+and orchestration are in; the run is waiting on a canonical bench target.
 
 ## What's missing (Wave 5 follow-up)
 

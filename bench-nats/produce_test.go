@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"strconv"
 	"testing"
 
 	"github.com/nats-io/nats.go"
@@ -21,6 +22,24 @@ func natsURL() string {
 		return v
 	}
 	return nats.DefaultURL
+}
+
+// natsReplicas returns the stream replication factor. Default 1
+// matches the single-container start script; the cross-system R=3
+// orchestration sets NATS_BENCH_REPLICAS=3 to exercise the
+// quorum-replicated path against the 3-node docker-compose profile.
+// Invalid values fail loudly rather than silently defaulting.
+func natsReplicas(tb testing.TB) int {
+	tb.Helper()
+	v := os.Getenv("NATS_BENCH_REPLICAS")
+	if v == "" {
+		return 1
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n < 1 {
+		tb.Fatalf("NATS_BENCH_REPLICAS=%q: must be a positive integer", v)
+	}
+	return n
 }
 
 // connectJS wires up a JetStream context against a stream named
@@ -43,7 +62,7 @@ func connectJS(tb testing.TB) (jetstream.JetStream, func()) {
 		Subjects:  []string{"bench.events"},
 		Retention: jetstream.LimitsPolicy,
 		Storage:   jetstream.FileStorage,
-		Replicas:  1,
+		Replicas:  natsReplicas(tb),
 	})
 	if err != nil {
 		nc.Close()
