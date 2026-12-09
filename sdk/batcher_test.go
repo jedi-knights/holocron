@@ -888,3 +888,72 @@ func TestProducer_LingerSerializesFlushPerBatcher(t *testing.T) {
 		t.Errorf("got %d batches; want <= %d (stampede? sizes: %v)", len(sizes), maxBatches, sizes)
 	}
 }
+
+// TestProducer_Linger_PipelineResumesAfterQueueDrains pins the
+// behavior that the queue momentarily emptying must not collapse the
+// pipeline.
+//
+// The flushLoop reaches "nothing queued" constantly under bursty
+// produce load — one record arrives, is taken, and the loop laps the
+// queue before the next SendNoWait lands. When that happens with
+// batches still in flight, the loop must stay available to pick up
+// whatever arrives next. It must not barrier on the in-flight batches
+// first: `flushing` is still true, so no other goroutine will start a
+// loop, and the records sit unsent until every outstanding batch
+// acks — exactly the serialization maxInFlight exists to avoid.
+//
+// Unlike TestProducer_Linger_MultiInFlight, which fires all 5 records
+// up front and needs the loop to still be mid-drain to observe
+// anything, this test *waits* for the drained state before sending
+// again, so the stall is deterministic rather than a lost race.
+func TestProducer_Linger_PipelineResumesAfterQueueDrains(t *testing.T) {
+	// Arrange
+	tr := newRecordingTransport(1)
+	released := make(chan struct{})
+	gated := &gatedBatchTransport{recordingTransport: tr, gate: released}
+
+	p, err := sdk.NewProducer(gated,
+		sdk.WithLinger(100*time.Millisecond),
+		sdk.WithBatchSize(1),
+		sdk.WithMaxInFlight(3),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		close(released)
+		_ = p.Close()
+	})
+
+	poll := func(want int32, what string) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			if gated.inflight.Load() == want {
+				return
+			}
+			time.Sleep(time.Millisecond)
+		}
+		t.Fatalf("%s: got %d, want %d", what, gated.inflight.Load(), want)
+	}
+
+	// Act: one record, then wait for the loop to have taken it and
+	// genuinely run out of queued work while that batch is parked.
+	if err := p.SendNoWait(context.Background(), "t", proto.Record{Value: []byte{0}}); err != nil {
+		t.Fatalf("SendNoWait 0: %v", err)
+	}
+	poll(1, "first batch in flight")
+
+	// The loop is now at the drained branch with 1 batch outstanding.
+	// Two more records arrive; two free slots remain.
+	for i := 1; i < 3; i++ {
+		if err := p.SendNoWait(context.Background(), "t", proto.Record{Value: []byte{byte(i)}}); err != nil {
+			t.Fatalf("SendNoWait %d: %v", i, err)
+		}
+	}
+
+	// Assert: both reach the wire while the first is still parked. A
+	// loop that barriered on the first batch leaves these queued and
+	// this settles at 1.
+	poll(3, "in-flight after post-drain arrivals (pipeline stalled?)")
+}
