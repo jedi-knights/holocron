@@ -3,6 +3,18 @@ name: CI
 on:
   pull_request:
     branches: [main]
+  # Also verify main itself. A PR is tested against the main it was
+  # branched from, so a branch that goes stale — or several merging in
+  # close succession — can land a combination no run ever covered.
+  push:
+    branches: [main]
+    # The Release workflow pushes a `chore(release): vX.Y.Z` commit
+    # touching only these two files, on top of a merge commit CI has
+    # already checked. Re-running the suite for a version bump adds no
+    # signal. Mirrors release.yml's own paths-ignore.
+    paths-ignore:
+      - "CHANGELOG.md"
+      - "VERSION"
 
 permissions:
   contents: read
