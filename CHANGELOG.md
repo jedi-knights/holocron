@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.138.0 (2026-12-09)
+
+### Features
+
+- **cluster:** harden Raft defaults for sustained apply load (4f8a459)
+- **broker:** batch N records into one Raft log entry (a1d5f2d)
+
 ## 0.137.0 (2026-12-08)
 
 ### Features
