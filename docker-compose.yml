@@ -1,11 +1,19 @@
 # Profiles (pass --profile <name> to docker compose):
-#   single    - one broker on :9092
-#   registry  - one broker + the schema registry on :8081
-#   cluster   - 3-node Raft cluster on :9091 / :9092 / :9093
+#   single    - one broker on :9092 + the dashboard on :3000
+#   registry  - the above + the schema registry on :8081
+#   cluster   - 3-node Raft cluster on :9091 / :9092 / :9093 + the dashboard
 #
 # `docker compose up` (no profile) brings up nothing; pick one explicitly.
+# The usual starting point is the whole system in one command:
+#
+#   docker compose --profile single up --build
+#
+# ...then open http://localhost:3000 for the dashboard and curl
+# http://localhost:9094/api/v1/overview for the same data raw.
+#
 # Examples (producer / consumer / connect / streams) run via
-# `go run ./examples/<name>` against any of the above.
+# `go run ./examples/<name>` against any of the above, and show up in
+# the dashboard's Clients view as they connect.
 
 services:
   # ----- single broker (--profile single, --profile registry) -----
@@ -19,11 +27,51 @@ services:
     container_name: holocron-broker
     ports:
       - "9092:9092"
+      - "9094:9094"
     volumes:
       - holocron-data:/var/lib/holocron
     environment:
       HOLOCRON_DATA_DIR: /var/lib/holocron
       HOLOCRON_LISTEN: ":9092"
+      # The read-only inspection API the dashboard reads.
+      HOLOCRON_ADMIN_LISTEN: ":9094"
+      # That API serves message payloads, so the broker refuses to
+      # expose it unauthenticated unless told to. This stack is for
+      # local development on a private network; do not copy this line
+      # into anything reachable from outside one.
+      HOLOCRON_ADMIN_ALLOW_ANONYMOUS: "true"
+
+  # ----- the dashboard, in every profile -----
+  # Built from its own repository, because neither project publishes an
+  # image yet. Override HOLOCRON_UI_CONTEXT to build from a sibling
+  # checkout instead:
+  #
+  #   HOLOCRON_UI_CONTEXT=../holocron-ui docker compose --profile single up --build
+  #
+  # HOLOCRON_UI_TARGET names which broker it reads. It defaults to the
+  # single-node service; point it at a cluster node for --profile cluster:
+  #
+  #   HOLOCRON_UI_TARGET=n1 docker compose --profile cluster up --build
+  #
+  # Deliberately no depends_on. One service has to serve every profile,
+  # and a dependency on `broker` would drag that service into the
+  # cluster profile where it does not belong. The dashboard is built to
+  # survive an absent broker anyway — it renders "Broker unreachable"
+  # and recovers on its next poll — so the cost of starting first is a
+  # few seconds of that banner, not a crash.
+  ui:
+    profiles: ["single", "registry", "cluster"]
+    build:
+      context: ${HOLOCRON_UI_CONTEXT:-https://github.com/jedi-knights/holocron-ui.git}
+    image: holocron/ui:dev
+    container_name: holocron-ui
+    ports:
+      - "3000:3000"
+    environment:
+      # Container-to-container, so this is the broker's own port, not a
+      # published one. Read server-side only; it never reaches the
+      # browser.
+      HOLOCRON_ADMIN_URL: http://${HOLOCRON_UI_TARGET:-broker}:9094
 
   # ----- schema registry, opt-in via `--profile registry` -----
   registry:
@@ -45,7 +93,18 @@ services:
   # ----- 3-node Raft cluster, opt-in via `--profile cluster` -----
   # Each node listens on its own wire port (909{1,2,3}) and Raft port
   # (919{1,2,3}). Only n1 bootstraps; n2 and n3 join via the static
-  # peer list in --peers.
+  # peer list in --peers. Every node serves its own inspection API on
+  # :9094 internally, published on 909{4,5,6} so you can compare what
+  # each node reports — which leader it sees, which watermarks it has.
+  #
+  # --raft-listen names the service rather than binding the wildcard.
+  # holocrond has no --raft-advertise flag, so the advertise address
+  # defaults to the bind address, and hashicorp/raft rejects an
+  # unspecified one: ":9191" failed with "local bind address is not
+  # advertisable" and this profile had never started. Inside the compose
+  # network "n1" resolves to the container's own address, so one value
+  # serves as both bind and advertise, and matches what --peers already
+  # tells the other nodes to dial.
   n1:
     profiles: ["cluster"]
     build:
@@ -56,15 +115,18 @@ services:
     container_name: holocron-n1
     ports:
       - "9091:9091"
+      - "9094:9094"
     volumes:
       - holocron-n1:/var/lib/holocron
     command:
       - "--cluster"
       - "--node-id=n1"
       - "--listen=:9091"
-      - "--raft-listen=:9191"
+      - "--raft-listen=n1:9191"
       - "--peers=n1=n1:9191=n1:9091,n2=n2:9192=n2:9092,n3=n3:9193=n3:9093"
       - "--bootstrap"
+      - "--admin-listen=:9094"
+      - "--admin-allow-anonymous"
 
   n2:
     profiles: ["cluster"]
@@ -76,6 +138,7 @@ services:
     container_name: holocron-n2
     ports:
       - "9092:9092"
+      - "9095:9094"
     volumes:
       - holocron-n2:/var/lib/holocron
     depends_on:
@@ -84,8 +147,10 @@ services:
       - "--cluster"
       - "--node-id=n2"
       - "--listen=:9092"
-      - "--raft-listen=:9192"
+      - "--raft-listen=n2:9192"
       - "--peers=n1=n1:9191=n1:9091,n2=n2:9192=n2:9092,n3=n3:9193=n3:9093"
+      - "--admin-listen=:9094"
+      - "--admin-allow-anonymous"
 
   n3:
     profiles: ["cluster"]
@@ -97,6 +162,7 @@ services:
     container_name: holocron-n3
     ports:
       - "9093:9093"
+      - "9096:9094"
     volumes:
       - holocron-n3:/var/lib/holocron
     depends_on:
@@ -105,8 +171,10 @@ services:
       - "--cluster"
       - "--node-id=n3"
       - "--listen=:9093"
-      - "--raft-listen=:9193"
+      - "--raft-listen=n3:9193"
       - "--peers=n1=n1:9191=n1:9091,n2=n2:9192=n2:9092,n3=n3:9193=n3:9093"
+      - "--admin-listen=:9094"
+      - "--admin-allow-anonymous"
 
 volumes:
   holocron-data:
