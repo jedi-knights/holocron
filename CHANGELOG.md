@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.148.0 (2026-12-11)
+
+### Features
+
+- **auth:** token-gate jk-holocron's admin listener (dd97379)
+
 ## 0.147.0 (2026-12-11)
 
 ### Features
