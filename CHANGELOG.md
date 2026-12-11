@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.145.0 (2026-12-11)
+
+### Features
+
+- **auth:** wire denylist into the JWKS verifier (59177b1)
+
 ## 0.144.1 (2026-12-11)
 
 ### Bug Fixes
