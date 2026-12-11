@@ -154,6 +154,30 @@ docker compose --profile cluster up     # 3-node Raft cluster on :9091/:9092/:90
 
 These are reference deployments — production users are expected to write their own manifests against the published image.
 
+### Fly.io (single-node, private app)
+
+The repo's root `fly.toml` deploys one broker as a private Fly app in region `iad`, joined to the rest of the identity-platform stack over 6PN. It targets the `holocrond` stage of the shared Dockerfile and mounts one Fly Volume at `/var/lib/holocron` for durable segment storage.
+
+One-time setup:
+
+```bash
+fly apps create jk-holocron
+fly volumes create holocron_data --region iad --size 1 -a jk-holocron
+fly deploy
+```
+
+The config enables JWT auth against [identity-platform-go](https://github.com/jedi-knights/identity-platform-go)'s `jk-auth-server` JWKS endpoint over 6PN. Three env vars drive the verifier:
+
+- `HOLOCRON_AUTH_JWKS_URL` → `http://jk-auth-server.internal:8080/.well-known/jwks.json`
+- `HOLOCRON_AUTH_EXPECTED_ISSUER` → `identity-platform` (matches `AUTH_JWT_ISSUER` on jk-auth-server)
+- `HOLOCRON_AUTH_EXPECTED_AUDIENCE` → `https://jk-holocron.internal` (clients request this via the RFC 8707 `resource` parameter on `/oauth/token` — see [ADR-0030](https://github.com/jedi-knights/identity-platform-go/blob/main/docs/adr/0030-resource-indicators-rfc-8707.md) and [`scripts/register-oauth-client.sh`](https://github.com/jedi-knights/identity-platform-go/blob/main/scripts/register-oauth-client.sh) in that repo)
+
+Phase 1 limits, each called out inline in `fly.toml`:
+
+- **No public listener.** The wire protocol is raw TCP, which Fly's HTTP-only edge handlers cannot front. The `[[services]]` block is left commented; 6PN is the only path in.
+- **No wire TLS.** East-west traffic is 6PN-internal; TLS is unnecessary until the listener goes public.
+- **Single machine, one volume.** HA is Raft replication across multiple machines each with their own volume — not yet modeled. Machine loss is broker-down until Fly reattaches the volume on a new one.
+
 ## Observability
 
 The broker exposes six Prometheus-style counters covering record and byte throughput plus produce / fetch RPC counts:
