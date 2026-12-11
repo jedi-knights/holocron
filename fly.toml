@@ -1,0 +1,82 @@
+# Fly.io config for holocrond. Deploy: fly deploy
+#
+# Phase 1 posture: single-node, private app (no public IP). JWT auth
+# against jk-auth-server's JWKS over Fly's 6PN private network — no
+# wire TLS because east-west traffic never leaves the org. Promoting
+# to a public listener means adding --tls-cert + --tls-key and
+# opening a public [[services]] block; JWT stays unchanged.
+#
+# Not yet modeled here:
+# - 3-node Raft cluster. Needs stable per-machine --peers wiring
+#   (fly-machine .vm.<region>.internal DNS + --bootstrap on one),
+#   one Fly Volume per machine, and cluster TLS (mandatory mTLS).
+# - Metrics listener and admin inspection API. Both exist in the
+#   broker (--metrics-listen, --admin-listen) and can be turned on
+#   with env vars + an additional [[services]] block when needed.
+
+app            = "jk-holocron"
+primary_region = "iad"
+kill_signal    = "SIGTERM"
+kill_timeout   = "30s"
+
+[build]
+  dockerfile   = "Dockerfile"
+  # The repo's Dockerfile builds both holocrond and holocron-registry
+  # and ships them in separate final stages. Target the broker.
+  build-target = "holocrond"
+
+[env]
+  # Explicit even though these match the defaults — operators reading
+  # the config shouldn't have to grep the daemon source to see what
+  # paths and ports the running process uses.
+  HOLOCRON_DATA_DIR = "/var/lib/holocron"
+  # Bind IPv6 so the broker is reachable over Fly's .internal (6PN)
+  # network. The default :9092 binds IPv4-only and 6PN can't route to
+  # it. The value must be "[::]" with brackets because the daemon
+  # builds the listen address by string concatenation; "::" alone
+  # would produce the unparseable ":::9092".
+  HOLOCRON_LISTEN                 = "[::]:9092"
+
+  # JWT auth via the jk-auth-server JWKS. Served on 6PN; using the
+  # .internal hostname keeps the fetch off the public internet.
+  # jk-auth-server stamps iss=identity-platform (AUTH_JWT_ISSUER in
+  # its fly config) so the expected-issuer value is that string, not
+  # a URL.
+  HOLOCRON_AUTH_JWKS_URL          = "http://jk-auth-server.internal:8080/.well-known/jwks.json"
+  HOLOCRON_AUTH_EXPECTED_ISSUER   = "identity-platform"
+  # Clients request this via the RFC 8707 `resource` form parameter
+  # on their /oauth/token call (see ADR-0030 in identity-platform-go
+  # and scripts/register-oauth-client.sh). Match it exactly here.
+  HOLOCRON_AUTH_EXPECTED_AUDIENCE = "https://jk-holocron.internal"
+
+# The broker's data lives on one Fly Volume. Volume state is NOT
+# replicated by Fly across machines — losing the machine loses the
+# volume. The broker's answer to HA is Raft replication across
+# multiple machines, each with its own volume; the Phase 1 single-
+# node posture accepts the single-point-of-failure tradeoff.
+[mounts]
+  source      = "holocron_data"
+  destination = "/var/lib/holocron"
+  # fly volumes create holocron_data --region iad --size 1 -a jk-holocron
+  # Bump via `fly volumes extend <id> --size N`.
+
+# Wire protocol is raw TCP, not HTTP — a public Fly edge handler
+# ("http", "tls") cannot front it. For Phase 1 (private, 6PN-only)
+# [[services]] can be omitted entirely: machines accept TCP on
+# internal_port 9092 via .internal DNS without any explicit service
+# definition. Leaving the block in commented form so an operator
+# knows where to turn public TCP back on when needed.
+#
+# [[services]]
+#   protocol      = "tcp"
+#   internal_port = 9092
+#   [[services.ports]]
+#     port = 9092
+#   [[services.tcp_checks]]
+#     interval     = "15s"
+#     timeout      = "5s"
+#     grace_period = "10s"
+
+[[vm]]
+  size   = "shared-cpu-1x"
+  memory = "512mb"
