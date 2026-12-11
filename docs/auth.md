@@ -158,16 +158,49 @@ The reload is atomic — no in-flight handshake observes a half-loaded set. A re
 
 `--auth-denylist` requires `--auth-issuer-key` — a denylist has nothing to attach to without a verifier.
 
+## External OIDC issuers (JWKS mode)
+
+An alternative to running the operator-held Ed25519 issuer: verify RS256 JWTs issued by an external OpenID Connect / OAuth 2.0 authorization server that publishes its signing keys at a JWKS endpoint (RFC 7517). This is how Holocron integrates with [identity-platform-go](https://github.com/jedi-knights/identity-platform-go)'s `auth-server`, Auth0, Keycloak, or Google Identity Platform without the broker having to carry its own issuer.
+
+Enable it by setting three flags together — they are rejected individually:
+
+```bash
+holocrond \
+  --data-dir /var/lib/holocron \
+  --listen 0.0.0.0:9092 \
+  --auth-jwks-url https://auth.example.com/.well-known/jwks.json \
+  --auth-expected-issuer https://auth.example.com \
+  --auth-expected-audience holocron-broker
+```
+
+Behavior:
+
+- Fetches the JWKS once at startup; caches each RSA public key by its `kid`.
+- `Verify` is cache-only on the hot path. If a token arrives with a `kid` the verifier has not seen, it refreshes the JWKS once, retries, and rejects if still unknown.
+- Refreshes are throttled to one every 10s — garbage-`kid` traffic cannot amplify into traffic at the JWKS endpoint, and the gate counts whether the refresh succeeded or failed.
+- Only `RS256` is accepted. `alg: none` and the `HS256`-confusion attack are rejected by construction. Every token must carry a `kid`.
+- `iss` must equal `--auth-expected-issuer`. `aud` (either a string or an array) must contain `--auth-expected-audience`. Tokens missing `exp` are rejected; expired tokens are rejected (no leeway on the JWKS path yet).
+- Scopes are read from the standard RFC-8693 `scope` claim (space-delimited) and projected into `Principal.Scopes`. For authorization to work out of the box, register the broker-targeted client at the issuer with scopes shaped as `verb:resource` (`produce:events`, `consume:orders`) — the same shape the Ed25519 path uses.
+
+JWKS mode is **mutually exclusive** with `--auth-issuer-key`. Pick one issuer, not both.
+
+`--auth-denylist` is Ed25519-only for now. Combining it with `--auth-jwks-url` is a startup error rather than a silent no-op; the JWKS-side denylist option will land in a follow-up.
+
 ## Configuration reference
 
 | Flag | Env | Default | Purpose |
 |---|---|---|---|
-| `--auth-issuer-key` | `HOLOCRON_AUTH_ISSUER_KEY` | — | PEM-encoded PKIX Ed25519 public key. Presence enables JWT-required auth. |
-| `--auth-denylist` | `HOLOCRON_AUTH_DENYLIST` | — | Path to a denylist file (one subject per line). Reloaded on `SIGHUP`. Requires `--auth-issuer-key`. |
+| `--auth-issuer-key` | `HOLOCRON_AUTH_ISSUER_KEY` | — | PEM-encoded PKIX Ed25519 public key. Presence enables JWT-required auth (local issuer). |
+| `--auth-jwks-url` | `HOLOCRON_AUTH_JWKS_URL` | — | JWKS endpoint URL. Presence enables RS256 JWT auth against an external OIDC issuer. Mutually exclusive with `--auth-issuer-key`. |
+| `--auth-expected-issuer` | `HOLOCRON_AUTH_EXPECTED_ISSUER` | — | Required `iss` claim on JWKS-issued tokens. Required when `--auth-jwks-url` is set. |
+| `--auth-expected-audience` | `HOLOCRON_AUTH_EXPECTED_AUDIENCE` | — | Required `aud` claim identifying this broker. Required when `--auth-jwks-url` is set. |
+| `--auth-denylist` | `HOLOCRON_AUTH_DENYLIST` | — | Path to a denylist file (one subject per line). Reloaded on `SIGHUP`. Requires `--auth-issuer-key` (not yet wired into JWKS). |
 
 ## Limitations and roadmap
 
 - **No mTLS-CN-as-Principal mapping** — the design includes `--auth-mtls-cn-mapping` so a verified client cert's CN can serve as the Principal without a separate JWT. Carved out to a smaller follow-on PR.
 - **Per-account quotas and multi-tenancy — shipped.** The `holocron.account` claim now gates topic visibility, name namespacing (`<account>.*`), per-account produce/fetch quotas, per-account topic + partition caps, and per-account on-disk bytes caps. See [`roadmap.md`](roadmap.md#wave-1--production-readiness-shipped) and the `embed.WithAccount*` options.
-- **Single signing key.** Multi-key trust ("accept tokens signed by either the old or new key during rollover") is a planned follow-on. Today, rotating the operator key is a planned restart.
-- **Operator key sits on disk.** A KMS adapter (AWS KMS / Vault Transit) is on the radar — the `Signer` interface is shaped for it — but file-on-disk is the v1 default.
+- **Ed25519 path still single-key.** Multi-key trust for the local-issuer rollover case is a planned follow-on; the JWKS path already handles rotation through `kid` + lazy refresh.
+- **Denylist not yet wired into the JWKS verifier.** Ed25519 deployments keep the subject denylist; JWKS deployments reject the combination at startup until the option lands.
+- **No `holocron.account` mapping from JWKS tokens yet.** External OIDC issuers typically don't emit a `holocron.account` claim; account-scoping on JWKS tokens is a follow-up (map from `aud` or a configured claim).
+- **Operator key (Ed25519 path) sits on disk.** A KMS adapter (AWS KMS / Vault Transit) is on the radar — the `Signer` interface is shaped for it — but file-on-disk is the v1 default.
