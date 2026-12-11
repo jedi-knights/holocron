@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.144.1 (2026-12-11)
+
+### Bug Fixes
+
+- **auth:** retry JWKSVerifier initial fetch to absorb issuer cold start (0cb395f)
+
 ## 0.144.0 (2026-12-11)
 
 ### Features
