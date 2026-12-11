@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.142.0 (2026-12-11)
+
+### Features
+
+- **deploy:** fly.toml for single-node jk-holocron (f835401)
+
 ## 0.141.0 (2026-12-11)
 
 ### Features
