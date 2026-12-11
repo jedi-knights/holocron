@@ -55,6 +55,23 @@ const jwksFetchTimeout = 5 * time.Second
 // into an outbound HTTP call.
 const jwksRefreshCooldown = 10 * time.Second
 
+// jwksInitialRetryAttempts bounds the retry loop around the first
+// JWKS fetch at construction. Set so a cold issuer (e.g. a Fly app
+// with auto_stop_machines=stop that is suspended when the broker
+// boots) has time to wake and respond, bounded against a stuck
+// issuer wedging broker startup. OWASP A10 — no unbounded recovery
+// loop on external dependency.
+const jwksInitialRetryAttempts = 3
+
+// jwksInitialRetryBackoff is the base backoff between retry attempts
+// at construction. The 5s per-attempt HTTP timeout already gives the
+// cold issuer time to warm up; this backoff is a brief yield so a
+// just-failed attempt doesn't hammer the issuer with a reconnect
+// before its own listener loop has had a slice. Scales linearly with
+// attempt number so attempt N waits N*backoff; total worst-case wait
+// (fail × jwksInitialRetryAttempts) is bounded and small.
+const jwksInitialRetryBackoff = 100 * time.Millisecond
+
 // NewJWKSVerifier returns a verifier that accepts RS256 tokens signed
 // by any key currently published at jwksURL. Tokens whose iss does
 // not equal expectedIssuer or whose aud does not contain
@@ -76,7 +93,7 @@ func NewJWKSVerifier(jwksURL, expectedIssuer, expectedAudience string) (*JWKSVer
 		client:   &http.Client{Timeout: jwksFetchTimeout},
 		keys:     make(map[string]*rsa.PublicKey),
 	}
-	keys, err := v.fetchKeys(context.Background())
+	keys, err := v.fetchKeysWithRetry(context.Background())
 	if err != nil {
 		return nil, fmt.Errorf("auth: initial JWKS fetch: %w", err)
 	}
@@ -84,6 +101,36 @@ func NewJWKSVerifier(jwksURL, expectedIssuer, expectedAudience string) (*JWKSVer
 	// lastRefresh stays at its zero value — the cooldown throttles
 	// refreshes after the first unknown-kid, not from broker startup.
 	return v, nil
+}
+
+// fetchKeysWithRetry absorbs transient failures on the initial fetch
+// (Fly cold starts, DNS flakes, in-flight issuer rolling restart)
+// by retrying up to jwksInitialRetryAttempts times with a small
+// linear backoff between attempts. The lazy-refresh path invoked
+// from Verify stays single-attempt — that path is already gated by
+// jwksRefreshCooldown and runs at RPC time, where a stalled refresh
+// would compound latency for every caller.
+func (v *JWKSVerifier) fetchKeysWithRetry(ctx context.Context) (map[string]*rsa.PublicKey, error) {
+	var lastErr error
+	for attempt := 1; attempt <= jwksInitialRetryAttempts; attempt++ {
+		keys, err := v.fetchKeys(ctx)
+		if err == nil {
+			return keys, nil
+		}
+		lastErr = err
+		if attempt == jwksInitialRetryAttempts {
+			break
+		}
+		// Linear backoff keyed on attempt number, cancellable via
+		// ctx — a parent timeout cuts the retry loop short without
+		// waiting out the last sleep.
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(time.Duration(attempt) * jwksInitialRetryBackoff):
+		}
+	}
+	return nil, lastErr
 }
 
 // jwkDocument is the subset of RFC 7517 Holocron reads. Non-RSA
