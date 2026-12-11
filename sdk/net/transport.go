@@ -40,11 +40,11 @@ const subscribeBuffer = 256
 
 // Transport is a network sdk.Transport.
 type Transport struct {
-	addr        string
-	dialTimeout time.Duration
-	tlsConfig   *tls.Config
-	credential  sdk.Credential
-	clientID    string
+	addr             string
+	dialTimeout      time.Duration
+	tlsConfig        *tls.Config
+	credentialSource sdk.CredentialSource
+	clientID         string
 
 	mu         sync.Mutex
 	rpc        *connection // shared connection for unary RPCs (produce, metadata, commit, create)
@@ -106,7 +106,20 @@ func WithTLS(cfg *tls.Config) Option {
 //	    Bytes: token,
 //	})
 func WithCredential(cred sdk.Credential) Option {
-	return func(t *Transport) { t.credential = cred }
+	return func(t *Transport) { t.credentialSource = sdk.NewStaticCredentialSource(cred) }
+}
+
+// WithCredentialSource installs a dynamic credential source. The
+// Transport calls source.Credential(ctx) at every new connection's
+// handshake, so a short-lived token (OIDC access token, SPIFFE JWT,
+// etc.) can be refreshed transparently as connections cycle. Use the
+// sdk/oidc sub-package for the common OIDC client_credentials case.
+//
+// Mutually exclusive with WithCredential — the last option wins. If
+// both are omitted, the handshake sends CredentialNone, which the
+// broker accepts only when its verifier is AnonymousVerifier.
+func WithCredentialSource(source sdk.CredentialSource) Option {
+	return func(t *Transport) { t.credentialSource = source }
 }
 
 // WithClientID labels this Transport's connections with an advisory
@@ -885,6 +898,18 @@ func (t *Transport) dropRPC() {
 }
 
 func (t *Transport) dialAndHandshake(ctx context.Context) (*connection, error) {
+	// Fetch the credential FIRST, before dialing — a source that
+	// needs an upstream fetch (OIDC token endpoint) should fail
+	// without consuming a TCP connection we'd then have to close.
+	var cred sdk.Credential
+	if t.credentialSource != nil {
+		var err error
+		cred, err = t.credentialSource.Credential(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("net: fetch credential: %w", err)
+		}
+	}
+
 	d := stdnet.Dialer{Timeout: t.dialTimeout}
 	var raw stdnet.Conn
 	var err error
@@ -897,7 +922,7 @@ func (t *Transport) dialAndHandshake(ctx context.Context) (*connection, error) {
 	if err != nil {
 		return nil, fmt.Errorf("net: dial %s: %w", t.addr, err)
 	}
-	c := newConnection(raw, t.credential, t.clientID)
+	c := newConnection(raw, cred, t.clientID)
 	if err := c.handshake(); err != nil {
 		_ = c.close()
 		return nil, err
