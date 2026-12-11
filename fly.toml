@@ -10,9 +10,8 @@
 # - 3-node Raft cluster. Needs stable per-machine --peers wiring
 #   (fly-machine .vm.<region>.internal DNS + --bootstrap on one),
 #   one Fly Volume per machine, and cluster TLS (mandatory mTLS).
-# - Metrics listener and admin inspection API. Both exist in the
-#   broker (--metrics-listen, --admin-listen) and can be turned on
-#   with env vars + an additional [[services]] block when needed.
+# - Metrics listener. The broker exposes --metrics-listen; wire it
+#   when a Prometheus scrape target becomes useful.
 
 app            = "jk-holocron"
 primary_region = "iad"
@@ -48,6 +47,19 @@ kill_timeout   = "30s"
   # on their /oauth/token call (see ADR-0030 in identity-platform-go
   # and scripts/register-oauth-client.sh). Match it exactly here.
   HOLOCRON_AUTH_EXPECTED_AUDIENCE = "https://jk-holocron.internal"
+
+  # Admin inspection API (/api/v1/*) for the holocron-ui dashboard.
+  # Bound on 6PN only — no public TCP service is defined below, so
+  # only apps in the same Fly org can reach it. The dashboard runs
+  # as jk-holocron-ui and talks to this listener over .internal.
+  #
+  # ADMIN_ALLOW_ANONYMOUS acknowledges the no-auth posture: the
+  # 6PN boundary is the auth boundary here. When a token story for
+  # the admin listener lands (OIDC source paired with an admin:*
+  # scope, or a static operator token), drop this flag and set
+  # HOLOCRON_ADMIN_* TLS + credential plumbing instead.
+  HOLOCRON_ADMIN_LISTEN           = "[::]:9094"
+  HOLOCRON_ADMIN_ALLOW_ANONYMOUS  = "true"
 
 # The broker's data lives on one Fly Volume. Volume state is NOT
 # replicated by Fly across machines — losing the machine loses the
