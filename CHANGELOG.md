@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.144.0 (2026-12-11)
+
+### Features
+
+- **examples:** oidc-roundtrip end-to-end smoke test (3714ad7)
+
 ## 0.143.0 (2026-12-11)
 
 ### Features
