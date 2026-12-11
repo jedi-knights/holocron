@@ -61,6 +61,7 @@ func run(args []string) error {
 	authJWKSURL := fs.String("auth-jwks-url", envOrDefault("HOLOCRON_AUTH_JWKS_URL", ""), "URL of a JWKS endpoint (RFC 7517) — presence enables RS256 JWT auth against an external OIDC issuer; mutually exclusive with --auth-issuer-key")
 	authExpectedIssuer := fs.String("auth-expected-issuer", envOrDefault("HOLOCRON_AUTH_EXPECTED_ISSUER", ""), "required iss claim for JWKS-issued tokens (must equal the external issuer URL)")
 	authExpectedAudience := fs.String("auth-expected-audience", envOrDefault("HOLOCRON_AUTH_EXPECTED_AUDIENCE", ""), "required aud claim for JWKS-issued tokens (identifies this broker to the issuer)")
+	authAccountClaim := fs.String("auth-account-claim", envOrDefault("HOLOCRON_AUTH_ACCOUNT_CLAIM", ""), "name of the JWT claim whose string value becomes Principal.Account on JWKS-issued tokens (empty disables account projection)")
 	authDenylist := fs.String("auth-denylist", envOrDefault("HOLOCRON_AUTH_DENYLIST", ""), "path to a denylist file (one subject per line); reloaded on SIGHUP")
 	mqttListen := fs.String("mqtt-listen", envOrDefault("HOLOCRON_MQTT_LISTEN", ""), "TCP address for the MQTT 5.0 listener (empty disables MQTT; conventional value is :1883)")
 	mqttTLSCert := fs.String("mqtt-tls-cert", envOrDefault("HOLOCRON_MQTT_TLS_CERT", ""), "PEM cert chain for the MQTT listener (presence enables TLS — conventional MQTT TLS port is :8883)")
@@ -100,7 +101,7 @@ func run(args []string) error {
 		return errors.New("--cluster-tls-* flags require --cluster (cluster TLS protects the Raft transport, which only runs in cluster mode)")
 	}
 
-	authVerifier, denylist, err := loadAuthVerifier(*authIssuerKey, *authJWKSURL, *authExpectedIssuer, *authExpectedAudience, *authDenylist)
+	authVerifier, denylist, err := loadAuthVerifier(*authIssuerKey, *authJWKSURL, *authExpectedIssuer, *authExpectedAudience, *authAccountClaim, *authDenylist)
 	if err != nil {
 		return err
 	}
@@ -472,9 +473,9 @@ func loadClusterTLS(cert, key, ca, serverName string) (*tls.Config, error) {
 //   - --auth-denylist requires some verifier and composes with either
 //     scheme; the denylist is consulted on every Verify so a SIGHUP
 //     reload propagates without rebuilding the verifier.
-func loadAuthVerifier(issuerKeyPath, jwksURL, expectedIssuer, expectedAudience, denylistPath string) (auth.TokenVerifier, *auth.MemoryDenyList, error) {
+func loadAuthVerifier(issuerKeyPath, jwksURL, expectedIssuer, expectedAudience, accountClaim, denylistPath string) (auth.TokenVerifier, *auth.MemoryDenyList, error) {
 	noVerifier := issuerKeyPath == "" && jwksURL == ""
-	noAuthFlags := noVerifier && denylistPath == "" && expectedIssuer == "" && expectedAudience == ""
+	noAuthFlags := noVerifier && denylistPath == "" && expectedIssuer == "" && expectedAudience == "" && accountClaim == ""
 	if noAuthFlags {
 		return nil, nil, nil
 	}
@@ -484,6 +485,9 @@ func loadAuthVerifier(issuerKeyPath, jwksURL, expectedIssuer, expectedAudience, 
 	}
 	if jwksURL == "" && (expectedIssuer != "" || expectedAudience != "") {
 		return nil, nil, errors.New("--auth-expected-issuer and --auth-expected-audience require --auth-jwks-url")
+	}
+	if jwksURL == "" && accountClaim != "" {
+		return nil, nil, errors.New("--auth-account-claim requires --auth-jwks-url (Ed25519 tokens carry holocron.account directly)")
 	}
 	if noVerifier {
 		return nil, nil, errors.New("--auth-denylist requires either --auth-issuer-key or --auth-jwks-url (a denylist has nothing to attach to without a verifier)")
@@ -504,6 +508,9 @@ func loadAuthVerifier(issuerKeyPath, jwksURL, expectedIssuer, expectedAudience, 
 			}
 			denylist = auth.NewMemoryDenyList(subjects...)
 			opts = append(opts, auth.WithJWKSDenyList(denylist))
+		}
+		if accountClaim != "" {
+			opts = append(opts, auth.WithJWKSAccountClaim(accountClaim))
 		}
 		v, err := auth.NewJWKSVerifier(jwksURL, expectedIssuer, expectedAudience, opts...)
 		if err != nil {

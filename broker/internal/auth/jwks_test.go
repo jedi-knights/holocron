@@ -709,3 +709,139 @@ func TestJWKSVerifier_DenyList_SIGHUPReloadReflected(t *testing.T) {
 		t.Errorf("error %q does not identify the denylist rejection", err)
 	}
 }
+
+func TestJWKSVerifier_AccountClaim_PopulatesPrincipalAccount(t *testing.T) {
+	// Arrange — external issuers don't emit `holocron.account` but
+	// typically have some tenant-identifying claim (`org_id`,
+	// `tenant`, `accountId`). The operator picks the claim name;
+	// the verifier projects its string value onto Principal.Account,
+	// which is what the broker's multi-tenancy enforcement reads.
+	const (
+		issuer   = "https://jk-api-gateway.fly.dev"
+		audience = "holocron-broker"
+	)
+	ji := newJWKSTestIssuer(t, issuer, audience)
+	v, err := auth.NewJWKSVerifier(
+		ji.jwksURL(), issuer, audience,
+		auth.WithJWKSAccountClaim("tenant"),
+	)
+	if err != nil {
+		t.Fatalf("NewJWKSVerifier: %v", err)
+	}
+
+	claims := ji.happyClaims("svc-01")
+	claims["tenant"] = "acme-corp"
+	token := ji.sign(ji.happyHeader(), claims)
+
+	// Act
+	p, err := v.Verify(auth.Credential{Kind: auth.CredentialJWT, Bytes: token})
+
+	// Assert
+	if err != nil {
+		t.Fatalf("Verify: %v", err)
+	}
+	if p.Account != "acme-corp" {
+		t.Errorf("Account = %q, want acme-corp", p.Account)
+	}
+	if p.Subject != "svc-01" {
+		t.Errorf("Subject = %q, want svc-01 (unchanged)", p.Subject)
+	}
+}
+
+func TestJWKSVerifier_AccountClaim_AbsentClaimLeavesAccountEmpty(t *testing.T) {
+	// Arrange — the account-claim option is configured, but the
+	// token doesn't carry that claim. Policy: silent empty rather
+	// than hard rejection, because the operator may legitimately
+	// want unaccounted machine-to-machine tokens alongside
+	// tenant-scoped ones (e.g. a shared-admin surface).
+	const (
+		issuer   = "https://jk-api-gateway.fly.dev"
+		audience = "holocron-broker"
+	)
+	ji := newJWKSTestIssuer(t, issuer, audience)
+	v, err := auth.NewJWKSVerifier(
+		ji.jwksURL(), issuer, audience,
+		auth.WithJWKSAccountClaim("tenant"),
+	)
+	if err != nil {
+		t.Fatalf("NewJWKSVerifier: %v", err)
+	}
+	token := ji.mint("svc-01", nil, time.Now().Add(5*time.Minute))
+
+	// Act
+	p, err := v.Verify(auth.Credential{Kind: auth.CredentialJWT, Bytes: token})
+
+	// Assert
+	if err != nil {
+		t.Fatalf("Verify: %v", err)
+	}
+	if p.Account != "" {
+		t.Errorf("Account = %q, want empty (claim absent)", p.Account)
+	}
+}
+
+func TestJWKSVerifier_AccountClaim_NonStringClaimRejected(t *testing.T) {
+	// Arrange — an issuer bug or misconfiguration sends a non-string
+	// value for the account claim. Fail loudly so the operator sees
+	// the shape mismatch rather than silently falling back to empty
+	// account (which bypasses tenant enforcement).
+	const (
+		issuer   = "https://jk-api-gateway.fly.dev"
+		audience = "holocron-broker"
+	)
+	ji := newJWKSTestIssuer(t, issuer, audience)
+	v, err := auth.NewJWKSVerifier(
+		ji.jwksURL(), issuer, audience,
+		auth.WithJWKSAccountClaim("tenant"),
+	)
+	if err != nil {
+		t.Fatalf("NewJWKSVerifier: %v", err)
+	}
+
+	claims := ji.happyClaims("svc-01")
+	claims["tenant"] = 42 // number, not string
+	token := ji.sign(ji.happyHeader(), claims)
+
+	// Act
+	_, err = v.Verify(auth.Credential{Kind: auth.CredentialJWT, Bytes: token})
+
+	// Assert
+	if err == nil {
+		t.Fatal("expected error for non-string account claim")
+	}
+	if !strings.Contains(err.Error(), "account claim") {
+		t.Errorf("error %q does not identify the account-claim shape mismatch", err)
+	}
+}
+
+func TestJWKSVerifier_AccountClaim_UnsetLeavesAccountEmpty(t *testing.T) {
+	// Arrange — regression: when no WithJWKSAccountClaim option is
+	// supplied, the verifier never looks at any tenant claim and
+	// returns empty Account exactly as it did before this feature
+	// landed. External-OIDC deployments that don't want tenant
+	// scoping see no behavior change.
+	const (
+		issuer   = "https://jk-api-gateway.fly.dev"
+		audience = "holocron-broker"
+	)
+	ji := newJWKSTestIssuer(t, issuer, audience)
+	v, err := auth.NewJWKSVerifier(ji.jwksURL(), issuer, audience)
+	if err != nil {
+		t.Fatalf("NewJWKSVerifier: %v", err)
+	}
+
+	claims := ji.happyClaims("svc-01")
+	claims["tenant"] = "acme-corp" // present on the token but not consulted
+	token := ji.sign(ji.happyHeader(), claims)
+
+	// Act
+	p, err := v.Verify(auth.Credential{Kind: auth.CredentialJWT, Bytes: token})
+
+	// Assert
+	if err != nil {
+		t.Fatalf("Verify: %v", err)
+	}
+	if p.Account != "" {
+		t.Errorf("Account = %q, want empty (feature not opted into)", p.Account)
+	}
+}
