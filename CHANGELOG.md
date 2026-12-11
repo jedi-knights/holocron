@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.147.0 (2026-12-11)
+
+### Features
+
+- **deploy:** enable admin inspection API on jk-holocron (02fc0ec)
+
 ## 0.146.0 (2026-12-11)
 
 ### Features
