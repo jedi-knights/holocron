@@ -1,6 +1,7 @@
 package sdk
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -8,6 +9,42 @@ import (
 
 	"github.com/jedi-knights/holocron/proto"
 )
+
+// CredentialSource produces a Credential on demand, possibly fetching
+// or refreshing it from an upstream issuer. The Transport invokes
+// Credential at every new connection's handshake, so a short-lived
+// token (e.g. an OIDC access token with a 5-minute exp) can be
+// refreshed transparently as connections cycle.
+//
+// Implementations must be safe for concurrent use — Transport dial
+// paths can be entered from multiple goroutines at once.
+//
+// For a long-lived token or a token that never changes, wrap it with
+// NewStaticCredentialSource. For OIDC client_credentials flows, see
+// the sdk/oidc sub-package.
+type CredentialSource interface {
+	Credential(ctx context.Context) (Credential, error)
+}
+
+// StaticCredentialSource adapts a fixed Credential to the
+// CredentialSource interface. Use this to pass a long-lived token
+// through the WithCredentialSource transport option; prefer the
+// sugared net.WithCredential for the common case.
+type StaticCredentialSource struct {
+	cred Credential
+}
+
+// NewStaticCredentialSource returns a CredentialSource that always
+// returns cred.
+func NewStaticCredentialSource(cred Credential) *StaticCredentialSource {
+	return &StaticCredentialSource{cred: cred}
+}
+
+// Credential implements CredentialSource. The context is ignored —
+// a static credential needs no I/O.
+func (s *StaticCredentialSource) Credential(context.Context) (Credential, error) {
+	return s.cred, nil
+}
 
 // Credential identifies a client at handshake. The Kind tags the
 // payload format; Bytes is opaque to the SDK — the broker's

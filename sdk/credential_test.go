@@ -1,6 +1,7 @@
 package sdk_test
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"testing"
@@ -8,6 +9,28 @@ import (
 	"github.com/jedi-knights/holocron/proto"
 	"github.com/jedi-knights/holocron/sdk"
 )
+
+func TestStaticCredentialSource_ReturnsWrappedCredential(t *testing.T) {
+	// Arrange
+	want := sdk.JWTCredential([]byte("eyJhbGciOiJFZERTQSJ9.eyJzdWIiOiJhbGljZSJ9.sig"))
+	src := sdk.NewStaticCredentialSource(want)
+
+	// Act
+	got, err := src.Credential(context.Background())
+
+	// Assert
+	if err != nil {
+		t.Fatalf("Credential: %v", err)
+	}
+	if got.Kind != want.Kind || string(got.Bytes) != string(want.Bytes) {
+		t.Errorf("got %+v, want %+v", got, want)
+	}
+}
+
+// Compile-time check — if StaticCredentialSource ever drifts away
+// from the interface, this fails at build time with a type error
+// instead of surfacing as a runtime assertion panic inside transport.
+var _ sdk.CredentialSource = (*sdk.StaticCredentialSource)(nil)
 
 func TestAPIKeyCredential(t *testing.T) {
 	// Arrange / Act
