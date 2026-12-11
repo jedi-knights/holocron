@@ -58,7 +58,7 @@ What's shipped today:
 - Consumer groups with range-assignment rebalancing
 - Multi-node clusters with Raft leader election and replication (`--cluster`)
 - TLS — server, optional or required mTLS for clients, mandatory mTLS for inter-node Raft; cert hot-reload on `SIGHUP`
-- **Auth + ACLs** — Ed25519-signed JWT credentials, scoped per-topic authorization (produce / consume / admin), denylist with SIGHUP reload, `holocronctl auth issue` / `inspect`
+- **Auth + ACLs** — JWT credentials (operator-held Ed25519 issuer *or* external OIDC via JWKS, e.g. identity-platform-go / Auth0 / Keycloak), scoped per-topic authorization (produce / consume / admin), denylist with SIGHUP reload (Ed25519 path), `holocronctl auth issue` / `inspect`
 - **Multi-tenancy** — account-scoped topics, per-account produce/fetch quotas, per-account topic + partition caps, per-account on-disk bytes cap
 - Idempotent producer with persistent broker-side dedup
 - Connect-style source/sink connector framework with reference connectors
