@@ -49,17 +49,14 @@ kill_timeout   = "30s"
   HOLOCRON_AUTH_EXPECTED_AUDIENCE = "https://jk-holocron.internal"
 
   # Admin inspection API (/api/v1/*) for the holocron-ui dashboard.
-  # Bound on 6PN only — no public TCP service is defined below, so
-  # only apps in the same Fly org can reach it. The dashboard runs
-  # as jk-holocron-ui and talks to this listener over .internal.
-  #
-  # ADMIN_ALLOW_ANONYMOUS acknowledges the no-auth posture: the
-  # 6PN boundary is the auth boundary here. When a token story for
-  # the admin listener lands (OIDC source paired with an admin:*
-  # scope, or a static operator token), drop this flag and set
-  # HOLOCRON_ADMIN_* TLS + credential plumbing instead.
+  # Bound on 6PN only — no public TCP service is defined below. The
+  # daemon automatically installs the same JWKS verifier used for
+  # the wire listener (HOLOCRON_AUTH_JWKS_URL above) onto the admin
+  # listener when ALLOW_ANONYMOUS is not set, so every /api/v1/*
+  # request must now present a valid Bearer token with admin:* in
+  # the scope claim. jk-holocron-ui mints that token via OIDC
+  # client_credentials (HOLOCRON_OAUTH_* secrets on the UI app).
   HOLOCRON_ADMIN_LISTEN           = "[::]:9094"
-  HOLOCRON_ADMIN_ALLOW_ANONYMOUS  = "true"
 
 # The broker's data lives on one Fly Volume. Volume state is NOT
 # replicated by Fly across machines — losing the machine loses the
