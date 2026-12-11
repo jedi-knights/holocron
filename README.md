@@ -157,6 +157,9 @@ The daemon reads each setting from a flag, with a `HOLOCRON_*` environment varia
 | `HOLOCRON_DATA_DIR` | `/var/lib/holocron` | Disk-backed storage location. |
 | `HOLOCRON_LISTEN` | `:9092` | Wire-protocol bind address. |
 | `HOLOCRON_TLS_CERT` / `HOLOCRON_TLS_KEY` | — | Enable TLS on the wire listener. |
+| `HOLOCRON_AUTH_ISSUER_KEY` | — | PEM Ed25519 public key — enables local-issuer JWT auth. |
+| `HOLOCRON_AUTH_JWKS_URL` | — | JWKS endpoint URL — enables RS256 JWT auth against an external OIDC issuer (mutually exclusive with `HOLOCRON_AUTH_ISSUER_KEY`). See [auth.md](docs/auth.md#external-oidc-issuers-jwks-mode). |
+| `HOLOCRON_AUTH_EXPECTED_ISSUER` / `HOLOCRON_AUTH_EXPECTED_AUDIENCE` | — | Required `iss` / `aud` claims when `HOLOCRON_AUTH_JWKS_URL` is set. |
 
 Cluster mode, Raft TLS, retention, and the full configuration surface are documented in the [**Operator guide**](docs/operator-guide.md). For TLS specifically, see [**TLS**](docs/tls.md).
 

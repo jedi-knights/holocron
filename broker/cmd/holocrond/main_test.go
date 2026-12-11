@@ -3,13 +3,20 @@ package main
 import (
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/rsa"
 	"crypto/x509"
+	"encoding/base64"
+	"encoding/json"
 	"encoding/pem"
+	"math/big"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/jedi-knights/holocron/broker/internal/auth"
 	"github.com/jedi-knights/holocron/broker/internal/tlsconfig/tlstest"
 )
 
@@ -446,4 +453,228 @@ func TestRun_AdminListenBadAddr(t *testing.T) {
 	if !strings.Contains(err.Error(), "admin listen") {
 		t.Errorf("expected error wrapped with \"admin listen:\", got %q", err)
 	}
+}
+
+// --- JWKS (external OIDC issuer) flag validation ---
+//
+// The JWKS auth scheme accepts RS256 JWTs signed by a key published
+// at a remote JWKS endpoint. Flag validation must fail fast — like
+// every other auth-mode gate — so the daemon never starts with an
+// incoherent JWKS configuration.
+
+func TestRun_AuthJWKSMutuallyExclusiveWithIssuerKey(t *testing.T) {
+	// Arrange
+	keyPath := writeEd25519PublicKeyPEM(t)
+
+	// Act
+	err := run([]string{
+		"--memory", "--listen=:0",
+		"--auth-issuer-key", keyPath,
+		"--auth-jwks-url", "https://example.invalid/jwks",
+		"--auth-expected-issuer", "https://example.invalid",
+		"--auth-expected-audience", "holocron-broker",
+	})
+
+	// Assert
+	if err == nil {
+		t.Fatal("expected error when --auth-issuer-key and --auth-jwks-url are both set, got nil")
+	}
+	if !strings.Contains(err.Error(), "mutually exclusive") {
+		t.Errorf("expected mutually-exclusive error, got %q", err)
+	}
+}
+
+func TestRun_AuthJWKSRequiresExpectedIssuer(t *testing.T) {
+	// Act
+	err := run([]string{
+		"--memory", "--listen=:0",
+		"--auth-jwks-url", "https://example.invalid/jwks",
+		"--auth-expected-audience", "holocron-broker",
+	})
+
+	// Assert
+	if err == nil {
+		t.Fatal("expected error when --auth-jwks-url is set without --auth-expected-issuer, got nil")
+	}
+	if !strings.Contains(err.Error(), "--auth-expected-issuer") {
+		t.Errorf("expected error to mention --auth-expected-issuer, got %q", err)
+	}
+}
+
+func TestRun_AuthJWKSRequiresExpectedAudience(t *testing.T) {
+	// Act
+	err := run([]string{
+		"--memory", "--listen=:0",
+		"--auth-jwks-url", "https://example.invalid/jwks",
+		"--auth-expected-issuer", "https://example.invalid",
+	})
+
+	// Assert
+	if err == nil {
+		t.Fatal("expected error when --auth-jwks-url is set without --auth-expected-audience, got nil")
+	}
+	if !strings.Contains(err.Error(), "--auth-expected-audience") {
+		t.Errorf("expected error to mention --auth-expected-audience, got %q", err)
+	}
+}
+
+func TestRun_AuthExpectedIssuerOrphan(t *testing.T) {
+	// Act — issuer set without the URL that would make it meaningful.
+	err := run([]string{
+		"--memory", "--listen=:0",
+		"--auth-expected-issuer", "https://example.invalid",
+	})
+
+	// Assert
+	if err == nil {
+		t.Fatal("expected error when --auth-expected-issuer is set without --auth-jwks-url, got nil")
+	}
+	if !strings.Contains(err.Error(), "--auth-jwks-url") {
+		t.Errorf("expected error to mention --auth-jwks-url, got %q", err)
+	}
+}
+
+func TestRun_AuthExpectedAudienceOrphan(t *testing.T) {
+	// Act
+	err := run([]string{
+		"--memory", "--listen=:0",
+		"--auth-expected-audience", "holocron-broker",
+	})
+
+	// Assert
+	if err == nil {
+		t.Fatal("expected error when --auth-expected-audience is set without --auth-jwks-url, got nil")
+	}
+	if !strings.Contains(err.Error(), "--auth-jwks-url") {
+		t.Errorf("expected error to mention --auth-jwks-url, got %q", err)
+	}
+}
+
+func TestRun_AuthJWKSRequiresListener(t *testing.T) {
+	// Arrange — a reachable JWKS so construction would otherwise succeed.
+	url := startJWKSTestServer(t)
+
+	// Act
+	err := run([]string{
+		"--memory", "--listen=",
+		"--auth-jwks-url", url,
+		"--auth-expected-issuer", "https://example.invalid",
+		"--auth-expected-audience", "holocron-broker",
+	})
+
+	// Assert
+	if err == nil {
+		t.Fatal("expected error when JWKS auth supplied without --listen, got nil")
+	}
+	if !strings.Contains(err.Error(), "listen") {
+		t.Errorf("expected error to mention --listen, got %q", err)
+	}
+}
+
+func TestRun_AuthJWKSUnreachable(t *testing.T) {
+	// Arrange — a port nothing is listening on.
+	const unreachable = "http://127.0.0.1:1/jwks"
+
+	// Act
+	err := run([]string{
+		"--memory", "--listen=:0",
+		"--auth-jwks-url", unreachable,
+		"--auth-expected-issuer", "https://example.invalid",
+		"--auth-expected-audience", "holocron-broker",
+	})
+
+	// Assert
+	if err == nil {
+		t.Fatal("expected error when JWKS endpoint unreachable, got nil")
+	}
+	if !strings.Contains(err.Error(), "--auth-jwks-url") {
+		t.Errorf("expected error wrapped with --auth-jwks-url, got %q", err)
+	}
+}
+
+func TestRun_AuthJWKSWithDenylistRejected(t *testing.T) {
+	// Arrange — denylist is Ed25519-only for now; combining with
+	// JWKS must fail fast with a clear message rather than silently
+	// building a verifier that ignores the denylist.
+	url := startJWKSTestServer(t)
+	denylistPath := filepath.Join(t.TempDir(), "deny.txt")
+	if err := os.WriteFile(denylistPath, []byte("alice\n"), 0o600); err != nil {
+		t.Fatalf("write denylist: %v", err)
+	}
+
+	// Act
+	err := run([]string{
+		"--memory", "--listen=:0",
+		"--auth-jwks-url", url,
+		"--auth-expected-issuer", "https://example.invalid",
+		"--auth-expected-audience", "holocron-broker",
+		"--auth-denylist", denylistPath,
+	})
+
+	// Assert
+	if err == nil {
+		t.Fatal("expected error when --auth-denylist combined with JWKS, got nil")
+	}
+	if !strings.Contains(err.Error(), "denylist") {
+		t.Errorf("expected error to mention denylist, got %q", err)
+	}
+}
+
+// TestLoadAuthVerifier_JWKSHappyPath exercises loadAuthVerifier
+// directly so we can observe the returned verifier without having to
+// start the broker and send traffic to it.
+func TestLoadAuthVerifier_JWKSHappyPath(t *testing.T) {
+	// Arrange
+	url := startJWKSTestServer(t)
+
+	// Act
+	v, denylist, err := loadAuthVerifier("", url, "https://example.invalid", "holocron-broker", "")
+
+	// Assert
+	if err != nil {
+		t.Fatalf("loadAuthVerifier: %v", err)
+	}
+	if _, ok := v.(*auth.JWKSVerifier); !ok {
+		t.Errorf("expected *auth.JWKSVerifier, got %T", v)
+	}
+	if denylist != nil {
+		t.Errorf("expected nil denylist for JWKS path, got %v", denylist)
+	}
+	if got := authSchemeDescription(v); got != "jwt-rs256-jwks" {
+		t.Errorf("authSchemeDescription = %q, want %q", got, "jwt-rs256-jwks")
+	}
+}
+
+// startJWKSTestServer runs an in-process httptest server that serves
+// a valid JWKS containing one RSA key. It exists so daemon-level
+// flag tests can point --auth-jwks-url at a reachable endpoint
+// without tokens — the tests validate flag wiring, not verification.
+func startJWKSTestServer(t *testing.T) string {
+	t.Helper()
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("rsa.GenerateKey: %v", err)
+	}
+	doc := map[string]any{
+		"keys": []map[string]any{
+			{
+				"kty": "RSA",
+				"kid": "k1",
+				"use": "sig",
+				"alg": "RS256",
+				"n":   base64.RawURLEncoding.EncodeToString(key.N.Bytes()),
+				"e":   base64.RawURLEncoding.EncodeToString(big.NewInt(int64(key.E)).Bytes()),
+			},
+		},
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/.well-known/jwks.json", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if err := json.NewEncoder(w).Encode(doc); err != nil {
+			t.Errorf("encode jwks: %v", err)
+		}
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	return srv.URL + "/.well-known/jwks.json"
 }

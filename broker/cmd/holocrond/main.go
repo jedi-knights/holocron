@@ -58,6 +58,9 @@ func run(args []string) error {
 	clusterTLSCA := fs.String("cluster-tls-ca", envOrDefault("HOLOCRON_CLUSTER_TLS_CA", ""), "PEM CA bundle that signs every peer's cert; used for both inbound and outbound verification")
 	clusterTLSServerName := fs.String("cluster-tls-server-name", envOrDefault("HOLOCRON_CLUSTER_TLS_SERVER_NAME", ""), "expected SAN on peer certs when dialing (override only when peer certs do not carry their bind addresses)")
 	authIssuerKey := fs.String("auth-issuer-key", envOrDefault("HOLOCRON_AUTH_ISSUER_KEY", ""), "PEM-encoded Ed25519 public key (PKIX) — presence enables JWT-required auth on the wire listener")
+	authJWKSURL := fs.String("auth-jwks-url", envOrDefault("HOLOCRON_AUTH_JWKS_URL", ""), "URL of a JWKS endpoint (RFC 7517) — presence enables RS256 JWT auth against an external OIDC issuer; mutually exclusive with --auth-issuer-key")
+	authExpectedIssuer := fs.String("auth-expected-issuer", envOrDefault("HOLOCRON_AUTH_EXPECTED_ISSUER", ""), "required iss claim for JWKS-issued tokens (must equal the external issuer URL)")
+	authExpectedAudience := fs.String("auth-expected-audience", envOrDefault("HOLOCRON_AUTH_EXPECTED_AUDIENCE", ""), "required aud claim for JWKS-issued tokens (identifies this broker to the issuer)")
 	authDenylist := fs.String("auth-denylist", envOrDefault("HOLOCRON_AUTH_DENYLIST", ""), "path to a denylist file (one subject per line); reloaded on SIGHUP")
 	mqttListen := fs.String("mqtt-listen", envOrDefault("HOLOCRON_MQTT_LISTEN", ""), "TCP address for the MQTT 5.0 listener (empty disables MQTT; conventional value is :1883)")
 	mqttTLSCert := fs.String("mqtt-tls-cert", envOrDefault("HOLOCRON_MQTT_TLS_CERT", ""), "PEM cert chain for the MQTT listener (presence enables TLS — conventional MQTT TLS port is :8883)")
@@ -97,12 +100,12 @@ func run(args []string) error {
 		return errors.New("--cluster-tls-* flags require --cluster (cluster TLS protects the Raft transport, which only runs in cluster mode)")
 	}
 
-	authVerifier, denylist, err := loadAuthVerifier(*authIssuerKey, *authDenylist)
+	authVerifier, denylist, err := loadAuthVerifier(*authIssuerKey, *authJWKSURL, *authExpectedIssuer, *authExpectedAudience, *authDenylist)
 	if err != nil {
 		return err
 	}
 	if authVerifier != nil && *listen == "" {
-		return errors.New("--auth-issuer-key requires --listen (auth applies to the wire listener; it cannot be configured without one)")
+		return errors.New("--auth-* flags require --listen (auth applies to the wire listener; it cannot be configured without one)")
 	}
 
 	adminCORS := splitCommaList(*adminCORSOrigins)
@@ -451,19 +454,57 @@ func loadClusterTLS(cert, key, ca, serverName string) (*tls.Config, error) {
 // flags. Returns (nil, nil, nil) when no auth flag is set —
 // AnonymousVerifier remains the default.
 //
+// Two auth schemes are supported and are mutually exclusive:
+//
+//   - --auth-issuer-key: Ed25519-signed JWTs verified against a
+//     locally-held PEM public key. Suitable for deployments where
+//     the operator runs their own issuer (holocronctl auth issue).
+//   - --auth-jwks-url: RS256-signed JWTs verified against a JWKS
+//     endpoint published by an external OIDC authorization server
+//     (identity-platform-go, Auth0, Keycloak, Google Identity
+//     Platform). Requires --auth-expected-issuer and
+//     --auth-expected-audience so iss/aud claims are strictly bound.
+//
 // Validation rules:
-//   - --auth-denylist without --auth-issuer-key is rejected (a
-//     denylist needs a verifier to attach to; AnonymousVerifier
-//     ignores its credential).
-//   - --auth-issuer-key must point at a PEM-encoded PKIX Ed25519
-//     public key — exactly the format `openssl genpkey -algorithm
-//     Ed25519` produces (its public-key counterpart).
-func loadAuthVerifier(issuerKeyPath, denylistPath string) (auth.TokenVerifier, *auth.MemoryDenyList, error) {
-	if issuerKeyPath == "" && denylistPath == "" {
+//   - The two schemes are mutually exclusive.
+//   - --auth-expected-issuer / --auth-expected-audience are orphan
+//     flags without --auth-jwks-url.
+//   - --auth-denylist requires some verifier. The denylist is
+//     currently wired only into the Ed25519 verifier; combining it
+//     with --auth-jwks-url is a startup error until the option
+//     lands in the JWKS path.
+func loadAuthVerifier(issuerKeyPath, jwksURL, expectedIssuer, expectedAudience, denylistPath string) (auth.TokenVerifier, *auth.MemoryDenyList, error) {
+	noVerifier := issuerKeyPath == "" && jwksURL == ""
+	noAuthFlags := noVerifier && denylistPath == "" && expectedIssuer == "" && expectedAudience == ""
+	if noAuthFlags {
 		return nil, nil, nil
 	}
-	if issuerKeyPath == "" {
-		return nil, nil, errors.New("--auth-denylist requires --auth-issuer-key (a denylist has nothing to attach to without a verifier)")
+
+	if issuerKeyPath != "" && jwksURL != "" {
+		return nil, nil, errors.New("--auth-issuer-key and --auth-jwks-url are mutually exclusive (pick one auth scheme)")
+	}
+	if jwksURL == "" && (expectedIssuer != "" || expectedAudience != "") {
+		return nil, nil, errors.New("--auth-expected-issuer and --auth-expected-audience require --auth-jwks-url")
+	}
+	if noVerifier {
+		return nil, nil, errors.New("--auth-denylist requires either --auth-issuer-key or --auth-jwks-url (a denylist has nothing to attach to without a verifier)")
+	}
+	if jwksURL != "" && denylistPath != "" {
+		return nil, nil, errors.New("--auth-denylist is not yet wired into the JWKS verifier; use --auth-issuer-key or remove --auth-denylist")
+	}
+
+	if jwksURL != "" {
+		if expectedIssuer == "" {
+			return nil, nil, errors.New("--auth-jwks-url requires --auth-expected-issuer")
+		}
+		if expectedAudience == "" {
+			return nil, nil, errors.New("--auth-jwks-url requires --auth-expected-audience")
+		}
+		v, err := auth.NewJWKSVerifier(jwksURL, expectedIssuer, expectedAudience)
+		if err != nil {
+			return nil, nil, fmt.Errorf("--auth-jwks-url: %w", err)
+		}
+		return v, nil, nil
 	}
 
 	pubKey, err := loadEd25519PublicKey(issuerKeyPath)
@@ -533,15 +574,18 @@ func readDenylistFile(path string) ([]string, error) {
 
 // authSchemeDescription summarises the wire-listener auth posture for
 // the startup banner: "anonymous" when no verifier is configured,
-// "jwt" when the Ed25519 verifier is in place. Future verifiers
-// (mTLS-CN, OIDC) extend this map.
+// "jwt-ed25519" when the local-key verifier is in place, "jwt-rs256-jwks"
+// when verifying against an external JWKS endpoint. Future verifiers
+// (mTLS-CN) extend this map.
 func authSchemeDescription(v auth.TokenVerifier) string {
 	if v == nil {
 		return "anonymous"
 	}
 	switch v.(type) {
 	case *auth.Ed25519Verifier:
-		return "jwt"
+		return "jwt-ed25519"
+	case *auth.JWKSVerifier:
+		return "jwt-rs256-jwks"
 	case *auth.APIKeyVerifier:
 		return "api-key"
 	default:
