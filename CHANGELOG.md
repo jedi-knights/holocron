@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.146.0 (2026-12-11)
+
+### Features
+
+- **auth:** project a configured JWT claim onto Principal.Account for JWKS tokens (f1ceb9d)
+
 ## 0.145.0 (2026-12-11)
 
 ### Features
