@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.140.0 (2026-12-11)
+
+### Features
+
+- **auth:** add RS256 JWKS verifier for external OIDC token issuers (f75745e)
+
 ## 0.139.0 (2026-12-09)
 
 ### Features
