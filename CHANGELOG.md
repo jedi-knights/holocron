@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.141.0 (2026-12-11)
+
+### Features
+
+- **auth:** wire --auth-jwks-url into holocrond for external OIDC issuers (a5d7adf)
+
 ## 0.140.0 (2026-12-11)
 
 ### Features
