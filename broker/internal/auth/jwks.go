@@ -33,11 +33,12 @@ import (
 // "alg: none" and HS256-confusion attack vectors are closed by
 // construction.
 type JWKSVerifier struct {
-	jwksURL  string
-	issuer   string
-	audience string
-	client   *http.Client
-	denylist DenyList
+	jwksURL      string
+	issuer       string
+	audience     string
+	client       *http.Client
+	denylist     DenyList
+	accountClaim string
 
 	mu          sync.RWMutex
 	keys        map[string]*rsa.PublicKey
@@ -83,6 +84,19 @@ type JWKSVerifierOption func(*JWKSVerifier)
 // so the daemon's SIGHUP-reload path propagates without a rebuild.
 func WithJWKSDenyList(d DenyList) JWKSVerifierOption {
 	return func(v *JWKSVerifier) { v.denylist = d }
+}
+
+// WithJWKSAccountClaim configures a named JWT claim whose string
+// value is projected onto Principal.Account. External OIDC issuers
+// don't emit `holocron.account`; operators typically map an issuer-
+// side claim (`tenant`, `org_id`, `accountId`, …) onto the broker's
+// tenant concept. Empty name = no projection (default).
+//
+// If the claim is present but not a JSON string, Verify rejects the
+// token rather than silently defaulting to empty account — a shape
+// mismatch would otherwise bypass multi-tenancy enforcement.
+func WithJWKSAccountClaim(name string) JWKSVerifierOption {
+	return func(v *JWKSVerifier) { v.accountClaim = name }
 }
 
 // NewJWKSVerifier returns a verifier that accepts RS256 tokens signed
@@ -335,11 +349,42 @@ func (v *JWKSVerifier) Verify(cred Credential) (Principal, error) {
 		return Principal{}, fmt.Errorf("auth: subject %q is denied", claims.Subject)
 	}
 
+	account, err := v.extractAccountClaim(payloadJSON)
+	if err != nil {
+		return Principal{}, err
+	}
+
 	return Principal{
 		Subject: claims.Subject,
+		Account: account,
 		Scopes:  splitScope(claims.Scope),
 		Source:  SourceJWT,
 	}, nil
+}
+
+// extractAccountClaim re-parses the payload as a dynamic map to look
+// up the operator-configured account claim. Returns empty string
+// when the feature is off (accountClaim == "") or when the claim is
+// absent — both are legitimate operational modes. Returns an error
+// only when the claim is present with a non-string value, which is
+// an issuer bug the operator should see immediately.
+func (v *JWKSVerifier) extractAccountClaim(payloadJSON []byte) (string, error) {
+	if v.accountClaim == "" {
+		return "", nil
+	}
+	var raw map[string]any
+	if err := json.Unmarshal(payloadJSON, &raw); err != nil {
+		return "", fmt.Errorf("auth: parse payload for account claim: %w", err)
+	}
+	val, ok := raw[v.accountClaim]
+	if !ok {
+		return "", nil
+	}
+	s, ok := val.(string)
+	if !ok {
+		return "", fmt.Errorf("auth: account claim %q must be a string, got %T", v.accountClaim, val)
+	}
+	return s, nil
 }
 
 // oidcClaims is the subset of RFC 9068's JWT-profile claim set

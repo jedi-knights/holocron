@@ -534,6 +534,23 @@ func TestRun_AuthExpectedIssuerOrphan(t *testing.T) {
 	}
 }
 
+func TestRun_AuthAccountClaimOrphan(t *testing.T) {
+	// Act — account-claim set without the URL that would make it
+	// meaningful (Ed25519 tokens carry holocron.account natively).
+	err := run([]string{
+		"--memory", "--listen=:0",
+		"--auth-account-claim", "tenant",
+	})
+
+	// Assert
+	if err == nil {
+		t.Fatal("expected error when --auth-account-claim is set without --auth-jwks-url, got nil")
+	}
+	if !strings.Contains(err.Error(), "--auth-jwks-url") {
+		t.Errorf("expected error to mention --auth-jwks-url, got %q", err)
+	}
+}
+
 func TestRun_AuthExpectedAudienceOrphan(t *testing.T) {
 	// Act
 	err := run([]string{
@@ -605,7 +622,7 @@ func TestLoadAuthVerifier_JWKSWithDenylist(t *testing.T) {
 	}
 
 	// Act
-	v, deny, err := loadAuthVerifier("", url, "https://example.invalid", "holocron-broker", denylistPath)
+	v, deny, err := loadAuthVerifier("", url, "https://example.invalid", "holocron-broker", "", denylistPath)
 
 	// Assert
 	if err != nil {
@@ -630,7 +647,7 @@ func TestLoadAuthVerifier_JWKSHappyPath(t *testing.T) {
 	url := startJWKSTestServer(t)
 
 	// Act
-	v, denylist, err := loadAuthVerifier("", url, "https://example.invalid", "holocron-broker", "")
+	v, denylist, err := loadAuthVerifier("", url, "https://example.invalid", "holocron-broker", "", "")
 
 	// Assert
 	if err != nil {
