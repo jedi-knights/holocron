@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.143.0 (2026-12-11)
+
+### Features
+
+- **sdk:** CredentialSource interface + oidc.Source for RFC 8707 client_credentials (80552ed)
+
 ## 0.142.0 (2026-12-11)
 
 ### Features
