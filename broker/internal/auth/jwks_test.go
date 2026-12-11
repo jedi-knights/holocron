@@ -502,3 +502,101 @@ func TestNewJWKSVerifier_FetchFailureFailsClosed(t *testing.T) {
 		t.Errorf("error %q does not identify the fetch step", err.Error())
 	}
 }
+
+func TestNewJWKSVerifier_InitialFetchRetriesOnTransientFailure(t *testing.T) {
+	// Arrange — an issuer that 500s the first two attempts and serves
+	// a valid JWKS on the third. Simulates the Fly cold-start case:
+	// jk-auth-server is suspended, responds slowly or with an error
+	// on the first poke, and is warm by the next attempt. A single-
+	// attempt NewJWKSVerifier crashes the daemon and lets Fly
+	// auto-restart cover; retrying absorbs the transient inline.
+	const (
+		issuer   = "https://jk-api-gateway.fly.dev"
+		audience = "holocron-broker"
+	)
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("generate rsa key: %v", err)
+	}
+
+	var attempts int
+	var mu sync.Mutex
+	mux := http.NewServeMux()
+	mux.HandleFunc("/.well-known/jwks.json", func(w http.ResponseWriter, _ *http.Request) {
+		mu.Lock()
+		attempts++
+		current := attempts
+		mu.Unlock()
+
+		if current < 3 {
+			http.Error(w, "warming up", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"keys": []map[string]any{{
+				"kty": "RSA",
+				"kid": "k1",
+				"use": "sig",
+				"alg": "RS256",
+				"n":   base64.RawURLEncoding.EncodeToString(key.N.Bytes()),
+				"e":   base64.RawURLEncoding.EncodeToString(big.NewInt(int64(key.E)).Bytes()),
+			}},
+		})
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+
+	// Act
+	v, err := auth.NewJWKSVerifier(srv.URL+"/.well-known/jwks.json", issuer, audience)
+
+	// Assert
+	if err != nil {
+		t.Fatalf("NewJWKSVerifier: expected success after transient failures, got %v", err)
+	}
+	if v == nil {
+		t.Fatal("NewJWKSVerifier returned nil verifier")
+	}
+	mu.Lock()
+	got := attempts
+	mu.Unlock()
+	if got != 3 {
+		t.Errorf("fake issuer saw %d fetch attempts, want 3 (two failures + one success)", got)
+	}
+}
+
+func TestNewJWKSVerifier_InitialFetchGivesUpAfterBoundedAttempts(t *testing.T) {
+	// Arrange — an issuer that always 500s. The verifier must attempt
+	// a bounded number of times and then fail; it cannot loop forever.
+	const (
+		issuer   = "https://jk-api-gateway.fly.dev"
+		audience = "holocron-broker"
+	)
+
+	var attempts int
+	var mu sync.Mutex
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		mu.Lock()
+		attempts++
+		mu.Unlock()
+		http.Error(w, "never ready", http.StatusInternalServerError)
+	}))
+	t.Cleanup(srv.Close)
+
+	// Act
+	_, err := auth.NewJWKSVerifier(srv.URL+"/.well-known/jwks.json", issuer, audience)
+
+	// Assert
+	if err == nil {
+		t.Fatal("expected error when every attempt fails")
+	}
+	if !strings.Contains(err.Error(), "initial JWKS fetch") {
+		t.Errorf("error %q does not identify the fetch step", err)
+	}
+	mu.Lock()
+	got := attempts
+	mu.Unlock()
+	if got < 2 || got > 5 {
+		t.Errorf("bounded retry fired %d times, want between 2 and 5", got)
+	}
+}
