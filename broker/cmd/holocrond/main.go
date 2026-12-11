@@ -469,10 +469,9 @@ func loadClusterTLS(cert, key, ca, serverName string) (*tls.Config, error) {
 //   - The two schemes are mutually exclusive.
 //   - --auth-expected-issuer / --auth-expected-audience are orphan
 //     flags without --auth-jwks-url.
-//   - --auth-denylist requires some verifier. The denylist is
-//     currently wired only into the Ed25519 verifier; combining it
-//     with --auth-jwks-url is a startup error until the option
-//     lands in the JWKS path.
+//   - --auth-denylist requires some verifier and composes with either
+//     scheme; the denylist is consulted on every Verify so a SIGHUP
+//     reload propagates without rebuilding the verifier.
 func loadAuthVerifier(issuerKeyPath, jwksURL, expectedIssuer, expectedAudience, denylistPath string) (auth.TokenVerifier, *auth.MemoryDenyList, error) {
 	noVerifier := issuerKeyPath == "" && jwksURL == ""
 	noAuthFlags := noVerifier && denylistPath == "" && expectedIssuer == "" && expectedAudience == ""
@@ -489,10 +488,6 @@ func loadAuthVerifier(issuerKeyPath, jwksURL, expectedIssuer, expectedAudience, 
 	if noVerifier {
 		return nil, nil, errors.New("--auth-denylist requires either --auth-issuer-key or --auth-jwks-url (a denylist has nothing to attach to without a verifier)")
 	}
-	if jwksURL != "" && denylistPath != "" {
-		return nil, nil, errors.New("--auth-denylist is not yet wired into the JWKS verifier; use --auth-issuer-key or remove --auth-denylist")
-	}
-
 	if jwksURL != "" {
 		if expectedIssuer == "" {
 			return nil, nil, errors.New("--auth-jwks-url requires --auth-expected-issuer")
@@ -500,11 +495,21 @@ func loadAuthVerifier(issuerKeyPath, jwksURL, expectedIssuer, expectedAudience, 
 		if expectedAudience == "" {
 			return nil, nil, errors.New("--auth-jwks-url requires --auth-expected-audience")
 		}
-		v, err := auth.NewJWKSVerifier(jwksURL, expectedIssuer, expectedAudience)
+		opts := []auth.JWKSVerifierOption{}
+		var denylist *auth.MemoryDenyList
+		if denylistPath != "" {
+			subjects, err := readDenylistFile(denylistPath)
+			if err != nil {
+				return nil, nil, err
+			}
+			denylist = auth.NewMemoryDenyList(subjects...)
+			opts = append(opts, auth.WithJWKSDenyList(denylist))
+		}
+		v, err := auth.NewJWKSVerifier(jwksURL, expectedIssuer, expectedAudience, opts...)
 		if err != nil {
 			return nil, nil, fmt.Errorf("--auth-jwks-url: %w", err)
 		}
-		return v, nil, nil
+		return v, denylist, nil
 	}
 
 	pubKey, err := loadEd25519PublicKey(issuerKeyPath)

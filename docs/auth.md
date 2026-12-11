@@ -156,7 +156,7 @@ kill -HUP $(pgrep holocrond)
 
 The reload is atomic — no in-flight handshake observes a half-loaded set. A reload failure (file unreadable, parse error) keeps the existing entries in place and logs the failure to stderr.
 
-`--auth-denylist` requires `--auth-issuer-key` — a denylist has nothing to attach to without a verifier.
+`--auth-denylist` requires a verifier (`--auth-issuer-key` or `--auth-jwks-url`) — a denylist has nothing to attach to without one. It composes with both schemes: each configured verifier consults the same denylist on every Verify, so SIGHUP reload propagates uniformly.
 
 ## External OIDC issuers (JWKS mode)
 
@@ -184,7 +184,7 @@ Behavior:
 
 JWKS mode is **mutually exclusive** with `--auth-issuer-key`. Pick one issuer, not both.
 
-`--auth-denylist` is Ed25519-only for now. Combining it with `--auth-jwks-url` is a startup error rather than a silent no-op; the JWKS-side denylist option will land in a follow-up.
+`--auth-denylist` composes with `--auth-jwks-url` — the JWKS verifier consults the same denylist as the Ed25519 verifier on every Verify, so SIGHUP reload propagates uniformly. The denylist matches on the JWT's `sub` claim regardless of signing scheme.
 
 ## Configuration reference
 
@@ -194,13 +194,12 @@ JWKS mode is **mutually exclusive** with `--auth-issuer-key`. Pick one issuer, n
 | `--auth-jwks-url` | `HOLOCRON_AUTH_JWKS_URL` | — | JWKS endpoint URL. Presence enables RS256 JWT auth against an external OIDC issuer. Mutually exclusive with `--auth-issuer-key`. |
 | `--auth-expected-issuer` | `HOLOCRON_AUTH_EXPECTED_ISSUER` | — | Required `iss` claim on JWKS-issued tokens. Required when `--auth-jwks-url` is set. |
 | `--auth-expected-audience` | `HOLOCRON_AUTH_EXPECTED_AUDIENCE` | — | Required `aud` claim identifying this broker. Required when `--auth-jwks-url` is set. |
-| `--auth-denylist` | `HOLOCRON_AUTH_DENYLIST` | — | Path to a denylist file (one subject per line). Reloaded on `SIGHUP`. Requires `--auth-issuer-key` (not yet wired into JWKS). |
+| `--auth-denylist` | `HOLOCRON_AUTH_DENYLIST` | — | Path to a denylist file (one subject per line). Reloaded on `SIGHUP`. Requires `--auth-issuer-key` or `--auth-jwks-url`. |
 
 ## Limitations and roadmap
 
 - **No mTLS-CN-as-Principal mapping** — the design includes `--auth-mtls-cn-mapping` so a verified client cert's CN can serve as the Principal without a separate JWT. Carved out to a smaller follow-on PR.
 - **Per-account quotas and multi-tenancy — shipped.** The `holocron.account` claim now gates topic visibility, name namespacing (`<account>.*`), per-account produce/fetch quotas, per-account topic + partition caps, and per-account on-disk bytes caps. See [`roadmap.md`](roadmap.md#wave-1--production-readiness-shipped) and the `embed.WithAccount*` options.
 - **Ed25519 path still single-key.** Multi-key trust for the local-issuer rollover case is a planned follow-on; the JWKS path already handles rotation through `kid` + lazy refresh.
-- **Denylist not yet wired into the JWKS verifier.** Ed25519 deployments keep the subject denylist; JWKS deployments reject the combination at startup until the option lands.
 - **No `holocron.account` mapping from JWKS tokens yet.** External OIDC issuers typically don't emit a `holocron.account` claim; account-scoping on JWKS tokens is a follow-up (map from `aud` or a configured claim).
 - **Operator key (Ed25519 path) sits on disk.** A KMS adapter (AWS KMS / Vault Transit) is on the radar — the `Signer` interface is shaped for it — but file-on-disk is the v1 default.

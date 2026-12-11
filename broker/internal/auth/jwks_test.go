@@ -600,3 +600,112 @@ func TestNewJWKSVerifier_InitialFetchGivesUpAfterBoundedAttempts(t *testing.T) {
 		t.Errorf("bounded retry fired %d times, want between 2 and 5", got)
 	}
 }
+
+func TestJWKSVerifier_DenyList_RejectsDenylistedSubject(t *testing.T) {
+	// Arrange — a valid signature, valid iss/aud/exp, but the sub
+	// is on the denylist. The verifier must reject the token after
+	// signature verification succeeds (not before), so a leaked
+	// token for a known-compromised subject cannot be used even
+	// before its exp expires.
+	const (
+		issuer   = "https://jk-api-gateway.fly.dev"
+		audience = "holocron-broker"
+	)
+	ji := newJWKSTestIssuer(t, issuer, audience)
+
+	deny := auth.NewMemoryDenyList("compromised-svc")
+	v, err := auth.NewJWKSVerifier(
+		ji.jwksURL(), issuer, audience,
+		auth.WithJWKSDenyList(deny),
+	)
+	if err != nil {
+		t.Fatalf("NewJWKSVerifier: %v", err)
+	}
+
+	token := ji.mint("compromised-svc", []string{"produce:events"}, time.Now().Add(5*time.Minute))
+
+	// Act
+	_, err = v.Verify(auth.Credential{Kind: auth.CredentialJWT, Bytes: token})
+
+	// Assert
+	if err == nil {
+		t.Fatal("expected denied error for subject on denylist, got nil")
+	}
+	if !strings.Contains(err.Error(), "denied") {
+		t.Errorf("error %q does not identify the denylist rejection", err)
+	}
+	if !strings.Contains(err.Error(), "compromised-svc") {
+		t.Errorf("error %q does not name the denied subject", err)
+	}
+}
+
+func TestJWKSVerifier_DenyList_AcceptsSubjectNotOnList(t *testing.T) {
+	// Arrange — a denylist is installed, but the token's sub is not
+	// on it. The verifier behaves exactly as if no denylist were
+	// configured (regression check: installing a denylist must not
+	// deny-by-default).
+	const (
+		issuer   = "https://jk-api-gateway.fly.dev"
+		audience = "holocron-broker"
+	)
+	ji := newJWKSTestIssuer(t, issuer, audience)
+
+	deny := auth.NewMemoryDenyList("some-other-svc")
+	v, err := auth.NewJWKSVerifier(
+		ji.jwksURL(), issuer, audience,
+		auth.WithJWKSDenyList(deny),
+	)
+	if err != nil {
+		t.Fatalf("NewJWKSVerifier: %v", err)
+	}
+
+	token := ji.mint("billing-svc", []string{"produce:events"}, time.Now().Add(5*time.Minute))
+
+	// Act
+	p, err := v.Verify(auth.Credential{Kind: auth.CredentialJWT, Bytes: token})
+
+	// Assert
+	if err != nil {
+		t.Fatalf("Verify: %v", err)
+	}
+	if p.Subject != "billing-svc" {
+		t.Errorf("Subject = %q, want billing-svc", p.Subject)
+	}
+}
+
+func TestJWKSVerifier_DenyList_SIGHUPReloadReflected(t *testing.T) {
+	// Arrange — the denylist is consulted on every Verify (not
+	// snapshotted at construction), so SIGHUP reload of the daemon's
+	// denylist flows through to in-flight verifiers.
+	const (
+		issuer   = "https://jk-api-gateway.fly.dev"
+		audience = "holocron-broker"
+	)
+	ji := newJWKSTestIssuer(t, issuer, audience)
+
+	deny := auth.NewMemoryDenyList()
+	v, err := auth.NewJWKSVerifier(
+		ji.jwksURL(), issuer, audience,
+		auth.WithJWKSDenyList(deny),
+	)
+	if err != nil {
+		t.Fatalf("NewJWKSVerifier: %v", err)
+	}
+
+	token := ji.mint("rolling-svc", []string{"produce:events"}, time.Now().Add(5*time.Minute))
+	if _, err := v.Verify(auth.Credential{Kind: auth.CredentialJWT, Bytes: token}); err != nil {
+		t.Fatalf("Verify (pre-deny): %v", err)
+	}
+
+	// Act — flip the denylist as SIGHUP reload would.
+	deny.Set([]string{"rolling-svc"})
+
+	// Assert — the same verifier instance now rejects.
+	_, err = v.Verify(auth.Credential{Kind: auth.CredentialJWT, Bytes: token})
+	if err == nil {
+		t.Fatal("expected denied error after denylist flip, got nil")
+	}
+	if !strings.Contains(err.Error(), "denied") {
+		t.Errorf("error %q does not identify the denylist rejection", err)
+	}
+}

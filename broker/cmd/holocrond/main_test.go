@@ -592,10 +592,12 @@ func TestRun_AuthJWKSUnreachable(t *testing.T) {
 	}
 }
 
-func TestRun_AuthJWKSWithDenylistRejected(t *testing.T) {
-	// Arrange — denylist is Ed25519-only for now; combining with
-	// JWKS must fail fast with a clear message rather than silently
-	// building a verifier that ignores the denylist.
+func TestLoadAuthVerifier_JWKSWithDenylist(t *testing.T) {
+	// Arrange — the denylist composes with the JWKS verifier: the
+	// returned *auth.JWKSVerifier consults the returned MemoryDenyList
+	// on every Verify so SIGHUP reload can flip entries without a
+	// rebuild. Asserted here through loadAuthVerifier directly rather
+	// than through run() so we can observe both returned values.
 	url := startJWKSTestServer(t)
 	denylistPath := filepath.Join(t.TempDir(), "deny.txt")
 	if err := os.WriteFile(denylistPath, []byte("alice\n"), 0o600); err != nil {
@@ -603,20 +605,20 @@ func TestRun_AuthJWKSWithDenylistRejected(t *testing.T) {
 	}
 
 	// Act
-	err := run([]string{
-		"--memory", "--listen=:0",
-		"--auth-jwks-url", url,
-		"--auth-expected-issuer", "https://example.invalid",
-		"--auth-expected-audience", "holocron-broker",
-		"--auth-denylist", denylistPath,
-	})
+	v, deny, err := loadAuthVerifier("", url, "https://example.invalid", "holocron-broker", denylistPath)
 
 	// Assert
-	if err == nil {
-		t.Fatal("expected error when --auth-denylist combined with JWKS, got nil")
+	if err != nil {
+		t.Fatalf("loadAuthVerifier: %v", err)
 	}
-	if !strings.Contains(err.Error(), "denylist") {
-		t.Errorf("expected error to mention denylist, got %q", err)
+	if _, ok := v.(*auth.JWKSVerifier); !ok {
+		t.Errorf("expected *auth.JWKSVerifier, got %T", v)
+	}
+	if deny == nil {
+		t.Fatal("expected a MemoryDenyList alongside the JWKS verifier for SIGHUP reload, got nil")
+	}
+	if !deny.Contains("alice") {
+		t.Errorf("denylist did not load %q from the file", "alice")
 	}
 }
 

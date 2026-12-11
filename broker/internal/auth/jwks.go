@@ -37,6 +37,7 @@ type JWKSVerifier struct {
 	issuer   string
 	audience string
 	client   *http.Client
+	denylist DenyList
 
 	mu          sync.RWMutex
 	keys        map[string]*rsa.PublicKey
@@ -72,11 +73,23 @@ const jwksInitialRetryAttempts = 3
 // (fail × jwksInitialRetryAttempts) is bounded and small.
 const jwksInitialRetryBackoff = 100 * time.Millisecond
 
+// JWKSVerifierOption configures NewJWKSVerifier.
+type JWKSVerifierOption func(*JWKSVerifier)
+
+// WithJWKSDenyList attaches a subject denylist to the JWKS verifier.
+// Named distinctly from Ed25519's WithDenyList so call sites that
+// mix verifier constructions don't accidentally compile with the
+// wrong option type. The verifier consults the list on every Verify,
+// so the daemon's SIGHUP-reload path propagates without a rebuild.
+func WithJWKSDenyList(d DenyList) JWKSVerifierOption {
+	return func(v *JWKSVerifier) { v.denylist = d }
+}
+
 // NewJWKSVerifier returns a verifier that accepts RS256 tokens signed
 // by any key currently published at jwksURL. Tokens whose iss does
 // not equal expectedIssuer or whose aud does not contain
 // expectedAudience are rejected regardless of signature validity.
-func NewJWKSVerifier(jwksURL, expectedIssuer, expectedAudience string) (*JWKSVerifier, error) {
+func NewJWKSVerifier(jwksURL, expectedIssuer, expectedAudience string, opts ...JWKSVerifierOption) (*JWKSVerifier, error) {
 	if jwksURL == "" {
 		return nil, errors.New("auth: JWKSVerifier requires a non-empty JWKS URL")
 	}
@@ -92,6 +105,9 @@ func NewJWKSVerifier(jwksURL, expectedIssuer, expectedAudience string) (*JWKSVer
 		audience: expectedAudience,
 		client:   &http.Client{Timeout: jwksFetchTimeout},
 		keys:     make(map[string]*rsa.PublicKey),
+	}
+	for _, opt := range opts {
+		opt(v)
 	}
 	keys, err := v.fetchKeysWithRetry(context.Background())
 	if err != nil {
@@ -314,6 +330,9 @@ func (v *JWKSVerifier) Verify(cred Credential) (Principal, error) {
 	}
 	if time.Now().Unix() > claims.Expires {
 		return Principal{}, errors.New("auth: token expired")
+	}
+	if v.denylist != nil && v.denylist.Contains(claims.Subject) {
+		return Principal{}, fmt.Errorf("auth: subject %q is denied", claims.Subject)
 	}
 
 	return Principal{
