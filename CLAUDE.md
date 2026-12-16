@@ -52,6 +52,19 @@ examples/      # demos; imports sdk exactly as a downstream user would
 - `broker/embed/embed_test.go` is the public-surface acceptance test — new end-to-end behavior should land a test there too.
 - Disk tests use `t.TempDir()`; never write to fixed paths.
 - A failing test under `-race` blocks merge even if it passes without race. Don't paper over with retries.
+- **Always pass `-count=1` when verifying locally.** CI's Test job runs
+  `for m in proto sdk broker cli connect kv object registry streams examples; do (cd $m && go test -race -count=1 ./...); done`.
+  Without `-count=1` a cached PASS can hide a real failure — notably when the only
+  thing that changed is a *data file* the test reads (`docs/wire-v1-fixtures.json`),
+  which is exactly the case where you most need the gate. A local green that CI
+  contradicts is almost always a stale cache, not a flake.
+- **Adding an entry to `docs/wire-v1-fixtures.json` requires a matching case in
+  `roundTripForType` in `proto/conformance_test.go`.** The fixture file and that
+  switch are a pair: `TestWireV1_ConformanceFixtures_RoundTripThroughGoEncoders`
+  fails with `unknown fixture type <name>` otherwise. Variants of one type share a
+  case (`"HandshakeRequest", "HandshakeRequest+ClientID"`), and the pairing is the
+  point — it proves an elided optional trailer re-encodes correctly in both the
+  present and absent forms. Regenerating the fixtures is not sufficient on its own.
 
 ## Running
 
