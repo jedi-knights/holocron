@@ -548,6 +548,28 @@
         ]
       },
       "hex": "00000002000000066576656e74730000000400000000240c84000000000008000000000000067465616d2d6100000005617564697400000001000000009a7ec800000000000400000000000000"
+    },
+    {
+      "name": "QueuePublishRequest",
+      "about": "Append one record to queue \"orders\" for immediate delivery. DelayMs is zero, so no delay trailer is emitted and these bytes are identical to a pre-delay client's frame.",
+      "struct": {
+        "DelayMs": 0,
+        "Key_b64": "b3JkZXItMQ==",
+        "Queue": "orders",
+        "Value_b64": "eyJpZCI6MX0="
+      },
+      "hex": "000000066f726465727300000000000000000000000000000000000000076f726465722d31000000087b226964223a317d00000000"
+    },
+    {
+      "name": "QueuePublishRequest+DelayMs",
+      "about": "Same publish deferred by 15 minutes (SQS DelaySeconds parity). DelayMs is an 8-byte big-endian trailer after the record; a broker predating the field ignores it. NOTE: because the zero value is elided, this trailer is NOT positional — a future field on this request must be length-prefixed or tagged, not appended as another bare trailer.",
+      "struct": {
+        "DelayMs": 900000,
+        "Key_b64": "b3JkZXItMQ==",
+        "Queue": "orders",
+        "Value_b64": "eyJpZCI6MX0="
+      },
+      "hex": "000000066f726465727300000000000000000000000000000000000000076f726465722d31000000087b226964223a317d0000000000000000000dbba0"
     }
   ]
 }

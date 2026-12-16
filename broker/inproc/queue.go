@@ -57,12 +57,19 @@ func (t *Transport) QueueCreate(_ context.Context, opts sdk.QueueCreateOptions) 
 	return nil
 }
 
-// QueuePublish appends r to the named queue.
-func (t *Transport) QueuePublish(ctx context.Context, queue string, r proto.Record) error {
+// QueuePublish appends r to the named queue. WithDelay maps onto the
+// Manager's own delay option, so the in-process path honours deferred
+// visibility exactly as the network path does.
+func (t *Transport) QueuePublish(ctx context.Context, queue string, r proto.Record, opts ...sdk.PublishOption) error {
 	if t.queues == nil {
 		return errQueueManagerUnset
 	}
-	return t.queues.Publish(ctx, queue, r)
+	o := sdk.ResolvePublishOptions(opts...)
+	var popts []brokerqueue.PublishOption
+	if o.Delay != 0 {
+		popts = append(popts, brokerqueue.WithDelay(o.Delay))
+	}
+	return t.queues.Publish(ctx, queue, r, popts...)
 }
 
 // QueueConsume takes one pending message. Returns (nil, nil) when the

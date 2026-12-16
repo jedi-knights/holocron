@@ -1,6 +1,7 @@
 package queue
 
 import (
+	"container/heap"
 	"context"
 	"fmt"
 	"os"
@@ -91,6 +92,41 @@ func WithNameExistsChecker(fn func(name string) bool) ManagerOption {
 	return func(m *Manager) { m.nameTaken = fn }
 }
 
+// MaxDelay bounds the per-message delivery delay accepted by
+// WithDelay.
+//
+// Deliberately more generous than AWS SQS, which caps DelaySeconds at
+// 15 minutes: Holocron's deferred record lives in the durable queue
+// state rather than an in-memory timer, so a longer window costs
+// nothing extra to honour. A bound still exists because an unbounded
+// delay would let a caller park a record past every plausible
+// retention window, where it would surface as silent data loss rather
+// than as the rejected publish it should have been.
+const MaxDelay = 24 * time.Hour
+
+// PublishOption configures a single Publish call. Options are applied
+// in order; later options override earlier ones.
+type PublishOption func(*publishConfig)
+
+// publishConfig is the mutable form of one Publish call's settings.
+type publishConfig struct {
+	delay time.Duration
+}
+
+// WithDelay withholds the record from Consume until d has elapsed —
+// the SQS DelaySeconds primitive. The record is durable the moment
+// Publish returns; only its *visibility* is deferred, so a broker
+// restart inside the delay window still delivers it on schedule.
+//
+// Zero (the default) publishes for immediate delivery. Negative
+// durations and durations above MaxDelay return ErrInvalidDelay.
+//
+// A delayed record does not occupy the pending FIFO, so it cannot
+// head-of-line block records published after it.
+func WithDelay(d time.Duration) PublishOption {
+	return func(c *publishConfig) { c.delay = d }
+}
+
 // QueueOption configures a queue at CreateQueue time. Options are
 // applied in order; later options override earlier ones.
 type QueueOption func(*queueConfig)
@@ -152,6 +188,16 @@ type queueState struct {
 	maxDeliveryCount  int32
 	deadLetterQueue   string
 	wal               WAL
+
+	// delayed holds records published with WithDelay whose
+	// visibility instant has not yet arrived. Kept out of pending
+	// so a deferred record cannot head-of-line block records
+	// published after it. Consume and Recover promote due records
+	// via promoteDueLocked.
+	delayed delayedHeap
+	// delaySeq orders records that share a visibleAt instant by
+	// publish order. Monotonic per queue.
+	delaySeq uint64
 
 	// credit implements AMQP-style link-credit flow control
 	// (M3 slice 4). Nil (not-present) means the (queue, consumer)
@@ -276,9 +322,16 @@ func (m *Manager) CreateQueue(name string, opts ...QueueOption) error {
 // Publish appends r to the named queue. Returns ErrQueueNotFound if
 // the queue does not exist (auto-create is intentionally not a default;
 // slice 7 may expose it as an admin-controlled flag).
-func (m *Manager) Publish(ctx context.Context, name string, r proto.Record) error {
+func (m *Manager) Publish(ctx context.Context, name string, r proto.Record, opts ...PublishOption) error {
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	var cfg publishConfig
+	for _, opt := range opts {
+		opt(&cfg)
+	}
+	if cfg.delay < 0 || cfg.delay > MaxDelay {
+		return fmt.Errorf("%w: got %s (max %s)", ErrInvalidDelay, cfg.delay, MaxDelay)
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -286,19 +339,29 @@ func (m *Manager) Publish(ctx context.Context, name string, r proto.Record) erro
 	if !ok {
 		return fmt.Errorf("%w: %q", ErrQueueNotFound, name)
 	}
+	var visibleAt time.Time
+	if cfg.delay > 0 {
+		visibleAt = m.now().Add(cfg.delay)
+	}
 	if err := q.wal.Append(walRecord{
 		Op:        walOpPublished,
 		Queue:     name,
 		Key:       r.Key,
 		Value:     r.Value,
 		Timestamp: r.Timestamp,
+		VisibleAt: visibleAt,
 	}); err != nil {
 		return fmt.Errorf("queue: wal publish for %q: %w", name, err)
 	}
 	if err := q.wal.Sync(); err != nil {
 		return fmt.Errorf("queue: wal sync for %q: %w", name, err)
 	}
-	q.pending = append(q.pending, pendingRec{record: r})
+	if visibleAt.IsZero() {
+		q.pending = append(q.pending, pendingRec{record: r})
+		return nil
+	}
+	q.delaySeq++
+	heap.Push(&q.delayed, delayedRec{record: r, visibleAt: visibleAt, seq: q.delaySeq})
 	return nil
 }
 
@@ -359,6 +422,11 @@ func (m *Manager) Consume(ctx context.Context, name, consumer string) (*Delivery
 			return nil, nil
 		}
 	}
+	// Promote any record whose WithDelay window has elapsed. Done on
+	// the Consume path (rather than only in Sweep) so visibility does
+	// not depend on the sweep cadence: a consumer polling the instant
+	// a delay expires sees the record immediately.
+	promoteDueLocked(q, m.now())
 	if len(q.pending) == 0 {
 		return nil, nil
 	}
@@ -654,6 +722,22 @@ func (m *Manager) applyReplayLocked(q *queueState, rec walRecord) error {
 		q.deadLetterQueue = rec.DeadLetterQueue
 		return nil
 	case walOpPublished:
+		// A record whose delay has not yet elapsed at recovery time
+		// goes back on the delayed heap so the remaining window is
+		// honoured across a restart. One whose window already passed
+		// lands on pending directly — which is also what makes the
+		// subsequent walOpDelivered replay (below) find it at the
+		// pending head.
+		if va := rec.VisibleAt; !va.IsZero() && va.After(m.now()) {
+			q.delaySeq++
+			heap.Push(&q.delayed, delayedRec{
+				record:     rec.recordToProto(),
+				deliveries: rec.DeliveryCount,
+				visibleAt:  va,
+				seq:        q.delaySeq,
+			})
+			return nil
+		}
 		q.pending = append(q.pending, pendingRec{
 			record:     rec.recordToProto(),
 			deliveries: rec.DeliveryCount,

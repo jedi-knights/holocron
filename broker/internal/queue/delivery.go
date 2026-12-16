@@ -84,6 +84,13 @@ var (
 	// zero times," which no caller intends.
 	ErrInvalidMaxDeliveryCount = errors.New("queue: max delivery count must be positive")
 
+	// ErrInvalidDelay is returned by Publish when WithDelay is
+	// supplied a negative duration or one exceeding MaxDelay. A
+	// negative delay is rejected rather than clamped to zero so a
+	// unit-conversion bug at the call site surfaces instead of
+	// silently publishing the record for immediate delivery.
+	ErrInvalidDelay = errors.New("queue: delay must be between zero and MaxDelay")
+
 	// ErrNameConflict is returned by CreateQueue when the supplied
 	// name is already taken by another model kind (log topic,
 	// pub/sub subject). Enforces the one-namespace-per-account rule

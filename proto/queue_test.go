@@ -203,3 +203,73 @@ func TestQueueOpcodes_Allocated(t *testing.T) {
 		}
 	}
 }
+
+// TestQueuePublishRequest_DelayMs_RoundTrip proves the per-message
+// delivery delay survives encode/decode. DelayMs is appended at the
+// END of the v12 QueuePublishRequest body, per the wire-v1
+// extensibility contract (see extensibility_test.go).
+func TestQueuePublishRequest_DelayMs_RoundTrip(t *testing.T) {
+	// Arrange
+	want := QueuePublishRequest{
+		Queue:   "orders",
+		Record:  Record{Key: []byte("k"), Value: []byte("v")},
+		DelayMs: 900_000,
+	}
+
+	// Act
+	got, err := DecodeQueuePublishRequest(want.Encode())
+
+	// Assert
+	if err != nil {
+		t.Fatalf("DecodeQueuePublishRequest: %v", err)
+	}
+	if got.Queue != want.Queue {
+		t.Errorf("Queue: got %q, want %q", got.Queue, want.Queue)
+	}
+	if got.DelayMs != want.DelayMs {
+		t.Errorf("DelayMs: got %d, want %d", got.DelayMs, want.DelayMs)
+	}
+	if string(got.Record.Value) != string(want.Record.Value) {
+		t.Errorf("Record.Value: got %q, want %q", got.Record.Value, want.Record.Value)
+	}
+}
+
+// TestQueuePublishRequest_DelayMs_OmittedByOldClient pins the
+// backwards-compatibility path: a pre-delay client encodes no DelayMs
+// trailer, and the broker must read that as "no delay" rather than
+// failing the decode. Constructed by encoding the exact pre-delay
+// body shape (queue string + record) by hand.
+func TestQueuePublishRequest_DelayMs_OmittedByOldClient(t *testing.T) {
+	// Arrange — the v12-without-delay body: string + record, no trailer.
+	legacy := encodeRecord(encodeString(nil, "orders"), Record{Value: []byte("v")})
+
+	// Act
+	got, err := DecodeQueuePublishRequest(legacy)
+
+	// Assert
+	if err != nil {
+		t.Fatalf("DecodeQueuePublishRequest(legacy body): %v", err)
+	}
+	if got.Queue != "orders" {
+		t.Errorf("Queue: got %q, want %q", got.Queue, "orders")
+	}
+	if got.DelayMs != 0 {
+		t.Errorf("DelayMs: got %d, want 0 for a client that sent no delay", got.DelayMs)
+	}
+}
+
+// TestQueuePublishRequest_DelayMs_ZeroEncodesLegacyBytes keeps the
+// common case byte-identical to the pre-delay encoding, so adding the
+// field costs nothing on the wire for callers that don't use it.
+func TestQueuePublishRequest_DelayMs_ZeroEncodesLegacyBytes(t *testing.T) {
+	// Arrange
+	legacy := encodeRecord(encodeString(nil, "orders"), Record{Value: []byte("v")})
+
+	// Act
+	got := QueuePublishRequest{Queue: "orders", Record: Record{Value: []byte("v")}}.Encode()
+
+	// Assert
+	if !bytes.Equal(got, legacy) {
+		t.Errorf("zero-delay encoding changed:\n got %x\nwant %x", got, legacy)
+	}
+}

@@ -341,3 +341,95 @@ func TestManager_Durable_MissingStorageDir(t *testing.T) {
 	}
 	defer m.Close()
 }
+
+// TestManager_Durable_DelayedRecordSurvivesClose proves a record
+// published with WithDelay is durable the moment Publish returns, and
+// that recovery honours the REMAINING delay window rather than
+// delivering it early or losing it. This is what separates a real
+// delay primitive from a client-side sleep.
+func TestManager_Durable_DelayedRecordSurvivesClose(t *testing.T) {
+	// Arrange
+	ctx := context.Background()
+	dir := t.TempDir()
+	clk := newFakeClock(time.Unix(1700000000, 0))
+	m := queue.NewManager(queue.WithStorageDir(dir), queue.WithClock(clk.Now))
+	if err := m.CreateQueue("durable"); err != nil {
+		t.Fatalf("CreateQueue: %v", err)
+	}
+	if err := m.Publish(ctx, "durable", proto.Record{Value: []byte("deferred")}, queue.WithDelay(time.Hour)); err != nil {
+		t.Fatalf("Publish: %v", err)
+	}
+	if err := m.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	// Act — recover 10 minutes later: still inside the delay window.
+	clk.Advance(10 * time.Minute)
+	m2 := queue.NewManager(queue.WithStorageDir(dir), queue.WithClock(clk.Now))
+	if _, err := m2.Recover(); err != nil {
+		t.Fatalf("Recover: %v", err)
+	}
+	defer m2.Close()
+
+	// Assert — not yet visible...
+	d, err := m2.Consume(ctx, "durable", "c")
+	if err != nil {
+		t.Fatalf("Consume (inside window): %v", err)
+	}
+	if d != nil {
+		t.Errorf("Consume inside the recovered delay window: got %+v, want nil", d)
+	}
+
+	// ...and visible once the original window elapses.
+	clk.Advance(50 * time.Minute)
+	d, err = m2.Consume(ctx, "durable", "c")
+	if err != nil {
+		t.Fatalf("Consume (after window): %v", err)
+	}
+	if d == nil {
+		t.Fatal("Consume after the recovered delay window: got nil, want delivery")
+	}
+	if got, want := string(d.Record.Value), "deferred"; got != want {
+		t.Errorf("Record.Value: got %q, want %q", got, want)
+	}
+}
+
+// TestManager_Durable_ElapsedDelayRecoversAsPending covers the other
+// side of recovery: a delay that expired while the broker was down
+// must be immediately consumable, not re-deferred.
+func TestManager_Durable_ElapsedDelayRecoversAsPending(t *testing.T) {
+	// Arrange
+	ctx := context.Background()
+	dir := t.TempDir()
+	clk := newFakeClock(time.Unix(1700000000, 0))
+	m := queue.NewManager(queue.WithStorageDir(dir), queue.WithClock(clk.Now))
+	if err := m.CreateQueue("durable"); err != nil {
+		t.Fatalf("CreateQueue: %v", err)
+	}
+	if err := m.Publish(ctx, "durable", proto.Record{Value: []byte("due")}, queue.WithDelay(time.Minute)); err != nil {
+		t.Fatalf("Publish: %v", err)
+	}
+	if err := m.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	// Act — the broker was down for longer than the delay.
+	clk.Advance(time.Hour)
+	m2 := queue.NewManager(queue.WithStorageDir(dir), queue.WithClock(clk.Now))
+	if _, err := m2.Recover(); err != nil {
+		t.Fatalf("Recover: %v", err)
+	}
+	defer m2.Close()
+	d, err := m2.Consume(ctx, "durable", "c")
+
+	// Assert
+	if err != nil {
+		t.Fatalf("Consume: %v", err)
+	}
+	if d == nil {
+		t.Fatal("Consume after an elapsed delay window: got nil, want delivery")
+	}
+	if got, want := string(d.Record.Value), "due"; got != want {
+		t.Errorf("Record.Value: got %q, want %q", got, want)
+	}
+}

@@ -45,8 +45,11 @@ type QueueTransport interface {
 	// idempotent create-or-use flows can detect it.
 	QueueCreate(ctx context.Context, opts QueueCreateOptions) error
 
-	// QueuePublish appends a record to the named queue.
-	QueuePublish(ctx context.Context, queue string, r proto.Record) error
+	// QueuePublish appends a record to the named queue. Zero or
+	// more PublishOptions configure the single publish (currently
+	// just WithDelay); implementations resolve them via
+	// ResolvePublishOptions.
+	QueuePublish(ctx context.Context, queue string, r proto.Record, opts ...PublishOption) error
 
 	// QueueConsume takes one pending message and hands it to the
 	// consumer. Returns (nil, nil) when the queue exists but has
@@ -84,6 +87,49 @@ var ErrQueueUnsupported = errors.New("sdk: transport does not implement QueueTra
 // condition.
 var ErrQueueExists = errors.New("sdk: queue already exists")
 
+// PublishOptions is the resolved form of a single queue publish's
+// settings. Transports read it via ResolvePublishOptions rather than
+// inspecting PublishOption values directly.
+type PublishOptions struct {
+	// Delay defers the record's visibility to consumers by this
+	// duration — the SQS DelaySeconds primitive. The record is
+	// durable the moment Publish returns; only its visibility is
+	// deferred, so a broker restart inside the window still
+	// delivers it on schedule. Zero means immediate delivery.
+	//
+	// The broker rejects negative delays and delays beyond its
+	// configured maximum (24h) rather than clamping them.
+	Delay time.Duration
+}
+
+// PublishOption configures one queue publish. Options are applied in
+// order; later options override earlier ones.
+type PublishOption func(*PublishOptions)
+
+// WithDelay defers the published record's visibility to consumers by
+// d. A delayed record does not head-of-line block records published
+// after it — consumers keep receiving undeferred messages while it
+// waits.
+//
+// Negative durations and durations above the broker's maximum are
+// rejected by the broker rather than clamped, so a unit-conversion
+// bug at the call site surfaces instead of publishing for immediate
+// delivery.
+func WithDelay(d time.Duration) PublishOption {
+	return func(o *PublishOptions) { o.Delay = d }
+}
+
+// ResolvePublishOptions applies opts in order and returns the result.
+// Exported for QueueTransport implementations, which need the resolved
+// values to build their wire request.
+func ResolvePublishOptions(opts ...PublishOption) PublishOptions {
+	var o PublishOptions
+	for _, opt := range opts {
+		opt(&o)
+	}
+	return o
+}
+
 // QueueClient is a thin wrapper over QueueTransport that pins a
 // specific queue + consumer identity so the common Consume/Ack/Nack
 // loop does not have to repeat them on every call. Constructed via
@@ -112,9 +158,10 @@ func (c *QueueClient) Create(ctx context.Context, opts QueueCreateOptions) error
 	return c.t.QueueCreate(ctx, opts)
 }
 
-// Publish appends r to the client's bound queue.
-func (c *QueueClient) Publish(ctx context.Context, r proto.Record) error {
-	return c.t.QueuePublish(ctx, c.queue, r)
+// Publish appends r to the client's bound queue. Pass WithDelay to
+// defer the record's visibility to consumers.
+func (c *QueueClient) Publish(ctx context.Context, r proto.Record, opts ...PublishOption) error {
+	return c.t.QueuePublish(ctx, c.queue, r, opts...)
 }
 
 // Consume takes one pending message. See QueueTransport.QueueConsume

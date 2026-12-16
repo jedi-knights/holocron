@@ -25,8 +25,13 @@ func (t *Transport) QueueCreate(ctx context.Context, opts sdk.QueueCreateOptions
 }
 
 // QueuePublish appends r to the named queue.
-func (t *Transport) QueuePublish(ctx context.Context, queue string, r proto.Record) error {
-	_, err := t.do(ctx, proto.OpQueuePublish, proto.QueuePublishRequest{Queue: queue, Record: r}.Encode())
+func (t *Transport) QueuePublish(ctx context.Context, queue string, r proto.Record, opts ...sdk.PublishOption) error {
+	o := sdk.ResolvePublishOptions(opts...)
+	_, err := t.do(ctx, proto.OpQueuePublish, proto.QueuePublishRequest{
+		Queue:   queue,
+		Record:  r,
+		DelayMs: o.Delay.Milliseconds(),
+	}.Encode())
 	return err
 }
 

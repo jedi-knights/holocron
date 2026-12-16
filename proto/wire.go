@@ -2142,11 +2142,35 @@ func DecodeQueueNackResponse([]byte) (QueueNackResponse, error) {
 type QueuePublishRequest struct {
 	Queue  string
 	Record Record
+	// DelayMs defers the record's visibility to consumers by this
+	// many milliseconds — the SQS DelaySeconds primitive. Zero (the
+	// default) publishes for immediate delivery and encodes to the
+	// pre-delay byte sequence exactly, so clients that never set it
+	// cost nothing on the wire.
+	//
+	// Encoded as an 8-byte big-endian trailer AFTER the record, per
+	// the wire-v1 extensibility contract: a broker that predates the
+	// field ignores the trailing bytes, and a client that predates
+	// it sends none, which decodes as zero.
+	//
+	// CONSTRAINT: the zero value is elided from the encoding to keep
+	// the common case byte-identical to the pre-delay frame. That
+	// makes the trailer non-positional — a FUTURE field cannot be
+	// appended as another bare trailer, because a frame carrying
+	// (DelayMs=0, Future=5) would be indistinguishable from one
+	// carrying (DelayMs=5). Any further extension of this request
+	// must be length-prefixed or tagged. See docs/wire-v1.md.
+	DelayMs int64
 }
 
 func (r QueuePublishRequest) Encode() []byte {
 	b := encodeString(nil, r.Queue)
-	return encodeRecord(b, r.Record)
+	b = encodeRecord(b, r.Record)
+	if r.DelayMs == 0 {
+		// Byte-identical to the pre-delay encoding.
+		return b
+	}
+	return binary.BigEndian.AppendUint64(b, uint64(r.DelayMs))
 }
 
 func DecodeQueuePublishRequest(b []byte) (QueuePublishRequest, error) {
@@ -2155,11 +2179,20 @@ func DecodeQueuePublishRequest(b []byte) (QueuePublishRequest, error) {
 		return QueuePublishRequest{}, err
 	}
 	b = b[n:]
-	rec, _, err := decodeRecord(b)
+	rec, n, err := decodeRecord(b)
 	if err != nil {
 		return QueuePublishRequest{}, fmt.Errorf("proto: QueuePublishRequest record: %w", err)
 	}
-	return QueuePublishRequest{Queue: q, Record: rec}, nil
+	b = b[n:]
+	// The delay trailer is optional: absent for clients that predate
+	// the field. Anything shorter than 8 bytes is treated as absent
+	// rather than an error, matching how every other v1 decoder
+	// tolerates trailing bytes it does not recognise.
+	var delayMs int64
+	if len(b) >= 8 {
+		delayMs = int64(binary.BigEndian.Uint64(b[:8]))
+	}
+	return QueuePublishRequest{Queue: q, Record: rec, DelayMs: delayMs}, nil
 }
 
 // QueuePublishResponse is empty on success.

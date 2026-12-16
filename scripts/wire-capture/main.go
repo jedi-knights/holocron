@@ -689,6 +689,35 @@ func buildExamples() []example {
 				},
 			},
 		},
+		{
+			name:  "QueuePublishRequest",
+			about: "Append one record to queue \"orders\" for immediate delivery. DelayMs is zero, so no delay trailer is emitted and these bytes are identical to a pre-delay client's frame.",
+			bytes: proto.QueuePublishRequest{
+				Queue:  "orders",
+				Record: proto.Record{Key: []byte("order-1"), Value: []byte("{\"id\":1}")},
+			}.Encode(),
+			fields: map[string]any{
+				"Queue":     "orders",
+				"Key_b64":   base64.StdEncoding.EncodeToString([]byte("order-1")),
+				"Value_b64": base64.StdEncoding.EncodeToString([]byte("{\"id\":1}")),
+				"DelayMs":   0,
+			},
+		},
+		{
+			name:  "QueuePublishRequest+DelayMs",
+			about: "Same publish deferred by 15 minutes (SQS DelaySeconds parity). DelayMs is an 8-byte big-endian trailer after the record; a broker predating the field ignores it. NOTE: because the zero value is elided, this trailer is NOT positional — a future field on this request must be length-prefixed or tagged, not appended as another bare trailer.",
+			bytes: proto.QueuePublishRequest{
+				Queue:   "orders",
+				Record:  proto.Record{Key: []byte("order-1"), Value: []byte("{\"id\":1}")},
+				DelayMs: 900_000,
+			}.Encode(),
+			fields: map[string]any{
+				"Queue":     "orders",
+				"Key_b64":   base64.StdEncoding.EncodeToString([]byte("order-1")),
+				"Value_b64": base64.StdEncoding.EncodeToString([]byte("{\"id\":1}")),
+				"DelayMs":   900000,
+			},
+		},
 	}
 }
 
