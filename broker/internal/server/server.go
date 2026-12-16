@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/jedi-knights/holocron/broker/internal/auth"
+	"github.com/jedi-knights/holocron/broker/internal/binding"
 	"github.com/jedi-knights/holocron/broker/internal/broker"
 	"github.com/jedi-knights/holocron/broker/internal/cluster"
 	"github.com/jedi-knights/holocron/broker/internal/groups"
@@ -118,6 +119,13 @@ type Server struct {
 	// StatusInvalidRequest in that case.
 	pubsub *pubsubState
 
+	// bindings is the optional queue-binding registry (ADR-0008).
+	// Nil when the broker was built without both a queue manager
+	// and a pub/sub router — the three binding opcodes surface
+	// StatusInvalidRequest in that case. Set once at startup via
+	// SetBindingRegistry.
+	bindings *binding.Registry
+
 	// nextConnID allocates a monotonic identifier per accepted
 	// connection so pub/sub subscribers can be keyed by (conn,
 	// SubscriptionID) without relying on net.Conn pointer
@@ -132,6 +140,15 @@ type Server struct {
 // signal rather than a hang.
 func (s *Server) SetQueueManager(m *brokerqueue.Manager) {
 	s.queues = m
+}
+
+// SetBindingRegistry wires the queue-binding registry (ADR-0008) into
+// this server. Call once at startup before Listen. A nil registry
+// causes the binding opcodes to surface StatusInvalidRequest, which
+// is the correct answer for a broker running only one of the two
+// tiers bindings span.
+func (s *Server) SetBindingRegistry(r *binding.Registry) {
+	s.bindings = r
 }
 
 // AccountLimits caps the resources a single tenant account can own.
@@ -768,6 +785,12 @@ func (s *Server) dispatch(op proto.OpCode, reqID uint32, p auth.Principal, body 
 		return s.handleQueuePublish(reqID, body, w)
 	case proto.OpQueueFlow:
 		return s.handleQueueFlow(reqID, body, w)
+	case proto.OpQueueBind:
+		return s.handleQueueBind(reqID, body, w)
+	case proto.OpQueueUnbind:
+		return s.handleQueueUnbind(reqID, body, w)
+	case proto.OpQueueBindings:
+		return s.handleQueueBindings(reqID, body, w)
 	case proto.OpPubSubPublish:
 		return s.handlePubSubPublish(reqID, body, w)
 	case proto.OpPubSubSubscribe:

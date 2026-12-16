@@ -7,6 +7,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/base64"
 	"errors"
 	"flag"
@@ -23,7 +24,7 @@ import (
 // runQueue dispatches `queue <subcommand>`.
 func runQueue(args []string) error {
 	if len(args) == 0 {
-		return errors.New("queue: subcommand required (create | publish | consume)")
+		return errors.New("queue: subcommand required (create | publish | consume | bind | unbind | bindings)")
 	}
 	switch args[0] {
 	case "create":
@@ -32,6 +33,12 @@ func runQueue(args []string) error {
 		return runQueuePublish(args[1:])
 	case "consume":
 		return runQueueConsume(args[1:])
+	case "bind":
+		return runQueueBind(args[1:])
+	case "unbind":
+		return runQueueUnbind(args[1:])
+	case "bindings":
+		return runQueueBindings(args[1:])
 	}
 	return fmt.Errorf("queue: unknown subcommand %q", args[0])
 }
@@ -310,4 +317,177 @@ func resolveRecordValue(value, valueB64, valueFile string) ([]byte, error) {
 		}
 		return io.ReadAll(r)
 	}
+}
+
+// bindingClient dials and adapts the transport to the binding surface,
+// returning a close func the caller defers. Shared by the three
+// binding subcommands, which differ only in the call they make.
+func bindingClient(addr, credFile, apiKey string, tlsFlags func() (*tls.Config, error)) (*sdk.BindingClient, func(), error) {
+	cfg, err := tlsFlags()
+	if err != nil {
+		return nil, nil, err
+	}
+	opts, err := credentialOpts(credFile, apiKey, dialOpts(cfg)...)
+	if err != nil {
+		return nil, nil, err
+	}
+	tr, err := dial(addr, opts...)
+	if err != nil {
+		return nil, nil, fmt.Errorf("dial %s: %w", addr, err)
+	}
+	bc, err := sdk.NewBindingClient(tr)
+	if err != nil {
+		tr.Close()
+		return nil, nil, err
+	}
+	return bc, func() { tr.Close() }, nil
+}
+
+// parseBindingKind maps the --kind flag onto the SDK kind. Direct is
+// the default per ADR-0008.
+func parseBindingKind(s string) (sdk.BindingKind, error) {
+	switch s {
+	case "direct":
+		return sdk.BindingDirect, nil
+	case "topic":
+		return sdk.BindingTopic, nil
+	default:
+		return 0, fmt.Errorf("queue bind: --kind must be \"direct\" or \"topic\", got %q", s)
+	}
+}
+
+// runQueueBind routes every pub/sub publish matching a pattern into a
+// durable queue (ADR-0008). The queue must already exist.
+func runQueueBind(args []string) error {
+	fs := flag.NewFlagSet("queue bind", flag.ContinueOnError)
+	addr := fs.String("addr", "127.0.0.1:9092", "broker address")
+	apiKey := fs.String("api-key", "", "API key for handshake")
+	name := fs.String("name", "", "queue name to bind (required, must already exist)")
+	pattern := fs.String("pattern", "", "topic pattern to bind (required)")
+	kindFlag := fs.String("kind", "direct", "binding kind: direct (exact match) | topic (MQTT wildcards)")
+	jsonOut := fs.Bool("json", false, "emit machine-readable JSON")
+	timeout := fs.Duration("timeout", 5*time.Second, "RPC timeout")
+	tlsCfg := clienttls.RegisterFlags(fs)
+	credFile := fs.String("credential-file", os.Getenv("HOLOCRON_CREDENTIAL_FILE"), "path to a JWT file (mutually exclusive with --api-key)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *name == "" {
+		return errors.New("queue bind: --name is required")
+	}
+	if *pattern == "" {
+		return errors.New("queue bind: --pattern is required")
+	}
+	kind, err := parseBindingKind(*kindFlag)
+	if err != nil {
+		return err
+	}
+
+	bc, closeFn, err := bindingClient(*addr, *credFile, *apiKey, tlsCfg)
+	if err != nil {
+		return err
+	}
+	defer closeFn()
+
+	ctx, cancel := context.WithTimeout(context.Background(), *timeout)
+	defer cancel()
+	if err := bc.Bind(ctx, *name, *pattern, kind); err != nil {
+		return fmt.Errorf("queue bind %q -> %q: %w", *pattern, *name, err)
+	}
+	if *jsonOut {
+		return printJSON(map[string]any{
+			"bound":   true,
+			"queue":   *name,
+			"pattern": *pattern,
+			"kind":    kind.String(),
+		})
+	}
+	fmt.Printf("bound %q -> queue %q (%s)\n", *pattern, *name, kind)
+	return nil
+}
+
+// runQueueUnbind detaches a (queue, pattern) binding.
+func runQueueUnbind(args []string) error {
+	fs := flag.NewFlagSet("queue unbind", flag.ContinueOnError)
+	addr := fs.String("addr", "127.0.0.1:9092", "broker address")
+	apiKey := fs.String("api-key", "", "API key for handshake")
+	name := fs.String("name", "", "queue name (required)")
+	pattern := fs.String("pattern", "", "topic pattern to detach (required)")
+	jsonOut := fs.Bool("json", false, "emit machine-readable JSON")
+	timeout := fs.Duration("timeout", 5*time.Second, "RPC timeout")
+	tlsCfg := clienttls.RegisterFlags(fs)
+	credFile := fs.String("credential-file", os.Getenv("HOLOCRON_CREDENTIAL_FILE"), "path to a JWT file (mutually exclusive with --api-key)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *name == "" {
+		return errors.New("queue unbind: --name is required")
+	}
+	if *pattern == "" {
+		return errors.New("queue unbind: --pattern is required")
+	}
+
+	bc, closeFn, err := bindingClient(*addr, *credFile, *apiKey, tlsCfg)
+	if err != nil {
+		return err
+	}
+	defer closeFn()
+
+	ctx, cancel := context.WithTimeout(context.Background(), *timeout)
+	defer cancel()
+	if err := bc.Unbind(ctx, *name, *pattern); err != nil {
+		return fmt.Errorf("queue unbind %q from %q: %w", *pattern, *name, err)
+	}
+	if *jsonOut {
+		return printJSON(map[string]any{"unbound": true, "queue": *name, "pattern": *pattern})
+	}
+	fmt.Printf("unbound %q from queue %q\n", *pattern, *name)
+	return nil
+}
+
+// runQueueBindings lists every active binding.
+func runQueueBindings(args []string) error {
+	fs := flag.NewFlagSet("queue bindings", flag.ContinueOnError)
+	addr := fs.String("addr", "127.0.0.1:9092", "broker address")
+	apiKey := fs.String("api-key", "", "API key for handshake")
+	jsonOut := fs.Bool("json", false, "emit machine-readable JSON")
+	timeout := fs.Duration("timeout", 5*time.Second, "RPC timeout")
+	tlsCfg := clienttls.RegisterFlags(fs)
+	credFile := fs.String("credential-file", os.Getenv("HOLOCRON_CREDENTIAL_FILE"), "path to a JWT file (mutually exclusive with --api-key)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	bc, closeFn, err := bindingClient(*addr, *credFile, *apiKey, tlsCfg)
+	if err != nil {
+		return err
+	}
+	defer closeFn()
+
+	ctx, cancel := context.WithTimeout(context.Background(), *timeout)
+	defer cancel()
+	bindings, err := bc.Bindings(ctx)
+	if err != nil {
+		return fmt.Errorf("queue bindings: %w", err)
+	}
+	if *jsonOut {
+		out := make([]map[string]any, 0, len(bindings))
+		for _, b := range bindings {
+			out = append(out, map[string]any{
+				"queue":   b.Queue,
+				"pattern": b.Pattern,
+				"kind":    b.Kind.String(),
+			})
+		}
+		return printJSON(map[string]any{"bindings": out})
+	}
+	if len(bindings) == 0 {
+		fmt.Println("no bindings")
+		return nil
+	}
+	fmt.Printf("%-24s %-28s %s\n", "QUEUE", "PATTERN", "KIND")
+	for _, b := range bindings {
+		fmt.Printf("%-24s %-28s %s\n", b.Queue, b.Pattern, b.Kind)
+	}
+	return nil
 }

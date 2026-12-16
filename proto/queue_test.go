@@ -273,3 +273,150 @@ func TestQueuePublishRequest_DelayMs_ZeroEncodesLegacyBytes(t *testing.T) {
 		t.Errorf("zero-delay encoding changed:\n got %x\nwant %x", got, legacy)
 	}
 }
+
+// --- Queue bindings (ADR-0008) ---
+
+// TestQueueBindingOpcodes_Allocated proves the three binding opcodes
+// occupy the next free slots above OpQueueFlow (0x23) and never
+// collide with an allocated value.
+func TestQueueBindingOpcodes_Allocated(t *testing.T) {
+	cases := []struct {
+		op   OpCode
+		want byte
+		name string
+	}{
+		{OpQueueBind, 0x24, "OpQueueBind"},
+		{OpQueueUnbind, 0x25, "OpQueueUnbind"},
+		{OpQueueBindings, 0x26, "OpQueueBindings"},
+	}
+	for _, tc := range cases {
+		if byte(tc.op) != tc.want {
+			t.Errorf("%s: got 0x%02X, want 0x%02X", tc.name, byte(tc.op), tc.want)
+		}
+	}
+}
+
+// TestQueueBindRequest_RoundTrip covers the bind request's three
+// fields, including the kind discriminator.
+func TestQueueBindRequest_RoundTrip(t *testing.T) {
+	// Arrange
+	want := QueueBindRequest{Queue: "billing", Pattern: "orders/+", Kind: BindingKindTopic}
+
+	// Act
+	got, err := DecodeQueueBindRequest(want.Encode())
+
+	// Assert
+	if err != nil {
+		t.Fatalf("DecodeQueueBindRequest: %v", err)
+	}
+	if got != want {
+		t.Errorf("got %+v, want %+v", got, want)
+	}
+}
+
+// TestQueueBindRequest_DefaultKindIsDirect pins the zero value to
+// `direct`, per ADR-0008 ("direct ... The default").
+func TestQueueBindRequest_DefaultKindIsDirect(t *testing.T) {
+	// Arrange / Act
+	got, err := DecodeQueueBindRequest(QueueBindRequest{Queue: "q", Pattern: "a/b"}.Encode())
+
+	// Assert
+	if err != nil {
+		t.Fatalf("DecodeQueueBindRequest: %v", err)
+	}
+	if got.Kind != BindingKindDirect {
+		t.Errorf("Kind: got %d, want BindingKindDirect (%d)", got.Kind, BindingKindDirect)
+	}
+}
+
+// TestQueueUnbindRequest_RoundTrip covers the unbind request.
+func TestQueueUnbindRequest_RoundTrip(t *testing.T) {
+	// Arrange
+	want := QueueUnbindRequest{Queue: "billing", Pattern: "orders/created"}
+
+	// Act
+	got, err := DecodeQueueUnbindRequest(want.Encode())
+
+	// Assert
+	if err != nil {
+		t.Fatalf("DecodeQueueUnbindRequest: %v", err)
+	}
+	if got != want {
+		t.Errorf("got %+v, want %+v", got, want)
+	}
+}
+
+// TestQueueBindingsResponse_RoundTrip covers the introspection
+// response, including the empty case (no bindings configured).
+func TestQueueBindingsResponse_RoundTrip(t *testing.T) {
+	cases := []struct {
+		name string
+		want QueueBindingsResponse
+	}{
+		{
+			name: "empty",
+			want: QueueBindingsResponse{},
+		},
+		{
+			name: "two bindings",
+			want: QueueBindingsResponse{Bindings: []BindingInfo{
+				{Queue: "audit", Pattern: "orders/#", Kind: BindingKindTopic},
+				{Queue: "billing", Pattern: "orders/created", Kind: BindingKindDirect},
+			}},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			// Act
+			got, err := DecodeQueueBindingsResponse(tc.want.Encode())
+
+			// Assert
+			if err != nil {
+				t.Fatalf("DecodeQueueBindingsResponse: %v", err)
+			}
+			if len(got.Bindings) != len(tc.want.Bindings) {
+				t.Fatalf("Bindings: got %d, want %d", len(got.Bindings), len(tc.want.Bindings))
+			}
+			for i := range tc.want.Bindings {
+				if got.Bindings[i] != tc.want.Bindings[i] {
+					t.Errorf("Bindings[%d]: got %+v, want %+v", i, got.Bindings[i], tc.want.Bindings[i])
+				}
+			}
+		})
+	}
+}
+
+// TestQueueBindRequest_TolerantDecode upholds the wire-v1
+// extensibility contract: trailing bytes from a future field must be
+// ignored, not rejected.
+func TestQueueBindRequest_TolerantDecode(t *testing.T) {
+	// Arrange
+	b := append(QueueBindRequest{Queue: "q", Pattern: "a/b", Kind: BindingKindTopic}.Encode(),
+		0xde, 0xad, 0xbe, 0xef)
+
+	// Act
+	got, err := DecodeQueueBindRequest(b)
+
+	// Assert
+	if err != nil {
+		t.Fatalf("DecodeQueueBindRequest with trailing bytes: %v", err)
+	}
+	if got.Queue != "q" || got.Pattern != "a/b" || got.Kind != BindingKindTopic {
+		t.Errorf("got %+v, want q/a/b/topic", got)
+	}
+}
+
+// TestQueueBindRequest_Truncated rejects a body that ends before the
+// kind byte rather than silently defaulting it.
+func TestQueueBindRequest_Truncated(t *testing.T) {
+	// Arrange — queue + pattern strings but no kind byte.
+	b := encodeString(encodeString(nil, "q"), "a/b")
+
+	// Act
+	_, err := DecodeQueueBindRequest(b)
+
+	// Assert
+	if err == nil {
+		t.Fatal("got nil error, want a truncation failure")
+	}
+}

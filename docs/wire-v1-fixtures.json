@@ -570,6 +570,54 @@
         "Value_b64": "eyJpZCI6MX0="
       },
       "hex": "000000066f726465727300000000000000000000000000000000000000076f726465722d31000000087b226964223a317d0000000000000000000dbba0"
+    },
+    {
+      "name": "QueueBindRequest",
+      "about": "Bind queue \"billing\" to the exact topic \"orders/created\" (ADR-0008 direct binding). Kind 0 = direct, the default.",
+      "struct": {
+        "Kind": 0,
+        "Pattern": "orders/created",
+        "Queue": "billing"
+      },
+      "hex": "0000000762696c6c696e670000000e6f72646572732f6372656174656400"
+    },
+    {
+      "name": "QueueBindRequest+Topic",
+      "about": "Same bind with wildcard matching (kind 1 = topic). The trailing kind byte is REQUIRED, not an optional trailer: a body ending before it is truncated, because silently defaulting it would change routing.",
+      "struct": {
+        "Kind": 1,
+        "Pattern": "orders/#",
+        "Queue": "audit"
+      },
+      "hex": "000000056175646974000000086f72646572732f2301"
+    },
+    {
+      "name": "QueueUnbindRequest",
+      "about": "Detach the (queue, pattern) binding. No kind byte — the pattern alone identifies the binding.",
+      "struct": {
+        "Pattern": "orders/created",
+        "Queue": "billing"
+      },
+      "hex": "0000000762696c6c696e670000000e6f72646572732f63726561746564"
+    },
+    {
+      "name": "QueueBindingsResponse",
+      "about": "Every active binding, sorted by (queue, pattern) so operator output is stable. A u32 count followed by (queue, pattern, kind) triples.",
+      "struct": {
+        "Bindings": [
+          {
+            "Kind": 1,
+            "Pattern": "orders/#",
+            "Queue": "audit"
+          },
+          {
+            "Kind": 0,
+            "Pattern": "orders/created",
+            "Queue": "billing"
+          }
+        ]
+      },
+      "hex": "00000002000000056175646974000000086f72646572732f23010000000762696c6c696e670000000e6f72646572732f6372656174656400"
     }
   ]
 }

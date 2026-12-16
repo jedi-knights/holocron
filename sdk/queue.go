@@ -185,3 +185,105 @@ func (c *QueueClient) Nack(ctx context.Context, deliveryID uint64) error {
 func (c *QueueClient) Flow(ctx context.Context, credit uint32) error {
 	return c.t.QueueFlow(ctx, c.queue, c.consumer, credit)
 }
+
+// --- Queue bindings (ADR-0008) ---
+
+// BindingKind selects how a queue binding's pattern is matched
+// against a published topic name.
+type BindingKind uint8
+
+const (
+	// BindingDirect matches the topic name exactly. The zero value,
+	// so the default binding is the conservative one. A wildcard
+	// metacharacter in a direct pattern is rejected by the broker
+	// rather than matched literally.
+	BindingDirect BindingKind = iota
+
+	// BindingTopic matches with MQTT-style wildcards: '+' for
+	// exactly one level, '#' for zero or more trailing levels.
+	BindingTopic
+)
+
+// String renders the kind as the token used on the wire and in
+// holocronctl output.
+func (k BindingKind) String() string {
+	switch k {
+	case BindingDirect:
+		return "direct"
+	case BindingTopic:
+		return "topic"
+	default:
+		return "unknown"
+	}
+}
+
+// BindingInfo is one active queue binding.
+type BindingInfo struct {
+	Queue   string
+	Pattern string
+	Kind    BindingKind
+}
+
+// BindingTransport is the optional queue-binding surface (ADR-0008).
+// A binding copies every pub/sub publish whose topic matches Pattern
+// into the named durable queue, which is how one publish fans out to
+// several independently-ackable consumers — each with its own
+// visibility timeout, delivery count, and dead-letter queue.
+//
+// Obtained via a type assertion on Transport, same as QueueTransport.
+// A broker running only one of the queue / pub/sub tiers does not
+// implement it.
+type BindingTransport interface {
+	// QueueBind routes publishes matching pattern into queue. The
+	// queue must already exist. Binding a pattern already bound to
+	// the same queue is an error rather than a no-op, because a
+	// second subscription would double-deliver.
+	QueueBind(ctx context.Context, queue, pattern string, kind BindingKind) error
+
+	// QueueUnbind detaches a (queue, pattern) binding. Unbinding
+	// something that was never bound is an error so a stale
+	// operator script surfaces the mismatch.
+	QueueUnbind(ctx context.Context, queue, pattern string) error
+
+	// QueueBindings returns every active binding, sorted by
+	// (queue, pattern).
+	QueueBindings(ctx context.Context) ([]BindingInfo, error)
+}
+
+// ErrBindingUnsupported is returned by NewBindingClient when the
+// supplied Transport does not implement BindingTransport — either the
+// broker predates wire v12's binding opcodes, or it runs only one of
+// the two tiers bindings span.
+var ErrBindingUnsupported = errors.New("sdk: transport does not implement BindingTransport")
+
+// BindingClient is a thin wrapper over BindingTransport. Unlike
+// QueueClient it pins no queue, because bindings are configured across
+// queues rather than from inside one consumer's loop.
+type BindingClient struct {
+	t BindingTransport
+}
+
+// NewBindingClient adapts t to the binding surface. Returns
+// ErrBindingUnsupported when t does not implement BindingTransport.
+func NewBindingClient(t Transport) (*BindingClient, error) {
+	bt, ok := t.(BindingTransport)
+	if !ok {
+		return nil, ErrBindingUnsupported
+	}
+	return &BindingClient{t: bt}, nil
+}
+
+// Bind routes publishes matching pattern into queue.
+func (c *BindingClient) Bind(ctx context.Context, queue, pattern string, kind BindingKind) error {
+	return c.t.QueueBind(ctx, queue, pattern, kind)
+}
+
+// Unbind detaches a (queue, pattern) binding.
+func (c *BindingClient) Unbind(ctx context.Context, queue, pattern string) error {
+	return c.t.QueueUnbind(ctx, queue, pattern)
+}
+
+// Bindings returns every active binding.
+func (c *BindingClient) Bindings(ctx context.Context) ([]BindingInfo, error) {
+	return c.t.QueueBindings(ctx)
+}
