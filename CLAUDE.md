@@ -99,6 +99,26 @@ A change here that **breaks or extends wire-visible capability** must open a tra
 
 **Not triggers:** broker-internal refactors with no wire impact; storage-layer changes; Go-only surfaces (Streams DSL, Connect, `holocronctl` internals); docs unrelated to the wire; tests; dependency bumps; CI.
 
+## Stacked PRs get no CI
+
+`.github/workflows/ci.yml` triggers on `pull_request: branches: [main]`. A PR
+based on another **feature branch** therefore runs **zero checks** and reports
+"no checks reported" — not a pending run, no run at all. Do not let such a PR be
+reviewed on that silence; #272 is precisely the PR where CI caught a failure a
+cached local green had hidden.
+
+Two follow-on traps when fixing it:
+
+1. **Retargeting an open PR to `main` does not start CI.** A base change fires
+   `pull_request: edited`, which is not in the default activity-type set, so no
+   workflow runs. `gh pr close <N> && gh pr reopen <N>` fires `reopened`, which
+   is in the set — use that rather than an empty commit, which leaves history
+   noise.
+2. **Until the parent merges, the retargeted diff contains the parent's commits
+   too.** Say so in the PR body and name the commit SHA that holds this PR's own
+   change, or reviewers read the wrong diff. Rebasing on `main` after the parent
+   lands cleans it up.
+
 ## Pre-merge checklist
 
 1. Does this change advance a capability on the roadmap in `README.md`, or close a documented gap vs. NATS JetStream?
