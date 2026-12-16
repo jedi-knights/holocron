@@ -72,6 +72,15 @@ type walRecord struct {
 	// walOpPublished. Zero means "deliver immediately" — the
 	// pre-delay behavior, so old WAL files replay unchanged.
 	VisibleAt time.Time `cbor:"va,omitempty"`
+	// Headers carries proto.Record.Headers. Omitted when the
+	// record has none, so a WAL written before this field existed
+	// replays unchanged (and decodes to a record with no headers,
+	// which is what it had).
+	//
+	// Stored as walHeader rather than proto.Header so the CBOR
+	// keys stay as short as the rest of this struct's; proto is
+	// not given cbor tags for one storage backend's benefit.
+	Headers []walHeader `cbor:"h,omitempty"`
 	// DeliveryID + Consumer + DeadlineAt + DeliveryCount carry the
 	// Delivery on walOpDelivered.
 	DeliveryID    DeliveryID `cbor:"id,omitempty"`
@@ -345,6 +354,7 @@ func snapshotWAL(dir, name string, q *queueState) error {
 			Value:         pr.record.Value,
 			Timestamp:     pr.record.Timestamp,
 			DeliveryCount: pr.deliveries,
+			Headers:       headersToWAL(pr.record.Headers),
 		}
 		if err := write(rec); err != nil {
 			_ = f.Close()
@@ -361,6 +371,7 @@ func snapshotWAL(dir, name string, q *queueState) error {
 			Timestamp:     dr.record.Timestamp,
 			DeliveryCount: dr.deliveries,
 			VisibleAt:     dr.visibleAt,
+			Headers:       headersToWAL(dr.record.Headers),
 		}); err != nil {
 			_ = f.Close()
 			_ = os.Remove(tmp)
@@ -378,6 +389,7 @@ func snapshotWAL(dir, name string, q *queueState) error {
 			Value:         d.Record.Value,
 			Timestamp:     d.Record.Timestamp,
 			DeliveryCount: d.DeliveryCount - 1,
+			Headers:       headersToWAL(d.Record.Headers),
 		}); err != nil {
 			_ = f.Close()
 			_ = os.Remove(tmp)
@@ -415,6 +427,39 @@ func snapshotWAL(dir, name string, q *queueState) error {
 	return nil
 }
 
+// walHeader is the WAL's compact form of proto.Header.
+type walHeader struct {
+	Key   string `cbor:"k"`
+	Value []byte `cbor:"v,omitempty"`
+}
+
+// headersToWAL converts record headers into their WAL form. Returns
+// nil for an empty input so the cbor omitempty tag elides the field
+// entirely, keeping header-less records byte-identical to what a
+// pre-headers broker wrote.
+func headersToWAL(hs []proto.Header) []walHeader {
+	if len(hs) == 0 {
+		return nil
+	}
+	out := make([]walHeader, len(hs))
+	for i, h := range hs {
+		out[i] = walHeader{Key: h.Key, Value: h.Value}
+	}
+	return out
+}
+
+// headersToProto inverts headersToWAL.
+func headersToProto(hs []walHeader) []proto.Header {
+	if len(hs) == 0 {
+		return nil
+	}
+	out := make([]proto.Header, len(hs))
+	for i, h := range hs {
+		out[i] = proto.Header{Key: h.Key, Value: h.Value}
+	}
+	return out
+}
+
 // recordToProto materializes a WAL Published record back into a
 // proto.Record for in-memory state reconstruction.
 func (r walRecord) recordToProto() proto.Record {
@@ -422,6 +467,7 @@ func (r walRecord) recordToProto() proto.Record {
 		Key:       r.Key,
 		Value:     r.Value,
 		Timestamp: r.Timestamp,
+		Headers:   headersToProto(r.Headers),
 	}
 }
 
