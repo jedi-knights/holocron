@@ -624,3 +624,147 @@ func TestManager_Durable_RecordHeadersSurviveDelayedSnapshot(t *testing.T) {
 	}
 	assertHeaders(t, d.Record.Headers, want)
 }
+
+// TestManager_Durable_MessageGroupSurvivesClose proves a grouped
+// record keeps its group across a restart. Losing the group on
+// recovery would silently downgrade an ordered queue to an unordered
+// one — the worst possible failure mode, because nothing errors.
+func TestManager_Durable_MessageGroupSurvivesClose(t *testing.T) {
+	// Arrange
+	ctx := context.Background()
+	dir := t.TempDir()
+	m := queue.NewManager(queue.WithStorageDir(dir))
+	if err := m.CreateQueue("durable"); err != nil {
+		t.Fatalf("CreateQueue: %v", err)
+	}
+	for _, v := range []string{"a", "b"} {
+		if err := m.Publish(ctx, "durable", proto.Record{Value: []byte(v)},
+			queue.WithMessageGroup("cust-1")); err != nil {
+			t.Fatalf("Publish(%q): %v", v, err)
+		}
+	}
+	if err := m.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	// Act
+	m2 := queue.NewManager(queue.WithStorageDir(dir))
+	if _, err := m2.Recover(); err != nil {
+		t.Fatalf("Recover: %v", err)
+	}
+	defer m2.Close()
+	first, err := m2.Consume(ctx, "durable", "c1")
+	if err != nil || first == nil {
+		t.Fatalf("Consume(c1): d=%v err=%v", first, err)
+	}
+
+	// Assert — the group came back...
+	if got, want := first.MessageGroup, "cust-1"; got != want {
+		t.Errorf("MessageGroup: got %q, want %q", got, want)
+	}
+	// ...and still enforces affinity after recovery.
+	second, err := m2.Consume(ctx, "durable", "c2")
+	if err != nil {
+		t.Fatalf("Consume(c2): %v", err)
+	}
+	if second != nil {
+		t.Errorf("affinity lost across restart: second consumer got %q while %q was in flight",
+			second.Record.Value, first.Record.Value)
+	}
+	// ...and order within the group is preserved.
+	if got, want := string(first.Record.Value), "a"; got != want {
+		t.Errorf("first delivery: got %q, want %q", got, want)
+	}
+}
+
+// TestManager_Durable_InflightGroupRecoversUnblocked proves a delivery
+// that was in flight at shutdown does not come back still holding its
+// group hostage: the consumer that held it is gone, so the group must
+// be deliverable again on recovery.
+func TestManager_Durable_InflightGroupRecoversUnblocked(t *testing.T) {
+	// Arrange
+	ctx := context.Background()
+	dir := t.TempDir()
+	m := queue.NewManager(queue.WithStorageDir(dir))
+	if err := m.CreateQueue("durable"); err != nil {
+		t.Fatalf("CreateQueue: %v", err)
+	}
+	if err := m.Publish(ctx, "durable", proto.Record{Value: []byte("a")},
+		queue.WithMessageGroup("cust-1")); err != nil {
+		t.Fatalf("Publish: %v", err)
+	}
+	// Take it in flight and never ack.
+	if d, err := m.Consume(ctx, "durable", "c1"); err != nil || d == nil {
+		t.Fatalf("Consume: d=%v err=%v", d, err)
+	}
+	if err := m.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	// Act
+	m2 := queue.NewManager(queue.WithStorageDir(dir))
+	if _, err := m2.Recover(); err != nil {
+		t.Fatalf("Recover: %v", err)
+	}
+	defer m2.Close()
+	got, err := m2.Consume(ctx, "durable", "c2")
+
+	// Assert
+	if err != nil {
+		t.Fatalf("Consume: %v", err)
+	}
+	if got == nil {
+		t.Fatal("group still blocked after recovery by a delivery whose consumer is gone")
+	}
+	if want := "a"; string(got.Record.Value) != want {
+		t.Errorf("Record.Value: got %q, want %q", got.Record.Value, want)
+	}
+	if want := "cust-1"; got.MessageGroup != want {
+		t.Errorf("MessageGroup: got %q, want %q", got.MessageGroup, want)
+	}
+}
+
+// A GROUPED pending record is snapshotted from q.groups, not from
+// q.pending, so per-group affinity (#274) introduced a sixth header
+// write site after the header fix (#275) was written. Only a record
+// that is both grouped and header-bearing reaches it: #275's tests
+// publish ungrouped records and #274's publish header-free ones, so
+// the whole existing suite passes straight over the gap.
+func TestManager_Durable_RecordHeadersSurviveGroupedSnapshot(t *testing.T) {
+	// Arrange
+	ctx := context.Background()
+	dir := t.TempDir()
+	m := queue.NewManager(queue.WithStorageDir(dir))
+	if err := m.CreateQueue("q"); err != nil {
+		t.Fatalf("CreateQueue: %v", err)
+	}
+	want := []proto.Header{
+		{Key: "x-trace-id", Value: []byte("abc123")},
+		{Key: "content-type", Value: []byte("application/json")},
+	}
+	if err := m.Publish(ctx, "q", proto.Record{Value: []byte("body"), Headers: want},
+		queue.WithMessageGroup("cust-1")); err != nil {
+		t.Fatalf("Publish: %v", err)
+	}
+	// Close snapshots the grouped backlog through the q.groups loop.
+	if err := m.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	// Act
+	m2 := queue.NewManager(queue.WithStorageDir(dir))
+	defer func() { _ = m2.Close() }()
+	if _, err := m2.Recover(); err != nil {
+		t.Fatalf("Recover: %v", err)
+	}
+	d, err := m2.Consume(ctx, "q", "c1")
+
+	// Assert
+	if err != nil || d == nil {
+		t.Fatalf("Consume after grouped snapshot: d=%v err=%v", d, err)
+	}
+	if got, want := d.MessageGroup, "cust-1"; got != want {
+		t.Fatalf("MessageGroup: got %q, want %q", got, want)
+	}
+	assertHeaders(t, d.Record.Headers, want)
+}

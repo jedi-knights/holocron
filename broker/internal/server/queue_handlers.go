@@ -67,6 +67,7 @@ func (s *Server) handleQueueConsume(reqID uint32, body []byte, w io.Writer) erro
 			resp.DeadlineAtUnixNanos = d.DeadlineAt.UnixNano()
 		}
 		resp.Record = d.Record
+		resp.MessageGroup = d.MessageGroup
 	}
 	return proto.WriteResponse(w, proto.OpQueueConsume, reqID, proto.StatusOK, resp.Encode())
 }

@@ -69,7 +69,10 @@ func (t *Transport) QueuePublish(ctx context.Context, queue string, r proto.Reco
 	if o.Delay != 0 {
 		popts = append(popts, brokerqueue.WithDelay(o.Delay))
 	}
-	return t.queues.Publish(ctx, queue, r, popts...)
+	if o.MessageGroup != "" {
+		popts = append(popts, brokerqueue.WithMessageGroup(o.MessageGroup))
+	}
+	return t.queues.Publish(ctx, queue, sdk.StampPublishOptions(r, o), popts...)
 }
 
 // QueueConsume takes one pending message. Returns (nil, nil) when the
@@ -91,6 +94,7 @@ func (t *Transport) QueueConsume(ctx context.Context, queue, consumer string) (*
 		Record:        d.Record,
 		DeliveryCount: d.DeliveryCount,
 		DeadlineAt:    d.DeadlineAt,
+		MessageGroup:  d.MessageGroup,
 	}, nil
 }
 

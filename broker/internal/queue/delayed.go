@@ -13,7 +13,12 @@ import (
 type delayedRec struct {
 	record     proto.Record
 	deliveries int32
-	visibleAt  time.Time
+	// group is the message group the record belongs to, or "" for
+	// an ungrouped record. Preserved across the delay window so a
+	// deferred grouped record joins its group's backlog (and its
+	// affinity constraint) at promotion rather than bypassing it.
+	group     string
+	visibleAt time.Time
 	// seq breaks ties between records sharing a visibleAt instant so
 	// promotion order is publish order within the same millisecond,
 	// rather than whatever order the heap happens to produce.
@@ -70,7 +75,11 @@ func promoteDueLocked(q *queueState, now time.Time) int {
 	promoted := 0
 	for q.delayed.dueBefore(now) {
 		dr := heap.Pop(&q.delayed).(delayedRec)
-		q.pending = append(q.pending, pendingRec{record: dr.record, deliveries: dr.deliveries})
+		q.enqueueLocked(pendingRec{
+			record:     dr.record,
+			deliveries: dr.deliveries,
+			group:      dr.group,
+		})
 		promoted++
 	}
 	return promoted

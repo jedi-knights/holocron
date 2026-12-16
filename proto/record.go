@@ -35,4 +35,11 @@ const (
 	// HeaderProducerSeq is the producer's monotonic per-partition
 	// sequence number for this record. Big-endian uint64.
 	HeaderProducerSeq = "holocron.producer.seq"
+	// HeaderQueueGroup tags a queue record with a message group,
+	// requesting per-group delivery affinity. It is the on-the-wire
+	// form of the broker's WithMessageGroup publish option: a wire
+	// client has only the record, so the header is how every SDK
+	// asks for ordering without a new opcode. An explicit
+	// server-side option wins over this header.
+	HeaderQueueGroup = "holocron.queue.group"
 )
