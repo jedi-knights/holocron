@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.149.1 (2026-12-17)
+
+### Bug Fixes
+
+- **queue:** persist record headers in the queue WAL (1c13cb0)
+
 ## 0.149.0 (2026-12-17)
 
 ### Features
