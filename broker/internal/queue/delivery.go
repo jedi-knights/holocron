@@ -41,6 +41,12 @@ type Delivery struct {
 	// on redelivery after visibility timeout; slice 1 always returns 1.
 	DeliveryCount int32
 
+	// MessageGroup is the message group this delivery belongs to,
+	// or "" for an ungrouped record. While it is non-empty and this
+	// delivery is in flight, the broker withholds the rest of the
+	// group from every consumer, so handling it in order is safe.
+	MessageGroup string
+
 	// DeadlineAt is the instant after which the delivery becomes
 	// available for redelivery to another consumer (or the same
 	// consumer, after Sweep). Zero value means the queue has no

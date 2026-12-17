@@ -207,8 +207,9 @@ Here, we specify only the **contract rules**, not the layout:
    trailing fields are omitted from the encoding entirely when they
    hold their zero value, so the common case stays byte-identical to
    a frame from a client that predates the field. The known cases are
-   `HandshakeRequest.ClientID` (omitted when empty) and
-   `QueuePublishRequest.DelayMs` (omitted when zero).
+   `HandshakeRequest.ClientID` (omitted when empty),
+   `QueuePublishRequest.DelayMs` (omitted when zero), and
+   `QueueConsumeResponse.MessageGroup` (omitted when empty).
 
    The consequence: **a request that already carries an elided
    trailer cannot be extended with a second bare trailer.** A frame
@@ -218,18 +219,29 @@ Here, we specify only the **contract rules**, not the layout:
    distinguishable. Decoders MUST treat a trailer shorter than the
    field's width as absent rather than as a malformed frame.
 
+   This is why message-group affinity travels as a reserved record
+   header rather than as a second trailer on `QueuePublishRequest`:
+   that request's `DelayMs` trailer already elides, so a bare group
+   trailer behind it would be ambiguous. `MessageGroup` on
+   `QueueConsumeResponse` is length-prefixed for the same reason —
+   it is the response's first elided trailer, and a length prefix
+   keeps a future field decodable behind it.
+
 ## Reserved header keys
 
 The `holocron.*` prefix on `Record.Headers` keys is reserved for
-broker-internal metadata. v1 clients MUST NOT set these keys on
-outbound records (the broker will interpret them); the broker may
-set them on records it returns.
+metadata the broker interprets. Clients MUST NOT invent new keys
+under this prefix, and MUST NOT set a broker-owned key — but several
+reserved keys are the documented way a client *requests* a broker
+behaviour, and those a client is expected to set. The "Set by"
+column says which is which.
 
-| Key | Meaning |
-|---|---|
-| `holocron.producer.id` | Producer instance ID (idempotent production). |
-| `holocron.producer.seq` | Per-partition monotonic sequence (big-endian u64). |
-| `holocron.object.kind` | Object store record kind (`meta`/`chunk`). |
+| Key | Set by | Meaning |
+|---|---|---|
+| `holocron.producer.id` | Client | Producer instance ID (idempotent production). |
+| `holocron.producer.seq` | Client | Per-partition monotonic sequence (big-endian u64). |
+| `holocron.object.kind` | Broker | Object store record kind (`meta`/`chunk`). |
+| `holocron.queue.group` | Client | Message group requesting per-group delivery affinity on a queue publish. The broker extracts it into durable queue state and reports it back on `QueueConsumeResponse.MessageGroup`; it is not read back off the record. |
 
 Any other key is user-defined and round-trips untouched.
 

@@ -86,12 +86,21 @@ func roundTripForType(name string, raw []byte) ([]byte, error) {
 			return nil, err
 		}
 		return v.Encode(), nil
-	case "QueuePublishRequest", "QueuePublishRequest+DelayMs":
+	case "QueuePublishRequest", "QueuePublishRequest+DelayMs", "QueuePublishRequest+MessageGroup":
 		// Both fixture variants share a decoder. The pair is what
 		// proves the elided DelayMs trailer round-trips: the
 		// zero-delay frame must re-encode without a trailer, and
 		// the delayed frame must re-encode with one.
 		v, err := DecodeQueuePublishRequest(raw)
+		if err != nil {
+			return nil, err
+		}
+		return v.Encode(), nil
+	case "QueueConsumeResponse", "QueueConsumeResponse+MessageGroup":
+		// The pair is what proves the elided MessageGroup trailer
+		// round-trips: the ungrouped frame must re-encode without a
+		// trailer, the grouped frame must re-encode with one.
+		v, err := DecodeQueueConsumeResponse(raw)
 		if err != nil {
 			return nil, err
 		}

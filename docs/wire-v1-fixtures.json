@@ -570,6 +570,46 @@
         "Value_b64": "eyJpZCI6MX0="
       },
       "hex": "000000066f726465727300000000000000000000000000000000000000076f726465722d31000000087b226964223a317d0000000000000000000dbba0"
+    },
+    {
+      "name": "QueuePublishRequest+MessageGroup",
+      "about": "Same publish tagged with message group \"cust-7\" for per-group delivery affinity (SQS FIFO MessageGroupId parity). The group rides as the reserved holocron.queue.group record header, NOT as a request trailer — the DelayMs note above is why: a second bare trailer on this request would be ambiguous once the first one elides. Any SDK can request affinity by appending this header.",
+      "struct": {
+        "DelayMs": 0,
+        "Header[holocron.queue.group]": "cust-7",
+        "Key_b64": "b3JkZXItMQ==",
+        "Queue": "orders",
+        "Value_b64": "eyJpZCI6MX0="
+      },
+      "hex": "000000066f726465727300000000000000000000000000000000000000076f726465722d31000000087b226964223a317d0000000100000014686f6c6f63726f6e2e71756575652e67726f757000000006637573742d37"
+    },
+    {
+      "name": "QueueConsumeResponse",
+      "about": "One delivery of an ungrouped record: HasMessage=1, then DeliveryID (u64), DeliveryCount (u32), DeadlineAtUnixNanos (u64), then the record. MessageGroup is empty and therefore elided, so these bytes are identical to a pre-affinity broker's frame.",
+      "struct": {
+        "DeadlineAtUnixNanos": 1700000000000000000,
+        "DeliveryCount": 1,
+        "DeliveryID": 42,
+        "HasMessage": true,
+        "Key_b64": "b3JkZXItMQ==",
+        "MessageGroup": "",
+        "Value_b64": "eyJpZCI6MX0="
+      },
+      "hex": "01000000000000002a0000000117979cfe362a000000000000000000000000000000000000000000076f726465722d31000000087b226964223a317d00000000"
+    },
+    {
+      "name": "QueueConsumeResponse+MessageGroup",
+      "about": "Same delivery, reporting the message group it belongs to. MessageGroup is a length-prefixed string trailer after the record, elided when empty — so, like DelayMs, it is NOT positional: a future field here must be tagged rather than appended as another bare trailer. The group is reported explicitly rather than read back off the record headers, which the queue WAL does not persist.",
+      "struct": {
+        "DeadlineAtUnixNanos": 1700000000000000000,
+        "DeliveryCount": 1,
+        "DeliveryID": 42,
+        "HasMessage": true,
+        "Key_b64": "b3JkZXItMQ==",
+        "MessageGroup": "cust-7",
+        "Value_b64": "eyJpZCI6MX0="
+      },
+      "hex": "01000000000000002a0000000117979cfe362a000000000000000000000000000000000000000000076f726465722d31000000087b226964223a317d0000000000000006637573742d37"
     }
   ]
 }

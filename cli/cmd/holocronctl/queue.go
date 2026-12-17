@@ -112,6 +112,7 @@ func runQueuePublish(args []string) error {
 	valueFile := fs.String("value-file", "", "read record value from this file ('-' for stdin)")
 	key := fs.String("key", "", "record key (optional)")
 	delay := fs.Duration("delay", 0, "defer delivery by this duration (e.g. 30s, 15m; max 24h)")
+	group := fs.String("group", "", "message group: deliver this group strictly in order, one message in flight at a time")
 	jsonOut := fs.Bool("json", false, "emit machine-readable JSON")
 	timeout := fs.Duration("timeout", 5*time.Second, "RPC timeout")
 	tlsCfg := clienttls.RegisterFlags(fs)
@@ -155,6 +156,9 @@ func runQueuePublish(args []string) error {
 	if *delay > 0 {
 		popts = append(popts, sdk.WithDelay(*delay))
 	}
+	if *group != "" {
+		popts = append(popts, sdk.WithMessageGroup(*group))
+	}
 	if err := tr.QueuePublish(ctx, *name, rec, popts...); err != nil {
 		return fmt.Errorf("queue publish %q: %w", *name, err)
 	}
@@ -162,6 +166,9 @@ func runQueuePublish(args []string) error {
 		out := map[string]any{"queue": *name, "bytes": len(body)}
 		if *delay > 0 {
 			out["delayMs"] = delay.Milliseconds()
+		}
+		if *group != "" {
+			out["messageGroup"] = *group
 		}
 		return printJSON(out)
 	}
@@ -261,9 +268,15 @@ func runQueueConsume(args []string) error {
 		if !d.DeadlineAt.IsZero() {
 			out["deadline_at"] = d.DeadlineAt.Format(time.RFC3339Nano)
 		}
+		if d.MessageGroup != "" {
+			out["message_group"] = d.MessageGroup
+		}
 		return printJSON(out)
 	}
 	fmt.Printf("queue=%q delivery=%d count=%d action=%s\n", *name, d.ID, d.DeliveryCount, action)
+	if d.MessageGroup != "" {
+		fmt.Printf("  group: %q\n", d.MessageGroup)
+	}
 	if len(d.Record.Key) > 0 {
 		fmt.Printf("  key: %q\n", d.Record.Key)
 	}

@@ -1248,3 +1248,438 @@ func TestManager_PublishWithDelay_ExceedsMaxRejected(t *testing.T) {
 		t.Errorf("Publish with over-max delay: got %v, want ErrInvalidDelay", err)
 	}
 }
+
+// --- Per-group delivery affinity (ordered competing consumers) ---
+
+// pubGroup publishes value into the named queue tagged with a message
+// group, failing the test on error.
+func pubGroup(t *testing.T, m *queue.Manager, qname, group, value string) {
+	t.Helper()
+	err := m.Publish(context.Background(), qname,
+		proto.Record{Value: []byte(value)}, queue.WithMessageGroup(group))
+	if err != nil {
+		t.Fatalf("Publish(group=%q, value=%q): %v", group, value, err)
+	}
+}
+
+// indexOf returns the position of v in xs, or -1.
+func indexOf(xs []string, v string) int {
+	for i, x := range xs {
+		if x == v {
+			return i
+		}
+	}
+	return -1
+}
+
+// TestManager_Group_OneInFlightPerGroup is the core affinity
+// invariant: while a group has an unacked delivery, no other message
+// of that group is handed out. This is what makes strict per-group
+// ordering survive competing consumers.
+func TestManager_Group_OneInFlightPerGroup(t *testing.T) {
+	// Arrange
+	ctx := context.Background()
+	m := queue.NewManager()
+	if err := m.CreateQueue("orders"); err != nil {
+		t.Fatalf("CreateQueue: %v", err)
+	}
+	pubGroup(t, m, "orders", "cust-1", "a")
+	pubGroup(t, m, "orders", "cust-1", "b")
+
+	// Act
+	first, err := m.Consume(ctx, "orders", "c1")
+	if err != nil || first == nil {
+		t.Fatalf("Consume(c1): d=%v err=%v", first, err)
+	}
+	second, err := m.Consume(ctx, "orders", "c2")
+
+	// Assert
+	if err != nil {
+		t.Fatalf("Consume(c2): %v", err)
+	}
+	if second != nil {
+		t.Errorf("second consumer got %q while group cust-1 had an in-flight delivery; want nil",
+			second.Record.Value)
+	}
+	if got, want := string(first.Record.Value), "a"; got != want {
+		t.Errorf("first delivery: got %q, want %q", got, want)
+	}
+}
+
+// TestManager_Group_AckReleasesNextInGroup proves the group unblocks
+// on ack and delivers the next message in publish order.
+func TestManager_Group_AckReleasesNextInGroup(t *testing.T) {
+	// Arrange
+	ctx := context.Background()
+	m := queue.NewManager()
+	if err := m.CreateQueue("orders"); err != nil {
+		t.Fatalf("CreateQueue: %v", err)
+	}
+	for _, v := range []string{"a", "b", "c"} {
+		pubGroup(t, m, "orders", "cust-1", v)
+	}
+
+	// Act
+	var got []string
+	for range 3 {
+		d, err := m.Consume(ctx, "orders", "c1")
+		if err != nil || d == nil {
+			t.Fatalf("Consume: d=%v err=%v", d, err)
+		}
+		got = append(got, string(d.Record.Value))
+		if err := m.Ack(ctx, d.ID); err != nil {
+			t.Fatalf("Ack: %v", err)
+		}
+	}
+
+	// Assert
+	want := []string{"a", "b", "c"}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("index %d: got %q, want %q (full: %v)", i, got[i], want[i], got)
+		}
+	}
+}
+
+// TestManager_Group_DistinctGroupsRunInParallel proves affinity is
+// per-group, not a queue-wide lock: two consumers working different
+// groups both make progress at once. This keeps an ordered queue
+// throughput-scalable.
+func TestManager_Group_DistinctGroupsRunInParallel(t *testing.T) {
+	// Arrange
+	ctx := context.Background()
+	m := queue.NewManager()
+	if err := m.CreateQueue("orders"); err != nil {
+		t.Fatalf("CreateQueue: %v", err)
+	}
+	pubGroup(t, m, "orders", "cust-1", "one-a")
+	pubGroup(t, m, "orders", "cust-2", "two-a")
+
+	// Act
+	first, err := m.Consume(ctx, "orders", "c1")
+	if err != nil || first == nil {
+		t.Fatalf("Consume(c1): d=%v err=%v", first, err)
+	}
+	second, err := m.Consume(ctx, "orders", "c2")
+
+	// Assert
+	if err != nil {
+		t.Fatalf("Consume(c2): %v", err)
+	}
+	if second == nil {
+		t.Fatal("second consumer got nil; distinct groups must deliver in parallel")
+	}
+	if first.MessageGroup == second.MessageGroup {
+		t.Errorf("both deliveries came from group %q; want different groups", first.MessageGroup)
+	}
+}
+
+// TestManager_Group_NackPreservesHeadPosition proves a nacked message
+// returns to the HEAD of its own group, so a retry cannot be overtaken
+// by a later message in the same group.
+func TestManager_Group_NackPreservesHeadPosition(t *testing.T) {
+	// Arrange
+	ctx := context.Background()
+	m := queue.NewManager()
+	if err := m.CreateQueue("orders"); err != nil {
+		t.Fatalf("CreateQueue: %v", err)
+	}
+	pubGroup(t, m, "orders", "cust-1", "a")
+	pubGroup(t, m, "orders", "cust-1", "b")
+
+	// Act
+	d, err := m.Consume(ctx, "orders", "c1")
+	if err != nil || d == nil {
+		t.Fatalf("Consume: d=%v err=%v", d, err)
+	}
+	if err := m.Nack(ctx, d.ID); err != nil {
+		t.Fatalf("Nack: %v", err)
+	}
+	again, err := m.Consume(ctx, "orders", "c1")
+
+	// Assert
+	if err != nil || again == nil {
+		t.Fatalf("Consume (after nack): d=%v err=%v", again, err)
+	}
+	if got, want := string(again.Record.Value), "a"; got != want {
+		t.Errorf("after nack: got %q, want %q — a later message in the group overtook the retry", got, want)
+	}
+	if got, want := again.DeliveryCount, int32(2); got != want {
+		t.Errorf("DeliveryCount: got %d, want %d", got, want)
+	}
+}
+
+// TestManager_Group_VisibilityTimeoutReleasesGroup proves a consumer
+// that dies without acking does not block its group forever.
+func TestManager_Group_VisibilityTimeoutReleasesGroup(t *testing.T) {
+	// Arrange
+	ctx := context.Background()
+	clk := newFakeClock(time.Unix(1700000000, 0))
+	m := queue.NewManager(queue.WithClock(clk.Now))
+	if err := m.CreateQueue("orders", queue.WithVisibilityTimeout(30*time.Second)); err != nil {
+		t.Fatalf("CreateQueue: %v", err)
+	}
+	pubGroup(t, m, "orders", "cust-1", "a")
+	d, err := m.Consume(ctx, "orders", "c1")
+	if err != nil || d == nil {
+		t.Fatalf("Consume: d=%v err=%v", d, err)
+	}
+
+	// Act
+	clk.Advance(31 * time.Second)
+	if n := m.Sweep(); n != 1 {
+		t.Fatalf("Sweep reclaimed %d, want 1", n)
+	}
+
+	// Assert
+	again, err := m.Consume(ctx, "orders", "c2")
+	if err != nil {
+		t.Fatalf("Consume (after sweep): %v", err)
+	}
+	if again == nil {
+		t.Fatal("group still blocked after its delivery was reclaimed")
+	}
+	if got, want := string(again.Record.Value), "a"; got != want {
+		t.Errorf("got %q, want %q", got, want)
+	}
+}
+
+// TestManager_Group_UngroupedUnaffected proves messages with no group
+// keep the original unordered competing-consumer behavior.
+func TestManager_Group_UngroupedUnaffected(t *testing.T) {
+	// Arrange
+	ctx := context.Background()
+	m := queue.NewManager()
+	if err := m.CreateQueue("orders"); err != nil {
+		t.Fatalf("CreateQueue: %v", err)
+	}
+	for _, v := range []string{"a", "b"} {
+		if err := m.Publish(ctx, "orders", proto.Record{Value: []byte(v)}); err != nil {
+			t.Fatalf("Publish: %v", err)
+		}
+	}
+
+	// Act
+	first, err := m.Consume(ctx, "orders", "c1")
+	if err != nil || first == nil {
+		t.Fatalf("Consume(c1): d=%v err=%v", first, err)
+	}
+	second, err := m.Consume(ctx, "orders", "c2")
+
+	// Assert
+	if err != nil {
+		t.Fatalf("Consume(c2): %v", err)
+	}
+	if second == nil {
+		t.Fatal("ungrouped messages were serialized; want unrestricted parallel delivery")
+	}
+}
+
+// TestManager_Group_MixedGroupedAndUngrouped proves neither stream
+// starves the other when a queue carries both.
+func TestManager_Group_MixedGroupedAndUngrouped(t *testing.T) {
+	// Arrange
+	ctx := context.Background()
+	m := queue.NewManager()
+	if err := m.CreateQueue("orders"); err != nil {
+		t.Fatalf("CreateQueue: %v", err)
+	}
+	pubGroup(t, m, "orders", "cust-1", "grouped-1")
+	pubGroup(t, m, "orders", "cust-1", "grouped-2")
+	for _, v := range []string{"plain-1", "plain-2"} {
+		if err := m.Publish(ctx, "orders", proto.Record{Value: []byte(v)}); err != nil {
+			t.Fatalf("Publish: %v", err)
+		}
+	}
+
+	// Act
+	var got []string
+	for range 4 {
+		d, err := m.Consume(ctx, "orders", "c")
+		if err != nil {
+			t.Fatalf("Consume: %v", err)
+		}
+		if d == nil {
+			break
+		}
+		got = append(got, string(d.Record.Value))
+		if err := m.Ack(ctx, d.ID); err != nil {
+			t.Fatalf("Ack: %v", err)
+		}
+	}
+
+	// Assert
+	if len(got) != 4 {
+		t.Fatalf("got %d deliveries, want 4: %v", len(got), got)
+	}
+	gi1, gi2 := indexOf(got, "grouped-1"), indexOf(got, "grouped-2")
+	if gi1 < 0 || gi2 < 0 || gi1 > gi2 {
+		t.Errorf("grouped order violated: grouped-1 at %d, grouped-2 at %d (%v)", gi1, gi2, got)
+	}
+}
+
+// TestManager_Group_DeadLetterReleasesGroup proves a message routed to
+// the DLQ at its delivery cap does not leave its group wedged. Without
+// this, one poison message stalls its group permanently.
+func TestManager_Group_DeadLetterReleasesGroup(t *testing.T) {
+	// Arrange
+	ctx := context.Background()
+	m := queue.NewManager()
+	if err := m.CreateQueue("dlq"); err != nil {
+		t.Fatalf("CreateQueue(dlq): %v", err)
+	}
+	if err := m.CreateQueue("orders",
+		queue.WithMaxDeliveryCount(1), queue.WithDeadLetterQueue("dlq")); err != nil {
+		t.Fatalf("CreateQueue(orders): %v", err)
+	}
+	pubGroup(t, m, "orders", "cust-1", "poison")
+	pubGroup(t, m, "orders", "cust-1", "good")
+
+	// Act
+	d, err := m.Consume(ctx, "orders", "c1")
+	if err != nil || d == nil {
+		t.Fatalf("Consume: d=%v err=%v", d, err)
+	}
+	if err := m.Nack(ctx, d.ID); err != nil {
+		t.Fatalf("Nack: %v", err)
+	}
+
+	// Assert
+	next, err := m.Consume(ctx, "orders", "c1")
+	if err != nil {
+		t.Fatalf("Consume (after dead-letter): %v", err)
+	}
+	if next == nil {
+		t.Fatal("group stayed blocked after its message dead-lettered — one poison message wedges the group forever")
+	}
+	if got, want := string(next.Record.Value), "good"; got != want {
+		t.Errorf("got %q, want %q", got, want)
+	}
+}
+
+// TestManager_Group_SurfacedOnDelivery proves the group is reported
+// back so a consumer can log or shard on it.
+func TestManager_Group_SurfacedOnDelivery(t *testing.T) {
+	// Arrange
+	ctx := context.Background()
+	m := queue.NewManager()
+	if err := m.CreateQueue("orders"); err != nil {
+		t.Fatalf("CreateQueue: %v", err)
+	}
+	pubGroup(t, m, "orders", "cust-7", "a")
+
+	// Act
+	d, err := m.Consume(ctx, "orders", "c1")
+
+	// Assert
+	if err != nil || d == nil {
+		t.Fatalf("Consume: d=%v err=%v", d, err)
+	}
+	if got, want := d.MessageGroup, "cust-7"; got != want {
+		t.Errorf("MessageGroup: got %q, want %q", got, want)
+	}
+}
+
+// A wire client cannot call WithMessageGroup — it only has the record.
+// The reserved holocron.queue.group header is therefore the on-the-wire
+// form of the option, and the manager must honour it so all four SDKs
+// get group affinity without a new opcode.
+func TestManager_MessageGroupFromReservedHeader(t *testing.T) {
+	// Arrange
+	m := queue.NewManager()
+	defer func() { _ = m.Close() }()
+	if err := m.CreateQueue("q"); err != nil {
+		t.Fatalf("CreateQueue: %v", err)
+	}
+	grouped := func(v string) proto.Record {
+		return proto.Record{
+			Value:   []byte(v),
+			Headers: []proto.Header{{Key: proto.HeaderQueueGroup, Value: []byte("g1")}},
+		}
+	}
+
+	// Act
+	for _, v := range []string{"a", "b"} {
+		if err := m.Publish(context.Background(), "q", grouped(v)); err != nil {
+			t.Fatalf("Publish(%s): %v", v, err)
+		}
+	}
+	first, err := m.Consume(context.Background(), "q", "c1")
+	if err != nil || first == nil {
+		t.Fatalf("Consume(c1): d=%v err=%v", first, err)
+	}
+	second, err := m.Consume(context.Background(), "q", "c2")
+
+	// Assert
+	if err != nil {
+		t.Fatalf("Consume(c2): %v", err)
+	}
+	if first.MessageGroup != "g1" {
+		t.Errorf("MessageGroup = %q, want %q (header not resolved to a group)", first.MessageGroup, "g1")
+	}
+	if second != nil {
+		t.Errorf("second consumer got %q; the header-tagged group must stay blocked while a message is in flight", second.Record.Value)
+	}
+}
+
+// An explicit WithMessageGroup must win over the header, so an
+// in-process caller is never overridden by a header a producer stamped.
+func TestManager_MessageGroupOptionOverridesHeader(t *testing.T) {
+	// Arrange
+	m := queue.NewManager()
+	defer func() { _ = m.Close() }()
+	if err := m.CreateQueue("q"); err != nil {
+		t.Fatalf("CreateQueue: %v", err)
+	}
+	r := proto.Record{
+		Value:   []byte("a"),
+		Headers: []proto.Header{{Key: proto.HeaderQueueGroup, Value: []byte("from-header")}},
+	}
+
+	// Act
+	if err := m.Publish(context.Background(), "q", r, queue.WithMessageGroup("from-option")); err != nil {
+		t.Fatalf("Publish: %v", err)
+	}
+	d, err := m.Consume(context.Background(), "q", "c1")
+
+	// Assert
+	if err != nil || d == nil {
+		t.Fatalf("Consume: d=%v err=%v", d, err)
+	}
+	if d.MessageGroup != "from-option" {
+		t.Errorf("MessageGroup = %q, want %q (option must win over header)", d.MessageGroup, "from-option")
+	}
+}
+
+// Duplicate reserved headers resolve last-wins, matching how the
+// broker resolves holocron.producer.* in producerIdempKey. Without a
+// defined rule a duplicated header would pick a group at random.
+func TestManager_MessageGroupDuplicateHeaderLastWins(t *testing.T) {
+	// Arrange
+	m := queue.NewManager()
+	defer func() { _ = m.Close() }()
+	if err := m.CreateQueue("q"); err != nil {
+		t.Fatalf("CreateQueue: %v", err)
+	}
+	r := proto.Record{
+		Value: []byte("a"),
+		Headers: []proto.Header{
+			{Key: proto.HeaderQueueGroup, Value: []byte("first")},
+			{Key: proto.HeaderQueueGroup, Value: []byte("last")},
+		},
+	}
+
+	// Act
+	if err := m.Publish(context.Background(), "q", r); err != nil {
+		t.Fatalf("Publish: %v", err)
+	}
+	d, err := m.Consume(context.Background(), "q", "c1")
+
+	// Assert
+	if err != nil || d == nil {
+		t.Fatalf("Consume: d=%v err=%v", d, err)
+	}
+	if d.MessageGroup != "last" {
+		t.Errorf("MessageGroup = %q, want %q (duplicate headers must resolve last-wins)", d.MessageGroup, "last")
+	}
+}

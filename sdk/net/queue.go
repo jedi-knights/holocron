@@ -29,7 +29,7 @@ func (t *Transport) QueuePublish(ctx context.Context, queue string, r proto.Reco
 	o := sdk.ResolvePublishOptions(opts...)
 	_, err := t.do(ctx, proto.OpQueuePublish, proto.QueuePublishRequest{
 		Queue:   queue,
-		Record:  r,
+		Record:  sdk.StampPublishOptions(r, o),
 		DelayMs: o.Delay.Milliseconds(),
 	}.Encode())
 	return err
@@ -60,6 +60,7 @@ func (t *Transport) QueueConsume(ctx context.Context, queue, consumer string) (*
 		Record:        resp.Record,
 		DeliveryCount: resp.DeliveryCount,
 		DeadlineAt:    deadline,
+		MessageGroup:  resp.MessageGroup,
 	}, nil
 }
 

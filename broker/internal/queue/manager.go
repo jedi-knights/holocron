@@ -111,6 +111,7 @@ type PublishOption func(*publishConfig)
 // publishConfig is the mutable form of one Publish call's settings.
 type publishConfig struct {
 	delay time.Duration
+	group string
 }
 
 // WithDelay withholds the record from Consume until d has elapsed —
@@ -125,6 +126,30 @@ type publishConfig struct {
 // head-of-line block records published after it.
 func WithDelay(d time.Duration) PublishOption {
 	return func(c *publishConfig) { c.delay = d }
+}
+
+// WithMessageGroup tags the record with a message group, enabling
+// per-group delivery affinity: while any message of this group is in
+// flight, Consume withholds the group's remaining messages from every
+// consumer. Combined with FIFO-within-group, that yields strict
+// ordering per group even under competing consumers — the SQS FIFO
+// MessageGroupId guarantee. Note that this matches SQS's semantics,
+// not its throughput engineering: one group's rate is bounded by
+// round-trip ack latency, since only one of its messages is in flight
+// at a time. Scale ordered delivery by adding groups.
+//
+// Groups are independent of each other: distinct groups deliver in
+// parallel, so ordering costs throughput only within a group. Records
+// published without a group keep the original unordered
+// competing-consumer behavior and pay nothing.
+//
+// Choosing between this and the log tier: if you need ordering and
+// nothing else, a log topic with a keyed partitioner is the better
+// tool (cheaper, replayable, higher throughput). Reach for a message
+// group when you need ordering AND the queue tier's visibility
+// timeout, delivery counts, and dead-letter routing in one primitive.
+func WithMessageGroup(id string) PublishOption {
+	return func(c *publishConfig) { c.group = id }
 }
 
 // QueueOption configures a queue at CreateQueue time. Options are
@@ -199,6 +224,17 @@ type queueState struct {
 	// publish order. Monotonic per queue.
 	delaySeq uint64
 
+	// groups holds the per-message-group backlogs that implement
+	// delivery affinity. Nil-safe: a queue that never sees a
+	// grouped publish never allocates it, so the ungrouped fast
+	// path pays nothing. groupOrder is the first-arrival order
+	// Consume walks for fairness between groups.
+	groups     map[string]*groupState
+	groupOrder []string
+	// preferGrouped alternates Consume between the grouped and
+	// ungrouped backlogs so neither starves the other.
+	preferGrouped bool
+
 	// credit implements AMQP-style link-credit flow control
 	// (M3 slice 4). Nil (not-present) means the (queue, consumer)
 	// has no cap — the pre-slice-4 behavior preserved for back-compat.
@@ -218,6 +254,11 @@ type queueState struct {
 type pendingRec struct {
 	record     proto.Record
 	deliveries int32
+	// group is the message group this record belongs to, or "" for
+	// an ungrouped record. Carried on the pending entry so a
+	// requeue after nack can find its way back to the right group
+	// backlog.
+	group string
 }
 
 // NewManager constructs an empty in-memory Manager. Zero or more
@@ -333,6 +374,13 @@ func (m *Manager) Publish(ctx context.Context, name string, r proto.Record, opts
 	if cfg.delay < 0 || cfg.delay > MaxDelay {
 		return fmt.Errorf("%w: got %s (max %s)", ErrInvalidDelay, cfg.delay, MaxDelay)
 	}
+	// A wire client has only the record, so the reserved
+	// holocron.queue.group header is the on-the-wire form of
+	// WithMessageGroup. An explicit option wins, so an in-process
+	// caller is never overridden by a header a producer stamped.
+	if cfg.group == "" {
+		cfg.group = groupFromHeaders(r.Headers)
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	q, ok := m.queues[name]
@@ -351,19 +399,41 @@ func (m *Manager) Publish(ctx context.Context, name string, r proto.Record, opts
 		Timestamp: r.Timestamp,
 		VisibleAt: visibleAt,
 		Headers:   headersToWAL(r.Headers),
+		Group:     cfg.group,
 	}); err != nil {
 		return fmt.Errorf("queue: wal publish for %q: %w", name, err)
 	}
 	if err := q.wal.Sync(); err != nil {
 		return fmt.Errorf("queue: wal sync for %q: %w", name, err)
 	}
+	rec := pendingRec{record: r, group: cfg.group}
 	if visibleAt.IsZero() {
-		q.pending = append(q.pending, pendingRec{record: r})
+		q.enqueueLocked(rec)
 		return nil
 	}
 	q.delaySeq++
-	heap.Push(&q.delayed, delayedRec{record: r, visibleAt: visibleAt, seq: q.delaySeq})
+	heap.Push(&q.delayed, delayedRec{
+		record:    r,
+		group:     cfg.group,
+		visibleAt: visibleAt,
+		seq:       q.delaySeq,
+	})
 	return nil
+}
+
+// enqueueLocked routes a ready record to its group backlog, or to the
+// ungrouped FIFO when it carries no group. The single entry point for
+// "this record is now deliverable" so the grouped and ungrouped paths
+// cannot drift. Caller holds the Manager's mutex.
+func (q *queueState) enqueueLocked(r pendingRec) {
+	if r.group == "" {
+		q.pending = append(q.pending, r)
+		return
+	}
+	if q.groups == nil {
+		q.groups = make(map[string]*groupState)
+	}
+	q.appendGroupLocked(r.group, r)
 }
 
 // SetCredit configures AMQP-style link credit for one (queue,
@@ -428,11 +498,15 @@ func (m *Manager) Consume(ctx context.Context, name, consumer string) (*Delivery
 	// not depend on the sweep cadence: a consumer polling the instant
 	// a delay expires sees the record immediately.
 	promoteDueLocked(q, m.now())
-	if len(q.pending) == 0 {
+
+	// Pick a source. Alternating between the grouped and ungrouped
+	// backlogs keeps either from starving the other on a queue that
+	// carries both: a saturated set of groups would otherwise hold
+	// off plain records indefinitely, and vice versa.
+	head, group, ok := q.takeNextLocked()
+	if !ok {
 		return nil, nil
 	}
-	head := q.pending[0]
-	q.pending = q.pending[1:]
 	m.nextID++
 	id := DeliveryID(m.nextID)
 	d := &Delivery{
@@ -441,6 +515,7 @@ func (m *Manager) Consume(ctx context.Context, name, consumer string) (*Delivery
 		Consumer:      consumer,
 		Record:        head.record,
 		DeliveryCount: head.deliveries + 1,
+		MessageGroup:  group,
 	}
 	if q.visibilityTimeout > 0 {
 		d.DeadlineAt = m.now().Add(q.visibilityTimeout)
@@ -452,15 +527,17 @@ func (m *Manager) Consume(ctx context.Context, name, consumer string) (*Delivery
 		Consumer:      consumer,
 		DeadlineAt:    d.DeadlineAt,
 		DeliveryCount: d.DeliveryCount,
+		Group:         group,
 	}); err != nil {
-		// Roll back the pending pop so the record is not lost on
-		// an I/O failure.
-		q.pending = append([]pendingRec{head}, q.pending...)
+		// Roll back the pop so the record is not lost on an I/O
+		// failure — back to the HEAD of whichever backlog it came
+		// from, so a grouped record keeps its ordering position.
+		q.restoreHeadLocked(head)
 		m.nextID--
 		return nil, fmt.Errorf("queue: wal delivered for %q: %w", name, err)
 	}
 	if err := q.wal.Sync(); err != nil {
-		q.pending = append([]pendingRec{head}, q.pending...)
+		q.restoreHeadLocked(head)
 		m.nextID--
 		return nil, fmt.Errorf("queue: wal sync for %q: %w", name, err)
 	}
@@ -468,7 +545,70 @@ func (m *Manager) Consume(ctx context.Context, name, consumer string) (*Delivery
 	if q.inflightByConsumer != nil {
 		q.inflightByConsumer[consumer]++
 	}
+	if group != "" {
+		if g, ok := q.groups[group]; ok {
+			g.inflight++
+		}
+	}
 	return d, nil
+}
+
+// takeNextLocked pops the next deliverable record, returning it with
+// its group ("" when ungrouped). ok is false when nothing is
+// deliverable — either both backlogs are empty, or every group with
+// pending work has an in-flight delivery.
+//
+// Caller holds the Manager's mutex.
+func (q *queueState) takeNextLocked() (rec pendingRec, group string, ok bool) {
+	// preferGrouped alternates so neither backlog starves the other.
+	if q.preferGrouped {
+		if rec, group, ok = q.takeGroupedLocked(); ok {
+			q.preferGrouped = false
+			return rec, group, true
+		}
+		return q.takeUngroupedLocked()
+	}
+	if rec, group, ok = q.takeUngroupedLocked(); ok {
+		q.preferGrouped = true
+		return rec, group, true
+	}
+	return q.takeGroupedLocked()
+}
+
+// takeGroupedLocked pops the head of the first deliverable group.
+func (q *queueState) takeGroupedLocked() (pendingRec, string, bool) {
+	name := q.nextGroupLocked()
+	if name == "" {
+		return pendingRec{}, "", false
+	}
+	g := q.groups[name]
+	rec := g.pending[0]
+	g.pending = g.pending[1:]
+	return rec, name, true
+}
+
+// takeUngroupedLocked pops the head of the plain FIFO.
+func (q *queueState) takeUngroupedLocked() (pendingRec, string, bool) {
+	if len(q.pending) == 0 {
+		return pendingRec{}, "", false
+	}
+	rec := q.pending[0]
+	q.pending = q.pending[1:]
+	return rec, "", true
+}
+
+// restoreHeadLocked returns a popped record to the HEAD of its
+// originating backlog, used by Consume's I/O-failure rollback and by
+// every requeue path. Caller holds the Manager's mutex.
+func (q *queueState) restoreHeadLocked(r pendingRec) {
+	if r.group == "" {
+		q.pending = append([]pendingRec{r}, q.pending...)
+		return
+	}
+	if q.groups == nil {
+		q.groups = make(map[string]*groupState)
+	}
+	q.requeueGroupHeadLocked(r.group, r)
 }
 
 // Ack removes the delivery from the inflight set, completing the
@@ -491,6 +631,7 @@ func (m *Manager) Ack(ctx context.Context, id DeliveryID) error {
 			}
 			delete(q.inflight, id)
 			releaseCreditLocked(q, d.Consumer)
+			q.releaseGroupLocked(d.MessageGroup)
 			return nil
 		}
 	}
@@ -540,6 +681,10 @@ func (m *Manager) Nack(ctx context.Context, id DeliveryID) error {
 			}
 			delete(q.inflight, id)
 			releaseCreditLocked(q, d.Consumer)
+			// Release the group BEFORE routing away: a message that
+			// dead-letters must not leave its group wedged, or one
+			// poison record stalls the group permanently.
+			q.releaseGroupLocked(d.MessageGroup)
 			m.routeToDeadLetterLocked(q, d.Record)
 			return nil
 		}
@@ -551,7 +696,15 @@ func (m *Manager) Nack(ctx context.Context, id DeliveryID) error {
 		}
 		delete(q.inflight, id)
 		releaseCreditLocked(q, d.Consumer)
-		q.pending = append([]pendingRec{{record: d.Record, deliveries: d.DeliveryCount}}, q.pending...)
+		// Requeue first, then release: restoring the record keeps the
+		// group's backlog non-empty, so releaseGroupLocked does not
+		// retire the group and lose its place in the fairness order.
+		q.restoreHeadLocked(pendingRec{
+			record:     d.Record,
+			deliveries: d.DeliveryCount,
+			group:      d.MessageGroup,
+		})
+		q.releaseGroupLocked(d.MessageGroup)
 		return nil
 	}
 	return fmt.Errorf("%w: id=%d", ErrDeliveryNotFound, id)
@@ -609,13 +762,19 @@ func (m *Manager) Sweep() int {
 				_ = q.wal.Sync()
 				delete(q.inflight, id)
 				releaseCreditLocked(q, d.Consumer)
+				q.releaseGroupLocked(d.MessageGroup)
 				m.routeToDeadLetterLocked(q, d.Record)
 			} else {
 				_ = q.wal.Append(walRecord{Op: walOpNacked, Queue: q.name, DeliveryID: id})
 				_ = q.wal.Sync()
 				delete(q.inflight, id)
 				releaseCreditLocked(q, d.Consumer)
-				q.pending = append([]pendingRec{{record: d.Record, deliveries: d.DeliveryCount}}, q.pending...)
+				q.restoreHeadLocked(pendingRec{
+					record:     d.Record,
+					deliveries: d.DeliveryCount,
+					group:      d.MessageGroup,
+				})
+				q.releaseGroupLocked(d.MessageGroup)
 			}
 			reclaimed++
 		}
@@ -734,17 +893,42 @@ func (m *Manager) applyReplayLocked(q *queueState, rec walRecord) error {
 			heap.Push(&q.delayed, delayedRec{
 				record:     rec.recordToProto(),
 				deliveries: rec.DeliveryCount,
+				group:      rec.Group,
 				visibleAt:  va,
 				seq:        q.delaySeq,
 			})
 			return nil
 		}
-		q.pending = append(q.pending, pendingRec{
+		q.enqueueLocked(pendingRec{
 			record:     rec.recordToProto(),
 			deliveries: rec.DeliveryCount,
+			group:      rec.Group,
 		})
 		return nil
 	case walOpDelivered:
+		// A GROUPED delivery recovers as pending at its group's head
+		// rather than as inflight, because no consumer can still hold
+		// it after a restart and leaving it inflight would wedge the
+		// whole group. That is semantically the same thing a
+		// visibility-timeout reclaim does, applied eagerly — waiting
+		// for a sweep would stall the group, and a group on a queue
+		// with no visibility timeout configured would stall forever.
+		//
+		// Ungrouped deliveries deliberately keep the original
+		// recover-as-inflight behavior (pinned by
+		// TestManager_Durable_InflightSurvivesCloseAsPending): there a
+		// stuck delivery delays one message, not an ordered stream.
+		if rec.Group != "" {
+			g, ok := q.groups[rec.Group]
+			if !ok || len(g.pending) == 0 {
+				return nil
+			}
+			g.pending[0].deliveries = rec.DeliveryCount
+			if rec.DeliveryID > DeliveryID(m.nextID) {
+				m.nextID = uint64(rec.DeliveryID)
+			}
+			return nil
+		}
 		// Delivered consumes from the head of pending — but
 		// during replay we may see a delivered record whose
 		// originating Published is already applied. Move the
@@ -778,7 +962,12 @@ func (m *Manager) applyReplayLocked(q *queueState, rec walRecord) error {
 			return nil
 		}
 		delete(q.inflight, rec.DeliveryID)
-		q.pending = append([]pendingRec{{record: d.Record, deliveries: d.DeliveryCount}}, q.pending...)
+		q.restoreHeadLocked(pendingRec{
+			record:     d.Record,
+			deliveries: d.DeliveryCount,
+			group:      d.MessageGroup,
+		})
+		q.releaseGroupLocked(d.MessageGroup)
 		return nil
 	case walOpDeadLettered:
 		// Replay of a dead-letter transition drops the delivery
