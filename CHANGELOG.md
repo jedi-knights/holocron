@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.149.0 (2026-12-17)
+
+### Features
+
+- **queue:** per-message delivery delay (7ffe021)
+
 ## 0.148.0 (2026-12-11)
 
 ### Features
