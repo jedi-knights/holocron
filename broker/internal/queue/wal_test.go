@@ -433,3 +433,194 @@ func TestManager_Durable_ElapsedDelayRecoversAsPending(t *testing.T) {
 		t.Errorf("Record.Value: got %q, want %q", got, want)
 	}
 }
+
+// A durable queue must not silently strip a record's headers. Headers
+// carry tracing context, schema IDs, and content type — losing them on
+// recovery turns a restart into silent data loss that no error
+// surfaces, and that the publisher cannot detect.
+//
+// This one deliberately does NOT Close the manager: Close always
+// writes a snapshot, so a close+recover round-trip never replays the
+// raw append log. Abandoning the manager (Publish has already
+// Sync'd) is what a crash looks like, and is the only way to cover
+// the walOpPublished append path.
+func TestManager_Durable_RecordHeadersSurviveCrash(t *testing.T) {
+	// Arrange
+	ctx := context.Background()
+	dir := t.TempDir()
+	m := queue.NewManager(queue.WithStorageDir(dir))
+	if err := m.CreateQueue("q"); err != nil {
+		t.Fatalf("CreateQueue: %v", err)
+	}
+	want := []proto.Header{
+		{Key: "x-trace-id", Value: []byte("abc123")},
+		{Key: "content-type", Value: []byte("application/json")},
+	}
+	if err := m.Publish(ctx, "q", proto.Record{Value: []byte("body"), Headers: want}); err != nil {
+		t.Fatalf("Publish: %v", err)
+	}
+	// No Close — simulate a crash with the append log on disk.
+
+	// Act
+	m2 := queue.NewManager(queue.WithStorageDir(dir))
+	defer func() { _ = m2.Close() }()
+	if _, err := m2.Recover(); err != nil {
+		t.Fatalf("Recover: %v", err)
+	}
+	d, err := m2.Consume(ctx, "q", "c1")
+
+	// Assert
+	if err != nil || d == nil {
+		t.Fatalf("Consume after crash recovery: d=%v err=%v", d, err)
+	}
+	assertHeaders(t, d.Record.Headers, want)
+}
+
+// assertHeaders compares recovered headers against the published ones,
+// in order.
+func assertHeaders(t *testing.T, got []proto.Header, want []proto.Header) {
+	t.Helper()
+	if len(got) != len(want) {
+		t.Fatalf("Headers: got %v, want %v", got, want)
+	}
+	for i, h := range want {
+		if got[i].Key != h.Key {
+			t.Errorf("Headers[%d].Key: got %q, want %q", i, got[i].Key, h.Key)
+		}
+		if string(got[i].Value) != string(h.Value) {
+			t.Errorf("Headers[%d].Value: got %q, want %q", i, got[i].Value, h.Value)
+		}
+	}
+}
+
+// A record that is IN FLIGHT when the snapshot runs takes a different
+// write path: snapshotWAL rewrites it as published-then-delivered
+// rather than walking q.pending. Without this case, dropping headers
+// from that branch alone ships green.
+func TestManager_Durable_RecordHeadersSurviveInflightSnapshot(t *testing.T) {
+	// Arrange — a short visibility timeout so the recovered
+	// delivery can be reclaimed into pending and inspected.
+	ctx := context.Background()
+	dir := t.TempDir()
+	m := queue.NewManager(queue.WithStorageDir(dir))
+	if err := m.CreateQueue("q", queue.WithVisibilityTimeout(time.Millisecond)); err != nil {
+		t.Fatalf("CreateQueue: %v", err)
+	}
+	want := []proto.Header{{Key: "x-trace-id", Value: []byte("abc123")}}
+	if err := m.Publish(ctx, "q", proto.Record{Value: []byte("body"), Headers: want}); err != nil {
+		t.Fatalf("Publish: %v", err)
+	}
+	if _, err := m.Consume(ctx, "q", "c1"); err != nil {
+		t.Fatalf("Consume (to put the record in flight): %v", err)
+	}
+	if err := m.Close(); err != nil { // snapshots the inflight record
+		t.Fatalf("Close: %v", err)
+	}
+
+	// Act
+	m2 := queue.NewManager(queue.WithStorageDir(dir))
+	defer func() { _ = m2.Close() }()
+	if _, err := m2.Recover(); err != nil {
+		t.Fatalf("Recover: %v", err)
+	}
+	time.Sleep(5 * time.Millisecond) // let the visibility timeout lapse
+	if n := m2.Sweep(); n == 0 {
+		t.Fatal("Sweep reclaimed nothing; the recovered delivery was not inflight")
+	}
+	d, err := m2.Consume(ctx, "q", "c2")
+
+	// Assert
+	if err != nil || d == nil {
+		t.Fatalf("Consume after inflight snapshot round-trip: d=%v err=%v", d, err)
+	}
+	assertHeaders(t, d.Record.Headers, want)
+}
+
+// The snapshot path rewrites live state into a fresh WAL, so it is a
+// second, independent place headers can be dropped. Recover() compacts,
+// so a second close+recover round-trips the record through snapshotWAL
+// rather than through the append log that the test above covers.
+func TestManager_Durable_RecordHeadersSurviveSnapshot(t *testing.T) {
+	// Arrange
+	ctx := context.Background()
+	dir := t.TempDir()
+	m := queue.NewManager(queue.WithStorageDir(dir))
+	if err := m.CreateQueue("q"); err != nil {
+		t.Fatalf("CreateQueue: %v", err)
+	}
+	want := []proto.Header{{Key: "x-trace-id", Value: []byte("abc123")}}
+	if err := m.Publish(ctx, "q", proto.Record{Value: []byte("body"), Headers: want}); err != nil {
+		t.Fatalf("Publish: %v", err)
+	}
+	if err := m.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	// Act — first recovery compacts the log via snapshotWAL; the
+	// second reads back what that snapshot wrote.
+	m2 := queue.NewManager(queue.WithStorageDir(dir))
+	if _, err := m2.Recover(); err != nil {
+		t.Fatalf("Recover 1: %v", err)
+	}
+	if err := m2.Close(); err != nil {
+		t.Fatalf("Close 2: %v", err)
+	}
+	m3 := queue.NewManager(queue.WithStorageDir(dir))
+	defer func() { _ = m3.Close() }()
+	if _, err := m3.Recover(); err != nil {
+		t.Fatalf("Recover 2: %v", err)
+	}
+	d, err := m3.Consume(ctx, "q", "c1")
+
+	// Assert
+	if err != nil || d == nil {
+		t.Fatalf("Consume after snapshot round-trip: d=%v err=%v", d, err)
+	}
+	if len(d.Record.Headers) != 1 {
+		t.Fatalf("Headers after snapshot: got %v, want %v", d.Record.Headers, want)
+	}
+	if d.Record.Headers[0].Key != "x-trace-id" || string(d.Record.Headers[0].Value) != "abc123" {
+		t.Errorf("Headers after snapshot: got %v, want %v", d.Record.Headers, want)
+	}
+}
+
+// A DELAYED record is snapshotted from the delay heap, not from
+// q.pending, so it is a fifth header write site — one that arrived
+// with per-message delay (#272) after the header fix was written. A
+// record can be both delayed and header-bearing, and that combination
+// is the only thing that covers this branch.
+func TestManager_Durable_RecordHeadersSurviveDelayedSnapshot(t *testing.T) {
+	// Arrange
+	ctx := context.Background()
+	dir := t.TempDir()
+	clk := newFakeClock(time.Unix(1700000000, 0))
+	m := queue.NewManager(queue.WithStorageDir(dir), queue.WithClock(clk.Now))
+	if err := m.CreateQueue("q"); err != nil {
+		t.Fatalf("CreateQueue: %v", err)
+	}
+	want := []proto.Header{{Key: "x-trace-id", Value: []byte("abc123")}}
+	err := m.Publish(ctx, "q", proto.Record{Value: []byte("body"), Headers: want},
+		queue.WithDelay(time.Hour))
+	if err != nil {
+		t.Fatalf("Publish: %v", err)
+	}
+	if err := m.Close(); err != nil { // snapshots the delay heap
+		t.Fatalf("Close: %v", err)
+	}
+
+	// Act — recover, then let the window lapse so the heap promotes
+	// the record and Consume can return it.
+	m2 := queue.NewManager(queue.WithStorageDir(dir), queue.WithClock(clk.Now))
+	defer func() { _ = m2.Close() }()
+	if _, err := m2.Recover(); err != nil {
+		t.Fatalf("Recover: %v", err)
+	}
+	clk.Advance(2 * time.Hour)
+	d, err := m2.Consume(ctx, "q", "c1")
+
+	// Assert
+	if err != nil || d == nil {
+		t.Fatalf("Consume after delayed snapshot round-trip: d=%v err=%v", d, err)
+	}
+	assertHeaders(t, d.Record.Headers, want)
+}

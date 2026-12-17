@@ -350,6 +350,7 @@ func (m *Manager) Publish(ctx context.Context, name string, r proto.Record, opts
 		Value:     r.Value,
 		Timestamp: r.Timestamp,
 		VisibleAt: visibleAt,
+		Headers:   headersToWAL(r.Headers),
 	}); err != nil {
 		return fmt.Errorf("queue: wal publish for %q: %w", name, err)
 	}
