@@ -117,6 +117,7 @@ func classifyQueueError(err error) proto.Status {
 		return proto.StatusInvalidRequest
 	case errors.Is(err, brokerqueue.ErrInvalidQueueName),
 		errors.Is(err, brokerqueue.ErrInvalidMaxDeliveryCount),
+		errors.Is(err, brokerqueue.ErrInvalidDelay),
 		errors.Is(err, brokerqueue.ErrDeadLetterQueueNotFound):
 		return proto.StatusInvalidRequest
 	default:
@@ -153,7 +154,11 @@ func (s *Server) handleQueuePublish(reqID uint32, body []byte, w io.Writer) erro
 	if err != nil {
 		return proto.WriteErrorResponse(w, proto.OpQueuePublish, reqID, proto.StatusInvalidRequest, err.Error())
 	}
-	if err := s.queues.Publish(context.Background(), req.Queue, req.Record); err != nil {
+	var opts []brokerqueue.PublishOption
+	if req.DelayMs != 0 {
+		opts = append(opts, brokerqueue.WithDelay(time.Duration(req.DelayMs)*time.Millisecond))
+	}
+	if err := s.queues.Publish(context.Background(), req.Queue, req.Record, opts...); err != nil {
 		return proto.WriteErrorResponse(w, proto.OpQueuePublish, reqID, classifyQueueError(err), err.Error())
 	}
 	return proto.WriteResponse(w, proto.OpQueuePublish, reqID, proto.StatusOK, proto.QueuePublishResponse{}.Encode())

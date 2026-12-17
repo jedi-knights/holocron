@@ -203,6 +203,20 @@ Here, we specify only the **contract rules**, not the layout:
 5. **Integers** are big-endian, fixed-width.
 6. **Records** carry `Headers`: a `u32` count followed by `(key_str,
    value_bytes)` pairs. Headers are opaque to the broker.
+7. **Elided optional trailers are not positional.** Some optional
+   trailing fields are omitted from the encoding entirely when they
+   hold their zero value, so the common case stays byte-identical to
+   a frame from a client that predates the field. The known cases are
+   `HandshakeRequest.ClientID` (omitted when empty) and
+   `QueuePublishRequest.DelayMs` (omitted when zero).
+
+   The consequence: **a request that already carries an elided
+   trailer cannot be extended with a second bare trailer.** A frame
+   carrying `(DelayMs=0, Future=5)` would be byte-identical to one
+   carrying `(DelayMs=5)`. Any further extension of such a request
+   must be length-prefixed or tagged so the fields stay
+   distinguishable. Decoders MUST treat a trailer shorter than the
+   field's width as absent rather than as a malformed frame.
 
 ## Reserved header keys
 
@@ -224,7 +238,9 @@ Any other key is user-defined and round-trips untouched.
 The following may change in a v1-compatible way:
 
 - **Add a new field at the end of a request/response.** v1 decoders
-  ignore it; new clients/brokers see it.
+  ignore it; new clients/brokers see it. See contract rule 7 above
+  before appending to a request that already carries an elided
+  optional trailer.
 - **Add a new opcode** from the reserved range (`0x1A` upward).
 - **Add a new status code** from the reserved range (`0xA0`
   upward).

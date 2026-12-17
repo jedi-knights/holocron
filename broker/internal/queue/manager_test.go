@@ -1033,3 +1033,218 @@ func TestManager_Consume_DefaultUnlimitedCredit(t *testing.T) {
 		t.Errorf("Consume without SetCredit: got %d messages, want 50 (unbounded default)", got)
 	}
 }
+
+// --- Per-message delivery delay (SQS DelaySeconds parity) ---
+
+// TestManager_PublishWithDelay_NotVisibleBeforeDeadline proves a
+// delayed message is withheld from Consume until its delay elapses.
+// This is the core SQS DelaySeconds behavior.
+func TestManager_PublishWithDelay_NotVisibleBeforeDeadline(t *testing.T) {
+	// Arrange
+	ctx := context.Background()
+	clk := newFakeClock(time.Unix(1700000000, 0))
+	m := queue.NewManager(queue.WithClock(clk.Now))
+	if err := m.CreateQueue("orders"); err != nil {
+		t.Fatalf("CreateQueue: %v", err)
+	}
+
+	// Act
+	if err := m.Publish(ctx, "orders", proto.Record{Value: []byte("later")}, queue.WithDelay(30*time.Second)); err != nil {
+		t.Fatalf("Publish: %v", err)
+	}
+	clk.Advance(29 * time.Second)
+	d, err := m.Consume(ctx, "orders", "c1")
+
+	// Assert
+	if err != nil {
+		t.Fatalf("Consume: %v", err)
+	}
+	if d != nil {
+		t.Errorf("Consume before delay elapsed: got delivery %+v, want nil", d)
+	}
+}
+
+// TestManager_PublishWithDelay_VisibleAfterDelay proves the message
+// becomes consumable once the clock passes its visibility instant,
+// with a first-attempt DeliveryCount of 1 (the delay is not a
+// delivery attempt).
+func TestManager_PublishWithDelay_VisibleAfterDelay(t *testing.T) {
+	// Arrange
+	ctx := context.Background()
+	clk := newFakeClock(time.Unix(1700000000, 0))
+	m := queue.NewManager(queue.WithClock(clk.Now))
+	if err := m.CreateQueue("orders"); err != nil {
+		t.Fatalf("CreateQueue: %v", err)
+	}
+	if err := m.Publish(ctx, "orders", proto.Record{Value: []byte("later")}, queue.WithDelay(30*time.Second)); err != nil {
+		t.Fatalf("Publish: %v", err)
+	}
+
+	// Act
+	clk.Advance(30 * time.Second)
+	d, err := m.Consume(ctx, "orders", "c1")
+
+	// Assert
+	if err != nil {
+		t.Fatalf("Consume: %v", err)
+	}
+	if d == nil {
+		t.Fatal("Consume after delay elapsed: got nil, want delivery")
+	}
+	if got, want := string(d.Record.Value), "later"; got != want {
+		t.Errorf("Record.Value: got %q, want %q", got, want)
+	}
+	if got, want := d.DeliveryCount, int32(1); got != want {
+		t.Errorf("DeliveryCount: got %d, want %d", got, want)
+	}
+}
+
+// TestManager_PublishWithDelay_DoesNotBlockUndelayedMessages is the
+// head-of-line guard: a delayed message published FIRST must not
+// stall an immediate message published after it. Regression anchor —
+// keeping delayed records out of the pending FIFO is the whole point
+// of the separate heap.
+func TestManager_PublishWithDelay_DoesNotBlockUndelayedMessages(t *testing.T) {
+	// Arrange
+	ctx := context.Background()
+	clk := newFakeClock(time.Unix(1700000000, 0))
+	m := queue.NewManager(queue.WithClock(clk.Now))
+	if err := m.CreateQueue("orders"); err != nil {
+		t.Fatalf("CreateQueue: %v", err)
+	}
+
+	// Act
+	if err := m.Publish(ctx, "orders", proto.Record{Value: []byte("delayed")}, queue.WithDelay(time.Hour)); err != nil {
+		t.Fatalf("Publish (delayed): %v", err)
+	}
+	if err := m.Publish(ctx, "orders", proto.Record{Value: []byte("immediate")}); err != nil {
+		t.Fatalf("Publish (immediate): %v", err)
+	}
+	d, err := m.Consume(ctx, "orders", "c1")
+
+	// Assert
+	if err != nil {
+		t.Fatalf("Consume: %v", err)
+	}
+	if d == nil {
+		t.Fatal("Consume: got nil, want the immediate message")
+	}
+	if got, want := string(d.Record.Value), "immediate"; got != want {
+		t.Errorf("Record.Value: got %q, want %q — delayed message head-of-line blocked the queue", got, want)
+	}
+}
+
+// TestManager_PublishWithDelay_EarliestDeadlineFirst proves delayed
+// messages are promoted in visibility order, not publish order: a
+// short delay published second becomes available before a long delay
+// published first.
+func TestManager_PublishWithDelay_EarliestDeadlineFirst(t *testing.T) {
+	// Arrange
+	ctx := context.Background()
+	clk := newFakeClock(time.Unix(1700000000, 0))
+	m := queue.NewManager(queue.WithClock(clk.Now))
+	if err := m.CreateQueue("orders"); err != nil {
+		t.Fatalf("CreateQueue: %v", err)
+	}
+	if err := m.Publish(ctx, "orders", proto.Record{Value: []byte("long")}, queue.WithDelay(10*time.Minute)); err != nil {
+		t.Fatalf("Publish (long): %v", err)
+	}
+	if err := m.Publish(ctx, "orders", proto.Record{Value: []byte("short")}, queue.WithDelay(time.Minute)); err != nil {
+		t.Fatalf("Publish (short): %v", err)
+	}
+
+	// Act
+	clk.Advance(2 * time.Minute)
+	first, err := m.Consume(ctx, "orders", "c1")
+	if err != nil {
+		t.Fatalf("Consume (first): %v", err)
+	}
+	clk.Advance(10 * time.Minute)
+	second, err := m.Consume(ctx, "orders", "c1")
+	if err != nil {
+		t.Fatalf("Consume (second): %v", err)
+	}
+
+	// Assert
+	if first == nil || second == nil {
+		t.Fatalf("want two deliveries, got first=%v second=%v", first, second)
+	}
+	if got, want := string(first.Record.Value), "short"; got != want {
+		t.Errorf("first delivery: got %q, want %q", got, want)
+	}
+	if got, want := string(second.Record.Value), "long"; got != want {
+		t.Errorf("second delivery: got %q, want %q", got, want)
+	}
+}
+
+// TestManager_PublishWithDelay_ZeroIsImmediate pins WithDelay(0) to
+// the undelayed path so callers can pass a computed duration without
+// branching.
+func TestManager_PublishWithDelay_ZeroIsImmediate(t *testing.T) {
+	// Arrange
+	ctx := context.Background()
+	m := queue.NewManager()
+	if err := m.CreateQueue("orders"); err != nil {
+		t.Fatalf("CreateQueue: %v", err)
+	}
+
+	// Act
+	if err := m.Publish(ctx, "orders", proto.Record{Value: []byte("now")}, queue.WithDelay(0)); err != nil {
+		t.Fatalf("Publish: %v", err)
+	}
+	d, err := m.Consume(ctx, "orders", "c1")
+
+	// Assert
+	if err != nil {
+		t.Fatalf("Consume: %v", err)
+	}
+	if d == nil {
+		t.Fatal("Consume: got nil, want the message (zero delay must be immediate)")
+	}
+}
+
+// TestManager_PublishWithDelay_NegativeRejected proves a negative
+// delay is a caller error rather than being silently clamped — a
+// clamp would hide a unit-conversion bug at the call site.
+func TestManager_PublishWithDelay_NegativeRejected(t *testing.T) {
+	// Arrange
+	ctx := context.Background()
+	m := queue.NewManager()
+	if err := m.CreateQueue("orders"); err != nil {
+		t.Fatalf("CreateQueue: %v", err)
+	}
+
+	// Act
+	err := m.Publish(ctx, "orders", proto.Record{Value: []byte("bad")}, queue.WithDelay(-time.Second))
+
+	// Assert
+	if !errors.Is(err, queue.ErrInvalidDelay) {
+		t.Errorf("Publish with negative delay: got %v, want ErrInvalidDelay", err)
+	}
+	d, cerr := m.Consume(ctx, "orders", "c1")
+	if cerr != nil {
+		t.Fatalf("Consume: %v", cerr)
+	}
+	if d != nil {
+		t.Errorf("rejected publish still enqueued a message: %+v", d)
+	}
+}
+
+// TestManager_PublishWithDelay_ExceedsMaxRejected bounds the delay so
+// a caller cannot park a record past any plausible retention window.
+func TestManager_PublishWithDelay_ExceedsMaxRejected(t *testing.T) {
+	// Arrange
+	ctx := context.Background()
+	m := queue.NewManager()
+	if err := m.CreateQueue("orders"); err != nil {
+		t.Fatalf("CreateQueue: %v", err)
+	}
+
+	// Act
+	err := m.Publish(ctx, "orders", proto.Record{Value: []byte("bad")}, queue.WithDelay(queue.MaxDelay+time.Second))
+
+	// Assert
+	if !errors.Is(err, queue.ErrInvalidDelay) {
+		t.Errorf("Publish with over-max delay: got %v, want ErrInvalidDelay", err)
+	}
+}

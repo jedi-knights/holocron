@@ -111,6 +111,7 @@ func runQueuePublish(args []string) error {
 	valueB64 := fs.String("value-b64", "", "record value as base64 (for binary payloads)")
 	valueFile := fs.String("value-file", "", "read record value from this file ('-' for stdin)")
 	key := fs.String("key", "", "record key (optional)")
+	delay := fs.Duration("delay", 0, "defer delivery by this duration (e.g. 30s, 15m; max 24h)")
 	jsonOut := fs.Bool("json", false, "emit machine-readable JSON")
 	timeout := fs.Duration("timeout", 5*time.Second, "RPC timeout")
 	tlsCfg := clienttls.RegisterFlags(fs)
@@ -120,6 +121,9 @@ func runQueuePublish(args []string) error {
 	}
 	if *name == "" {
 		return errors.New("queue publish: --name is required")
+	}
+	if *delay < 0 {
+		return fmt.Errorf("queue publish: --delay must not be negative, got %s", *delay)
 	}
 
 	body, err := resolveRecordValue(*value, *valueB64, *valueFile)
@@ -147,11 +151,19 @@ func runQueuePublish(args []string) error {
 	if *key != "" {
 		rec.Key = []byte(*key)
 	}
-	if err := tr.QueuePublish(ctx, *name, rec); err != nil {
+	var popts []sdk.PublishOption
+	if *delay > 0 {
+		popts = append(popts, sdk.WithDelay(*delay))
+	}
+	if err := tr.QueuePublish(ctx, *name, rec, popts...); err != nil {
 		return fmt.Errorf("queue publish %q: %w", *name, err)
 	}
 	if *jsonOut {
-		return printJSON(map[string]any{"queue": *name, "bytes": len(body)})
+		out := map[string]any{"queue": *name, "bytes": len(body)}
+		if *delay > 0 {
+			out["delayMs"] = delay.Milliseconds()
+		}
+		return printJSON(out)
 	}
 	fmt.Printf("published %d byte(s) to queue %q\n", len(body), *name)
 	return nil

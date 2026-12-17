@@ -68,6 +68,10 @@ type walRecord struct {
 	Key       []byte `cbor:"k,omitempty"`
 	Value     []byte `cbor:"v,omitempty"`
 	Timestamp int64  `cbor:"ts,omitempty"`
+	// VisibleAt carries the WithDelay visibility instant on
+	// walOpPublished. Zero means "deliver immediately" — the
+	// pre-delay behavior, so old WAL files replay unchanged.
+	VisibleAt time.Time `cbor:"va,omitempty"`
 	// DeliveryID + Consumer + DeadlineAt + DeliveryCount carry the
 	// Delivery on walOpDelivered.
 	DeliveryID    DeliveryID `cbor:"id,omitempty"`
@@ -346,6 +350,21 @@ func snapshotWAL(dir, name string, q *queueState) error {
 			_ = f.Close()
 			_ = os.Remove(tmp)
 			return fmt.Errorf("queue wal: snapshot published: %w", err)
+		}
+	}
+	for _, dr := range q.delayed {
+		if err := write(walRecord{
+			Op:            walOpPublished,
+			Queue:         q.name,
+			Key:           dr.record.Key,
+			Value:         dr.record.Value,
+			Timestamp:     dr.record.Timestamp,
+			DeliveryCount: dr.deliveries,
+			VisibleAt:     dr.visibleAt,
+		}); err != nil {
+			_ = f.Close()
+			_ = os.Remove(tmp)
+			return fmt.Errorf("queue wal: snapshot delayed: %w", err)
 		}
 	}
 	for _, d := range q.inflight {

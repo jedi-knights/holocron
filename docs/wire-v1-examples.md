@@ -410,3 +410,25 @@ Two topics: "events" (4 partitions, 7d retention, 128 MiB segments, owned by ten
 00000040  00 00 00 00 00 04 00 00  00 00 00 00 00           |.............|
 ```
 
+## QueuePublishRequest
+
+Append one record to queue "orders" for immediate delivery. DelayMs is zero, so no delay trailer is emitted and these bytes are identical to a pre-delay client's frame.
+
+```
+00000000  00 00 00 06 6f 72 64 65  72 73 00 00 00 00 00 00  |....orders......|
+00000010  00 00 00 00 00 00 00 00  00 00 00 00 00 07 6f 72  |..............or|
+00000020  64 65 72 2d 31 00 00 00  08 7b 22 69 64 22 3a 31  |der-1....{"id":1|
+00000030  7d 00 00 00 00                                    |}....|
+```
+
+## QueuePublishRequest+DelayMs
+
+Same publish deferred by 15 minutes (SQS DelaySeconds parity). DelayMs is an 8-byte big-endian trailer after the record; a broker predating the field ignores it. NOTE: because the zero value is elided, this trailer is NOT positional — a future field on this request must be length-prefixed or tagged, not appended as another bare trailer.
+
+```
+00000000  00 00 00 06 6f 72 64 65  72 73 00 00 00 00 00 00  |....orders......|
+00000010  00 00 00 00 00 00 00 00  00 00 00 00 00 07 6f 72  |..............or|
+00000020  64 65 72 2d 31 00 00 00  08 7b 22 69 64 22 3a 31  |der-1....{"id":1|
+00000030  7d 00 00 00 00 00 00 00  00 00 0d bb a0           |}............|
+```
+
