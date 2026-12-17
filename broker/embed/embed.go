@@ -19,6 +19,7 @@ import (
 
 	"github.com/jedi-knights/holocron/broker/inproc"
 	"github.com/jedi-knights/holocron/broker/internal/auth"
+	"github.com/jedi-knights/holocron/broker/internal/binding"
 	"github.com/jedi-knights/holocron/broker/internal/broker"
 	"github.com/jedi-knights/holocron/broker/internal/cluster"
 	"github.com/jedi-knights/holocron/broker/internal/events"
@@ -209,6 +210,7 @@ type Broker struct {
 	clientChurn  clientChurn
 	queues       *brokerqueue.Manager
 	pubsub       *pubsub.Router
+	bindings     *binding.Registry
 	sessions     *session.Store
 	mqttListener *mqtt.Listener
 	// pubsubDropped is the broker-global pub/sub drop metric.
@@ -303,6 +305,10 @@ func NewMemory() *Broker {
 	tr := inproc.New(core)
 	tr.SetQueueManager(queues)
 	tr.SetPubSubRouter(router)
+	// Bindings span both tiers (ADR-0008), so the registry is built
+	// only here where both the queue manager and the router exist.
+	bindings := binding.NewRegistry(router, queues)
+	tr.SetBindingRegistry(bindings)
 	b := &Broker{
 		store:                store,
 		registry:             registry,
@@ -313,6 +319,7 @@ func NewMemory() *Broker {
 		activityTracker:      activityTracker,
 		activityInterval:     events.DefaultActivityInterval,
 		pubsub:               router,
+		bindings:             bindings,
 		sessions:             sessions,
 		queues:               queues,
 		sessionSweepInterval: defaultSessionSweepInterval,
@@ -537,6 +544,10 @@ func NewDisk(dir string, opts ...DiskOption) (*Broker, error) {
 	tr := inproc.New(core)
 	tr.SetQueueManager(queues)
 	tr.SetPubSubRouter(router)
+	// Bindings span both tiers (ADR-0008), so the registry is built
+	// only here where both the queue manager and the router exist.
+	bindings := binding.NewRegistry(router, queues)
+	tr.SetBindingRegistry(bindings)
 	b := &Broker{
 		store:                store,
 		registry:             registry,
@@ -548,6 +559,7 @@ func NewDisk(dir string, opts ...DiskOption) (*Broker, error) {
 		activityTracker:      activityTracker,
 		activityInterval:     events.DefaultActivityInterval,
 		pubsub:               router,
+		bindings:             bindings,
 		sessions:             sessions,
 		queues:               queues,
 		sessionsPath:         sessionsPath,
@@ -971,6 +983,9 @@ func (b *Broker) Listen(addr string, opts ...ListenOption) (string, error) {
 	srv := server.New(b.core)
 	if b.queues != nil {
 		srv.SetQueueManager(b.queues)
+	}
+	if b.bindings != nil {
+		srv.SetBindingRegistry(b.bindings)
 	}
 	if b.pubsub != nil {
 		// 256 buffered messages per subscription is the slice-4

@@ -149,7 +149,27 @@ its byte stays reserved forever.
 | `0x18` | `OpListGroupOffsets` | Per-partition committed offsets for one group. |
 | `0x19` | `OpDeleteGroup` | Drop a consumer group (admin). |
 
-New v1-era opcodes allocate from `0x1A` upward. v1 clients that
+Wire v12 added the queue and pub/sub tiers (see
+[`docs/multimodel/`](multimodel/README.md)). A v11 client that uses
+only the log opcodes above keeps working unchanged:
+
+| Byte | Opcode | Description |
+|---|---|---|
+| `0x1A` | `OpQueueCreate` | Register a queue with its visibility timeout, max delivery count, and DLQ. |
+| `0x1B` | `OpQueueConsume` | Take one pending message off a queue. |
+| `0x1C` | `OpQueueAck` | Finalise a delivery. |
+| `0x1D` | `OpQueueNack` | Return a delivery for redelivery (or DLQ routing at the cap). |
+| `0x1E` | `OpQueuePublish` | Append a record to a queue. |
+| `0x1F` | `OpPubSubPublish` | Fan a message out to every matching subscriber. |
+| `0x20` | `OpPubSubSubscribe` | Register interest in a topic filter. |
+| `0x21` | `OpPubSubUnsubscribe` | Cancel a subscription. |
+| `0x22` | `OpPubSubTree` | Snapshot of active filters and the drop counter. |
+| `0x23` | `OpQueueFlow` | Arm AMQP-style link credit for one (queue, consumer). |
+| `0x24` | `OpQueueBind` | Bind a queue to a topic pattern (ADR-0008). |
+| `0x25` | `OpQueueUnbind` | Detach a queue binding. |
+| `0x26` | `OpQueueBindings` | Enumerate active queue bindings. |
+
+New v1-era opcodes allocate from `0x27` upward. v1 clients that
 receive an unknown response opcode MUST close the connection — the
 server broke the contract.
 
@@ -230,6 +250,7 @@ set them on records it returns.
 | `holocron.producer.id` | Producer instance ID (idempotent production). |
 | `holocron.producer.seq` | Per-partition monotonic sequence (big-endian u64). |
 | `holocron.object.kind` | Object store record kind (`meta`/`chunk`). |
+| `holocron.binding.topic` | Source pub/sub topic a bound queue copy came from (ADR-0008). |
 
 Any other key is user-defined and round-trips untouched.
 

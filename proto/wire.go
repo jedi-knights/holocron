@@ -223,6 +223,36 @@ const (
 	// see no cap — pre-slice-4 clients keep their original
 	// unbounded behavior. v12 opcode (M3 slice 4).
 	OpQueueFlow OpCode = 0x23
+	// OpQueueBind routes every pub/sub publish matching a pattern
+	// into a durable queue — ADR-0008's simplified exchange model.
+	// Two kinds: `direct` (exact topic-name match, the default) and
+	// `topic` (MQTT-style wildcards). AMQP's `fanout` is N direct
+	// bindings on one pattern; `headers` is deliberately absent
+	// because it would require the broker to inspect message
+	// content. v12 opcode.
+	OpQueueBind OpCode = 0x24
+	// OpQueueUnbind detaches a (queue, pattern) binding registered
+	// via OpQueueBind. v12 opcode.
+	OpQueueUnbind OpCode = 0x25
+	// OpQueueBindings returns every active binding with its queue,
+	// pattern, and kind. Operator-facing introspection — no
+	// delivery semantics. v12 opcode.
+	OpQueueBindings OpCode = 0x26
+)
+
+// BindingKind discriminates how a queue binding's pattern is matched
+// against a published topic name. Byte values are frozen by
+// StableAPIVersion = 1.
+type BindingKind uint8
+
+const (
+	// BindingKindDirect matches the topic name exactly. The zero
+	// value, so an encoder that omits the field gets ADR-0008's
+	// documented default.
+	BindingKindDirect BindingKind = 0
+	// BindingKindTopic matches with MQTT-style wildcards: '+' for
+	// one level, '#' for zero or more trailing levels.
+	BindingKindTopic BindingKind = 1
 )
 
 // Status is the first byte of every response body.
@@ -2136,6 +2166,150 @@ type QueueNackResponse struct{}
 func (QueueNackResponse) Encode() []byte { return nil }
 func DecodeQueueNackResponse([]byte) (QueueNackResponse, error) {
 	return QueueNackResponse{}, nil
+}
+
+// QueueBindRequest routes pub/sub publishes matching Pattern into
+// Queue. v12. See ADR-0008.
+type QueueBindRequest struct {
+	Queue   string
+	Pattern string
+	Kind    BindingKind
+}
+
+func (r QueueBindRequest) Encode() []byte {
+	b := encodeString(nil, r.Queue)
+	b = encodeString(b, r.Pattern)
+	return append(b, byte(r.Kind))
+}
+
+func DecodeQueueBindRequest(b []byte) (QueueBindRequest, error) {
+	q, n, err := decodeString(b)
+	if err != nil {
+		return QueueBindRequest{}, fmt.Errorf("proto: QueueBindRequest queue: %w", err)
+	}
+	b = b[n:]
+	pattern, n, err := decodeString(b)
+	if err != nil {
+		return QueueBindRequest{}, fmt.Errorf("proto: QueueBindRequest pattern: %w", err)
+	}
+	b = b[n:]
+	// The kind byte is required, not an optional trailer: a body
+	// that ends here is truncated, and silently defaulting it to
+	// `direct` would turn a framing bug into a wrong-routing bug.
+	if len(b) < 1 {
+		return QueueBindRequest{}, fmt.Errorf("proto: QueueBindRequest kind: %w", io.ErrUnexpectedEOF)
+	}
+	return QueueBindRequest{Queue: q, Pattern: pattern, Kind: BindingKind(b[0])}, nil
+}
+
+// QueueBindResponse is empty on success; the response frame's status
+// byte carries the outcome.
+type QueueBindResponse struct{}
+
+func (QueueBindResponse) Encode() []byte { return nil }
+func DecodeQueueBindResponse([]byte) (QueueBindResponse, error) {
+	return QueueBindResponse{}, nil
+}
+
+// QueueUnbindRequest detaches a (Queue, Pattern) binding. v12.
+type QueueUnbindRequest struct {
+	Queue   string
+	Pattern string
+}
+
+func (r QueueUnbindRequest) Encode() []byte {
+	b := encodeString(nil, r.Queue)
+	return encodeString(b, r.Pattern)
+}
+
+func DecodeQueueUnbindRequest(b []byte) (QueueUnbindRequest, error) {
+	q, n, err := decodeString(b)
+	if err != nil {
+		return QueueUnbindRequest{}, fmt.Errorf("proto: QueueUnbindRequest queue: %w", err)
+	}
+	b = b[n:]
+	pattern, _, err := decodeString(b)
+	if err != nil {
+		return QueueUnbindRequest{}, fmt.Errorf("proto: QueueUnbindRequest pattern: %w", err)
+	}
+	return QueueUnbindRequest{Queue: q, Pattern: pattern}, nil
+}
+
+// QueueUnbindResponse is empty on success.
+type QueueUnbindResponse struct{}
+
+func (QueueUnbindResponse) Encode() []byte { return nil }
+func DecodeQueueUnbindResponse([]byte) (QueueUnbindResponse, error) {
+	return QueueUnbindResponse{}, nil
+}
+
+// BindingInfo is one active binding in a QueueBindingsResponse.
+type BindingInfo struct {
+	Queue   string
+	Pattern string
+	Kind    BindingKind
+}
+
+// QueueBindingsRequest asks for every active binding. No fields. v12.
+type QueueBindingsRequest struct{}
+
+func (QueueBindingsRequest) Encode() []byte { return nil }
+func DecodeQueueBindingsRequest([]byte) (QueueBindingsRequest, error) {
+	return QueueBindingsRequest{}, nil
+}
+
+// QueueBindingsResponse enumerates every active binding, sorted by
+// (queue, pattern) so operator output is stable. v12.
+type QueueBindingsResponse struct {
+	Bindings []BindingInfo
+}
+
+func (r QueueBindingsResponse) Encode() []byte {
+	b := binary.BigEndian.AppendUint32(nil, uint32(len(r.Bindings)))
+	for _, bi := range r.Bindings {
+		b = encodeString(b, bi.Queue)
+		b = encodeString(b, bi.Pattern)
+		b = append(b, byte(bi.Kind))
+	}
+	return b
+}
+
+func DecodeQueueBindingsResponse(b []byte) (QueueBindingsResponse, error) {
+	if len(b) < 4 {
+		return QueueBindingsResponse{}, io.ErrUnexpectedEOF
+	}
+	count := binary.BigEndian.Uint32(b[:4])
+	b = b[4:]
+	if count == 0 {
+		return QueueBindingsResponse{}, nil
+	}
+	// Guard the count against a malformed or hostile frame before
+	// allocating: each binding costs at least 9 bytes on the wire
+	// (two 4-byte length prefixes + the kind byte), so a count
+	// larger than the remaining body can describe is a bad frame.
+	const minBindingBytes = 9
+	if uint64(count) > uint64(len(b)/minBindingBytes) {
+		return QueueBindingsResponse{}, fmt.Errorf("proto: QueueBindingsResponse count %d exceeds body: %w", count, io.ErrUnexpectedEOF)
+	}
+	out := make([]BindingInfo, 0, count)
+	for i := range count {
+		q, n, err := decodeString(b)
+		if err != nil {
+			return QueueBindingsResponse{}, fmt.Errorf("proto: QueueBindingsResponse[%d] queue: %w", i, err)
+		}
+		b = b[n:]
+		pattern, n, err := decodeString(b)
+		if err != nil {
+			return QueueBindingsResponse{}, fmt.Errorf("proto: QueueBindingsResponse[%d] pattern: %w", i, err)
+		}
+		b = b[n:]
+		if len(b) < 1 {
+			return QueueBindingsResponse{}, fmt.Errorf("proto: QueueBindingsResponse[%d] kind: %w", i, io.ErrUnexpectedEOF)
+		}
+		out = append(out, BindingInfo{Queue: q, Pattern: pattern, Kind: BindingKind(b[0])})
+		b = b[1:]
+	}
+	return QueueBindingsResponse{Bindings: out}, nil
 }
 
 // QueuePublishRequest appends a record to the named queue. v12.

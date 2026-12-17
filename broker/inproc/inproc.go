@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/jedi-knights/holocron/broker/internal/binding"
 	"github.com/jedi-knights/holocron/broker/internal/broker"
 	"github.com/jedi-knights/holocron/broker/internal/pubsub"
 	brokerqueue "github.com/jedi-knights/holocron/broker/internal/queue"
@@ -22,10 +23,14 @@ import (
 // optional queue.Manager wired via SetQueueManager unlocks the
 // sdk.QueueTransport surface for M1 queue ops. An optional
 // pubsub.Router wired via SetPubSubRouter unlocks
-// sdk.PubSubTransport for M2 ops.
+// sdk.PubSubTransport for M2 ops. An optional binding.Registry wired
+// via SetBindingRegistry unlocks sdk.BindingTransport for ADR-0008
+// queue bindings — which needs both of the above, since a binding
+// spans the two tiers.
 type Transport struct {
-	b      *broker.Broker
-	queues *brokerqueue.Manager
+	b        *broker.Broker
+	queues   *brokerqueue.Manager
+	bindings *binding.Registry
 
 	pubsub     *pubsub.Router
 	pubsubMu   sync.Mutex

@@ -718,6 +718,60 @@ func buildExamples() []example {
 				"DelayMs":   900000,
 			},
 		},
+		{
+			name:  "QueueBindRequest",
+			about: "Bind queue \"billing\" to the exact topic \"orders/created\" (ADR-0008 direct binding). Kind 0 = direct, the default.",
+			bytes: proto.QueueBindRequest{
+				Queue:   "billing",
+				Pattern: "orders/created",
+				Kind:    proto.BindingKindDirect,
+			}.Encode(),
+			fields: map[string]any{
+				"Queue":   "billing",
+				"Pattern": "orders/created",
+				"Kind":    int(proto.BindingKindDirect),
+			},
+		},
+		{
+			name:  "QueueBindRequest+Topic",
+			about: "Same bind with wildcard matching (kind 1 = topic). The trailing kind byte is REQUIRED, not an optional trailer: a body ending before it is truncated, because silently defaulting it would change routing.",
+			bytes: proto.QueueBindRequest{
+				Queue:   "audit",
+				Pattern: "orders/#",
+				Kind:    proto.BindingKindTopic,
+			}.Encode(),
+			fields: map[string]any{
+				"Queue":   "audit",
+				"Pattern": "orders/#",
+				"Kind":    int(proto.BindingKindTopic),
+			},
+		},
+		{
+			name:  "QueueUnbindRequest",
+			about: "Detach the (queue, pattern) binding. No kind byte — the pattern alone identifies the binding.",
+			bytes: proto.QueueUnbindRequest{
+				Queue:   "billing",
+				Pattern: "orders/created",
+			}.Encode(),
+			fields: map[string]any{
+				"Queue":   "billing",
+				"Pattern": "orders/created",
+			},
+		},
+		{
+			name:  "QueueBindingsResponse",
+			about: "Every active binding, sorted by (queue, pattern) so operator output is stable. A u32 count followed by (queue, pattern, kind) triples.",
+			bytes: proto.QueueBindingsResponse{Bindings: []proto.BindingInfo{
+				{Queue: "audit", Pattern: "orders/#", Kind: proto.BindingKindTopic},
+				{Queue: "billing", Pattern: "orders/created", Kind: proto.BindingKindDirect},
+			}}.Encode(),
+			fields: map[string]any{
+				"Bindings": []any{
+					map[string]any{"Queue": "audit", "Pattern": "orders/#", "Kind": int(proto.BindingKindTopic)},
+					map[string]any{"Queue": "billing", "Pattern": "orders/created", "Kind": int(proto.BindingKindDirect)},
+				},
+			},
+		},
 	}
 }
 

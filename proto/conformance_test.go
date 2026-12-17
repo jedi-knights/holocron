@@ -96,6 +96,26 @@ func roundTripForType(name string, raw []byte) ([]byte, error) {
 			return nil, err
 		}
 		return v.Encode(), nil
+	case "QueueBindRequest", "QueueBindRequest+Topic":
+		// Both kinds share a decoder; the pair proves the required
+		// trailing kind byte round-trips for direct and topic alike.
+		v, err := DecodeQueueBindRequest(raw)
+		if err != nil {
+			return nil, err
+		}
+		return v.Encode(), nil
+	case "QueueUnbindRequest":
+		v, err := DecodeQueueUnbindRequest(raw)
+		if err != nil {
+			return nil, err
+		}
+		return v.Encode(), nil
+	case "QueueBindingsResponse":
+		v, err := DecodeQueueBindingsResponse(raw)
+		if err != nil {
+			return nil, err
+		}
+		return v.Encode(), nil
 	case "ProduceRequest":
 		v, err := DecodeProduceRequest(raw)
 		if err != nil {

@@ -432,3 +432,41 @@ Same publish deferred by 15 minutes (SQS DelaySeconds parity). DelayMs is an 8-b
 00000030  7d 00 00 00 00 00 00 00  00 00 0d bb a0           |}............|
 ```
 
+## QueueBindRequest
+
+Bind queue "billing" to the exact topic "orders/created" (ADR-0008 direct binding). Kind 0 = direct, the default.
+
+```
+00000000  00 00 00 07 62 69 6c 6c  69 6e 67 00 00 00 0e 6f  |....billing....o|
+00000010  72 64 65 72 73 2f 63 72  65 61 74 65 64 00        |rders/created.|
+```
+
+## QueueBindRequest+Topic
+
+Same bind with wildcard matching (kind 1 = topic). The trailing kind byte is REQUIRED, not an optional trailer: a body ending before it is truncated, because silently defaulting it would change routing.
+
+```
+00000000  00 00 00 05 61 75 64 69  74 00 00 00 08 6f 72 64  |....audit....ord|
+00000010  65 72 73 2f 23 01                                 |ers/#.|
+```
+
+## QueueUnbindRequest
+
+Detach the (queue, pattern) binding. No kind byte — the pattern alone identifies the binding.
+
+```
+00000000  00 00 00 07 62 69 6c 6c  69 6e 67 00 00 00 0e 6f  |....billing....o|
+00000010  72 64 65 72 73 2f 63 72  65 61 74 65 64           |rders/created|
+```
+
+## QueueBindingsResponse
+
+Every active binding, sorted by (queue, pattern) so operator output is stable. A u32 count followed by (queue, pattern, kind) triples.
+
+```
+00000000  00 00 00 02 00 00 00 05  61 75 64 69 74 00 00 00  |........audit...|
+00000010  08 6f 72 64 65 72 73 2f  23 01 00 00 00 07 62 69  |.orders/#.....bi|
+00000020  6c 6c 69 6e 67 00 00 00  0e 6f 72 64 65 72 73 2f  |lling....orders/|
+00000030  63 72 65 61 74 65 64 00                           |created.|
+```
+

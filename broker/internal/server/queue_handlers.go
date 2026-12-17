@@ -3,9 +3,11 @@ package server
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"time"
 
+	"github.com/jedi-knights/holocron/broker/internal/binding"
 	brokerqueue "github.com/jedi-knights/holocron/broker/internal/queue"
 	"github.com/jedi-knights/holocron/proto"
 )
@@ -162,4 +164,100 @@ func (s *Server) handleQueuePublish(reqID uint32, body []byte, w io.Writer) erro
 		return proto.WriteErrorResponse(w, proto.OpQueuePublish, reqID, classifyQueueError(err), err.Error())
 	}
 	return proto.WriteResponse(w, proto.OpQueuePublish, reqID, proto.StatusOK, proto.QueuePublishResponse{}.Encode())
+}
+
+// --- Queue bindings (ADR-0008) ---
+
+// classifyBindingError maps a binding-registry error onto a wire
+// status. Reuses existing v1 status codes rather than allocating new
+// ones: a binding is a routing-configuration object, and the existing
+// unknown/exists/invalid trio already describes every outcome.
+func classifyBindingError(err error) proto.Status {
+	switch {
+	case errors.Is(err, binding.ErrQueueNotFound):
+		return proto.StatusUnknownTopic
+	case errors.Is(err, binding.ErrBindingExists):
+		return proto.StatusTopicExists
+	case errors.Is(err, binding.ErrBindingNotFound),
+		errors.Is(err, binding.ErrWildcardInDirectBinding),
+		errors.Is(err, binding.ErrInvalidKind):
+		return proto.StatusInvalidRequest
+	default:
+		// Filter-syntax failures from the router arrive wrapped and
+		// un-sentinelled; they are caller errors, not broker faults.
+		return proto.StatusInvalidRequest
+	}
+}
+
+// bindingKind converts the wire discriminator to the registry's Kind.
+// An unrecognised byte is a caller error rather than a silent default
+// to `direct`, which would route messages somewhere the caller did
+// not ask for.
+func bindingKind(k proto.BindingKind) (binding.Kind, error) {
+	switch k {
+	case proto.BindingKindDirect:
+		return binding.Direct, nil
+	case proto.BindingKindTopic:
+		return binding.Topic, nil
+	default:
+		return 0, fmt.Errorf("%w: wire byte 0x%02X", binding.ErrInvalidKind, byte(k))
+	}
+}
+
+// handleQueueBind routes OpQueueBind (v12).
+func (s *Server) handleQueueBind(reqID uint32, body []byte, w io.Writer) error {
+	if s.bindings == nil {
+		return proto.WriteErrorResponse(w, proto.OpQueueBind, reqID, proto.StatusInvalidRequest,
+			"queue bindings not configured on this broker (needs both a queue manager and a pub/sub router)")
+	}
+	req, err := proto.DecodeQueueBindRequest(body)
+	if err != nil {
+		return proto.WriteErrorResponse(w, proto.OpQueueBind, reqID, proto.StatusInvalidRequest, err.Error())
+	}
+	kind, err := bindingKind(req.Kind)
+	if err != nil {
+		return proto.WriteErrorResponse(w, proto.OpQueueBind, reqID, proto.StatusInvalidRequest, err.Error())
+	}
+	if err := s.bindings.Bind(req.Queue, req.Pattern, kind); err != nil {
+		return proto.WriteErrorResponse(w, proto.OpQueueBind, reqID, classifyBindingError(err), err.Error())
+	}
+	return proto.WriteResponse(w, proto.OpQueueBind, reqID, proto.StatusOK, proto.QueueBindResponse{}.Encode())
+}
+
+// handleQueueUnbind routes OpQueueUnbind (v12).
+func (s *Server) handleQueueUnbind(reqID uint32, body []byte, w io.Writer) error {
+	if s.bindings == nil {
+		return proto.WriteErrorResponse(w, proto.OpQueueUnbind, reqID, proto.StatusInvalidRequest,
+			"queue bindings not configured on this broker")
+	}
+	req, err := proto.DecodeQueueUnbindRequest(body)
+	if err != nil {
+		return proto.WriteErrorResponse(w, proto.OpQueueUnbind, reqID, proto.StatusInvalidRequest, err.Error())
+	}
+	if err := s.bindings.Unbind(req.Queue, req.Pattern); err != nil {
+		return proto.WriteErrorResponse(w, proto.OpQueueUnbind, reqID, classifyBindingError(err), err.Error())
+	}
+	return proto.WriteResponse(w, proto.OpQueueUnbind, reqID, proto.StatusOK, proto.QueueUnbindResponse{}.Encode())
+}
+
+// handleQueueBindings routes OpQueueBindings (v12).
+func (s *Server) handleQueueBindings(reqID uint32, _ []byte, w io.Writer) error {
+	if s.bindings == nil {
+		return proto.WriteErrorResponse(w, proto.OpQueueBindings, reqID, proto.StatusInvalidRequest,
+			"queue bindings not configured on this broker")
+	}
+	infos := s.bindings.Bindings()
+	resp := proto.QueueBindingsResponse{Bindings: make([]proto.BindingInfo, 0, len(infos))}
+	for _, bi := range infos {
+		kind := proto.BindingKindDirect
+		if bi.Kind == binding.Topic {
+			kind = proto.BindingKindTopic
+		}
+		resp.Bindings = append(resp.Bindings, proto.BindingInfo{
+			Queue:   bi.Queue,
+			Pattern: bi.Pattern,
+			Kind:    kind,
+		})
+	}
+	return proto.WriteResponse(w, proto.OpQueueBindings, reqID, proto.StatusOK, resp.Encode())
 }
