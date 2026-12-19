@@ -18,11 +18,14 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/jedi-knights/holocron/broker/embed"
+	"github.com/jedi-knights/holocron/broker/internal/audit"
 	"github.com/jedi-knights/holocron/broker/internal/auth"
 	"github.com/jedi-knights/holocron/broker/internal/tlsconfig"
 )
@@ -73,6 +76,9 @@ func run(args []string) error {
 	mqttWSListen := fs.String("mqtt-ws-listen", envOrDefault("HOLOCRON_MQTT_WS_LISTEN", ""), "TCP address for the MQTT-over-WebSocket listener (empty disables WS; conventional value is :8083)")
 	mqttWSPath := fs.String("mqtt-ws-path", envOrDefault("HOLOCRON_MQTT_WS_PATH", "/mqtt"), "URL path the MQTT-over-WebSocket listener handles (default /mqtt)")
 	metricsListen := fs.String("metrics-listen", envOrDefault("HOLOCRON_METRICS_LISTEN", ""), "TCP address to serve Prometheus /metrics on (empty disables; conventional value is :9093)")
+	auditDSN := fs.String("audit-dsn", envOrDefault("HOLOCRON_AUDIT_DSN", ""), "Postgres DSN for the shared audit_events table (ADR-0006); empty disables audit emission")
+	auditWindowMs := fs.Int("audit-window-ms", intEnvOrDefault("HOLOCRON_AUDIT_WINDOW_MS", 10_000), "per-window duration for broker.message.* aggregation in milliseconds (ADR-0006 §3)")
+	auditWindowMessages := fs.Int("audit-window-messages", intEnvOrDefault("HOLOCRON_AUDIT_WINDOW_MESSAGES", 10_000), "per-window message cap for broker.message.* aggregation (ADR-0006 §3)")
 	adminListen := fs.String("admin-listen", envOrDefault("HOLOCRON_ADMIN_LISTEN", ""), "TCP address to serve the read-only JSON inspection API on (empty disables; conventional value is :9094)")
 	adminTLSCert := fs.String("admin-tls-cert", envOrDefault("HOLOCRON_ADMIN_TLS_CERT", ""), "PEM cert chain for the inspection API (presence enables TLS)")
 	adminTLSKey := fs.String("admin-tls-key", envOrDefault("HOLOCRON_ADMIN_TLS_KEY", ""), "PEM private key matching --admin-tls-cert")
@@ -203,6 +209,21 @@ func run(args []string) error {
 		}
 	}
 
+	// Audit wiring (ADR-0006 §2-§3). Empty DSN disables emission —
+	// operator-mode deployments keep running unchanged. A set DSN
+	// but failed pool connect fails startup rather than silently
+	// running without billing.
+	auditPool, auditEmitter, auditAgg, err := setupAudit(*auditDSN, *auditWindowMs, *auditWindowMessages)
+	if err != nil {
+		_ = b.Close()
+		return fmt.Errorf("audit: %w", err)
+	}
+	defer func() {
+		if auditPool != nil {
+			auditPool.Close()
+		}
+	}()
+
 	if *listen != "" {
 		listenOpts := []embed.ListenOption{}
 		if tlsCfg != nil {
@@ -211,12 +232,15 @@ func run(args []string) error {
 		if authVerifier != nil {
 			listenOpts = append(listenOpts, embed.WithAuthVerifier(authVerifier))
 		}
+		if auditEmitter != nil || auditAgg != nil {
+			listenOpts = append(listenOpts, embed.WithAudit(auditEmitter, auditAgg))
+		}
 		addr, err := b.Listen(*listen, listenOpts...)
 		if err != nil {
 			_ = b.Close()
 			return fmt.Errorf("listen: %w", err)
 		}
-		fmt.Printf("listening on %s (wire v%d, %s, auth=%s)\n", addr, 1, wireSchemeDescription(tlsCfg), authSchemeDescription(authVerifier))
+		fmt.Printf("listening on %s (wire v%d, %s, auth=%s, audit=%s)\n", addr, 1, wireSchemeDescription(tlsCfg), authSchemeDescription(authVerifier), auditDescription(auditEmitter))
 	} else {
 		fmt.Println("broker ready (network listener disabled)")
 	}
@@ -375,7 +399,17 @@ func run(args []string) error {
 
 	shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	_ = shutdown
+	// Flush any in-flight audit windows BEFORE closing the broker —
+	// the aggregator's emitter writes through the pgxpool which
+	// b.Close + the outer deferred pool.Close will tear down. Flush
+	// errors are logged, not returned: partial billing loss on a
+	// transient Postgres hiccup during shutdown is acceptable per
+	// ADR-0006 §3; keeping the broker from draining is not.
+	if auditAgg != nil {
+		if err := auditAgg.Close(shutdown); err != nil {
+			fmt.Fprintln(os.Stderr, "audit: flush:", err)
+		}
+	}
 	return b.Close()
 }
 
@@ -394,6 +428,21 @@ func boolEnvOrDefault(key string, def bool) bool {
 		return def
 	}
 	return v == "1" || v == "true" || v == "yes"
+}
+
+// intEnvOrDefault parses an integer env var; unparseable or unset
+// returns def so a mis-typed setting cannot silently flip a
+// configured value to zero.
+func intEnvOrDefault(key string, def int) int {
+	v := os.Getenv(key)
+	if v == "" {
+		return def
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil {
+		return def
+	}
+	return n
 }
 
 // loadWireTLS returns a *tls.Config built from the daemon's --tls-* flags
@@ -683,4 +732,50 @@ func splitCommaList(raw string) []string {
 		}
 	}
 	return out
+}
+
+// setupAudit builds the Postgres pool, direct emitter, and per-
+// window aggregator from the operator's HOLOCRON_AUDIT_* envelope.
+// Empty DSN returns (nil, nil, nil, nil) — operator-mode broker
+// runs with audit disabled, exactly as it did before ADR-0006.
+//
+// A set-but-unreachable DSN fails startup rather than silently
+// running without billing: the broker would publish traffic that
+// never lands in audit_events, and the operator would notice only
+// when Lago shows zero usage for a tenant that is clearly active.
+// Fail loud at boot.
+func setupAudit(dsn string, windowMs, windowMessages int) (*pgxpool.Pool, audit.Emitter, *audit.Aggregator, error) {
+	if dsn == "" {
+		return nil, nil, nil, nil //nolint:nilnil // documented degradation path
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	pool, err := pgxpool.New(ctx, dsn)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("audit: open pool: %w", err)
+	}
+	if err := pool.Ping(ctx); err != nil {
+		pool.Close()
+		return nil, nil, nil, fmt.Errorf("audit: ping pool: %w", err)
+	}
+	emitter := audit.NewEmitter(audit.NewPostgresSink(pool))
+	aggregator := audit.NewAggregator(audit.AggregatorConfig{
+		WindowDuration: time.Duration(windowMs) * time.Millisecond,
+		WindowMessages: int64(windowMessages),
+		Emitter:        emitter,
+	})
+	return pool, emitter, aggregator, nil
+}
+
+// auditDescription summarises the audit wiring for the "listening
+// on …" line so operators can tell at a glance whether billing is
+// live without tailing a separate log.
+func auditDescription(e audit.Emitter) string {
+	if e == nil {
+		return "disabled"
+	}
+	if _, isNop := e.(audit.NopEmitter); isNop {
+		return "disabled"
+	}
+	return "postgres"
 }
