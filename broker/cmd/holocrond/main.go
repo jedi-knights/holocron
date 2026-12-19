@@ -16,6 +16,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"net/http"
 	"os"
 	"os/signal"
 	"strconv"
@@ -24,9 +25,11 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/jedi-knights/go-logging/pkg/logging"
 	"github.com/jedi-knights/holocron/broker/embed"
 	"github.com/jedi-knights/holocron/broker/internal/audit"
 	"github.com/jedi-knights/holocron/broker/internal/auth"
+	"github.com/jedi-knights/holocron/broker/internal/provisioning"
 	"github.com/jedi-knights/holocron/broker/internal/tlsconfig"
 )
 
@@ -79,6 +82,8 @@ func run(args []string) error {
 	auditDSN := fs.String("audit-dsn", envOrDefault("HOLOCRON_AUDIT_DSN", ""), "Postgres DSN for the shared audit_events table (ADR-0006); empty disables audit emission")
 	auditWindowMs := fs.Int("audit-window-ms", intEnvOrDefault("HOLOCRON_AUDIT_WINDOW_MS", 10_000), "per-window duration for broker.message.* aggregation in milliseconds (ADR-0006 §3)")
 	auditWindowMessages := fs.Int("audit-window-messages", intEnvOrDefault("HOLOCRON_AUDIT_WINDOW_MESSAGES", 10_000), "per-window message cap for broker.message.* aggregation (ADR-0006 §3)")
+	provisioningListen := fs.String("provisioning-listen", envOrDefault("HOLOCRON_PROVISIONING_LISTEN", ""), "TCP address for the portal /internal/provision endpoint on Fly 6PN (empty disables; conventional value is :9095)")
+	provisioningWireEndpoint := fs.String("provisioning-wire-endpoint", envOrDefault("HOLOCRON_PROVISIONING_WIRE_ENDPOINT", ""), "public wire endpoint returned to portal callers (e.g. jk-holocron.fly.dev:9092); required when --provisioning-listen is set")
 	adminListen := fs.String("admin-listen", envOrDefault("HOLOCRON_ADMIN_LISTEN", ""), "TCP address to serve the read-only JSON inspection API on (empty disables; conventional value is :9094)")
 	adminTLSCert := fs.String("admin-tls-cert", envOrDefault("HOLOCRON_ADMIN_TLS_CERT", ""), "PEM cert chain for the inspection API (presence enables TLS)")
 	adminTLSKey := fs.String("admin-tls-key", envOrDefault("HOLOCRON_ADMIN_TLS_KEY", ""), "PEM private key matching --admin-tls-cert")
@@ -223,6 +228,29 @@ func run(args []string) error {
 			auditPool.Close()
 		}
 	}()
+
+	// Portal /internal/provision listener (ADR-0006 §5). Requires
+	// the same pool audit uses — one DSN, one pool, two tables.
+	// Empty HOLOCRON_PROVISIONING_LISTEN disables; set-without-DSN
+	// is an operator error we fail loudly on.
+	provisioningSrv, err := setupProvisioning(*provisioningListen, *provisioningWireEndpoint, auditPool)
+	if err != nil {
+		_ = b.Close()
+		return fmt.Errorf("provisioning: %w", err)
+	}
+	if provisioningSrv != nil {
+		fmt.Printf("provisioning listening on %s (POST /internal/provision)\n", provisioningSrv.Addr)
+		go func() {
+			if err := provisioningSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				fmt.Fprintln(os.Stderr, "provisioning:", err)
+			}
+		}()
+		defer func() {
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = provisioningSrv.Shutdown(shutdownCtx)
+		}()
+	}
 
 	if *listen != "" {
 		listenOpts := []embed.ListenOption{}
@@ -778,4 +806,46 @@ func auditDescription(e audit.Emitter) string {
 		return "disabled"
 	}
 	return "postgres"
+}
+
+// setupProvisioning wires the portal /internal/provision listener
+// (ADR-0006 §5) when `--provisioning-listen` is set. Returns (nil, nil)
+// when the flag is empty so operators can run without the portal
+// wiring. A set listen flag without an audit pool is an operator
+// error — the handler needs Postgres for broker_tenants.
+//
+// The returned *http.Server is started by the caller on a goroutine.
+// Shutdown is the caller's responsibility, before the pool closes,
+// so a serving request cannot attempt an INSERT on a torn-down pool.
+func setupProvisioning(listenAddr, wireEndpoint string, pool *pgxpool.Pool) (*http.Server, error) {
+	if listenAddr == "" {
+		return nil, nil //nolint:nilnil // documented degradation path
+	}
+	if pool == nil {
+		return nil, errors.New("--provisioning-listen requires --audit-dsn to be set (one pool serves both audit_events and broker_tenants)")
+	}
+	if wireEndpoint == "" {
+		return nil, errors.New("--provisioning-listen requires --provisioning-wire-endpoint")
+	}
+	migrationCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := provisioning.Migrate(migrationCtx, pool); err != nil {
+		return nil, fmt.Errorf("migrate broker_tenants: %w", err)
+	}
+	store := provisioning.NewPostgresTenantStore(pool)
+	handler, err := provisioning.New(provisioning.Config{
+		Store:        store,
+		WireEndpoint: wireEndpoint,
+		Logger:       logging.New(logging.Config{}),
+	})
+	if err != nil {
+		return nil, fmt.Errorf("build provisioning handler: %w", err)
+	}
+	mux := http.NewServeMux()
+	mux.Handle("POST /internal/provision", handler)
+	return &http.Server{
+		Addr:              listenAddr,
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
+	}, nil
 }
