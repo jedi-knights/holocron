@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.151.0 (2026-12-19)
+
+### Features
+
+- **broker:** accept externally-owned subscriptions via /internal/provision (c69fcca)
+
 ## 0.150.0 (2026-12-19)
 
 ### Features
