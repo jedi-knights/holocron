@@ -11,7 +11,7 @@
 # that were never copied in. Caching comes from BuildKit cache mounts
 # below instead, which survive source changes and do not drift.
 
-FROM golang:1.23-alpine AS build
+FROM golang:1.25-alpine AS build
 WORKDIR /src
 
 COPY . .

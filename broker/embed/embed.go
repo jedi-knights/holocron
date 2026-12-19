@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/jedi-knights/holocron/broker/inproc"
+	"github.com/jedi-knights/holocron/broker/internal/audit"
 	"github.com/jedi-knights/holocron/broker/internal/auth"
 	"github.com/jedi-knights/holocron/broker/internal/broker"
 	"github.com/jedi-knights/holocron/broker/internal/cluster"
@@ -864,12 +865,14 @@ func (b *Broker) WaitForLeader(timeout time.Duration) error {
 type ListenOption func(*listenOpts)
 
 type listenOpts struct {
-	tlsConfig     *tls.Config
-	apiKeys       []string
-	verifier      auth.TokenVerifier
-	quotas        map[string]server.Quota
-	accountQuotas map[string]server.Quota
-	accountLimits map[string]server.AccountLimits
+	tlsConfig       *tls.Config
+	apiKeys         []string
+	verifier        auth.TokenVerifier
+	quotas          map[string]server.Quota
+	accountQuotas   map[string]server.Quota
+	accountLimits   map[string]server.AccountLimits
+	auditEmitter    audit.Emitter
+	auditAggregator *audit.Aggregator
 }
 
 // WithTLS wraps the broker's wire-protocol listener in TLS using the
@@ -936,6 +939,21 @@ func WithAccountQuotas(quotas map[string]Quota) ListenOption {
 // callers can build per-account resource caps without importing
 // internal/. A zero field means "unlimited on that axis."
 type AccountLimits = server.AccountLimits
+
+// WithAudit wires ADR-0018 audit emission into the broker's wire
+// surface. emitter handles the low-volume topic.* events directly;
+// aggregator folds the hot message.* path into per-window events
+// (ADR-0006 §3). Nil arguments are safe — a nil emitter discards
+// topic events, a nil aggregator makes the hot path a no-op. The
+// composition root (cmd/holocrond) derives both from
+// HOLOCRON_AUDIT_DSN + HOLOCRON_AUDIT_WINDOW_MS +
+// HOLOCRON_AUDIT_WINDOW_MESSAGES.
+func WithAudit(emitter audit.Emitter, aggregator *audit.Aggregator) ListenOption {
+	return func(o *listenOpts) {
+		o.auditEmitter = emitter
+		o.auditAggregator = aggregator
+	}
+}
 
 // WithAccountLimits caps how much capacity a tenant account can own.
 // Enforcement fires at CreateTopic: the server counts the caller
@@ -1007,6 +1025,13 @@ func (b *Broker) Listen(addr string, opts ...ListenOption) (string, error) {
 	}
 	if len(cfg.accountLimits) > 0 {
 		srv.SetAccountLimits(cfg.accountLimits)
+	}
+	// Wire audit after every other server knob so a mis-ordered
+	// SetAudit cannot end up shadowed by a later setter. Safe with
+	// nil arguments — the server handles both the no-emitter and
+	// no-aggregator cases gracefully.
+	if cfg.auditEmitter != nil || cfg.auditAggregator != nil {
+		srv.SetAudit(cfg.auditEmitter, cfg.auditAggregator)
 	}
 	b.srv = srv
 	b.mu.Unlock()

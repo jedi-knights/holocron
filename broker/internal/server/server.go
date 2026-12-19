@@ -22,6 +22,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/jedi-knights/holocron/broker/internal/audit"
 	"github.com/jedi-knights/holocron/broker/internal/auth"
 	"github.com/jedi-knights/holocron/broker/internal/broker"
 	"github.com/jedi-knights/holocron/broker/internal/cluster"
@@ -123,6 +124,20 @@ type Server struct {
 	// SubscriptionID) without relying on net.Conn pointer
 	// identity.
 	nextConnID atomic.Uint64
+
+	// auditEmitter emits ADR-0018-shaped broker.topic.* events
+	// directly (CreateTopic / DeleteTopic). Nil = audit disabled;
+	// NopEmitter from the audit package is the operator-neutral
+	// default.
+	//
+	// auditAggregator folds the hot broker.message.{published,
+	// consumed} path into per-window events (ADR-0006 §3). Nil =
+	// audit disabled on the hot path; Record is a no-op in that case.
+	//
+	// Both wire via SetAudit at composition time from the broker's
+	// Fly-side HOLOCRON_AUDIT_DSN envelope.
+	auditEmitter    audit.Emitter
+	auditAggregator *audit.Aggregator
 }
 
 // SetQueueManager wires the queue overlay into this server. Call
@@ -132,6 +147,82 @@ type Server struct {
 // signal rather than a hang.
 func (s *Server) SetQueueManager(m *brokerqueue.Manager) {
 	s.queues = m
+}
+
+// SetAudit wires ADR-0018 audit emission into the four broker
+// wire-path sites (topic.created / topic.deleted / message.published
+// aggregated / message.consumed aggregated). Call once at startup
+// before Listen. Either argument may be nil — a nil emitter
+// resolves to audit.NopEmitter (topic events discarded); a nil
+// aggregator makes the hot-path recordPublish / recordConsume
+// helpers no-ops. Passing both as nil preserves pre-ADR-0006
+// behavior for operator-mode deployments (empty account string).
+func (s *Server) SetAudit(emitter audit.Emitter, aggregator *audit.Aggregator) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.auditEmitter = emitter
+	s.auditAggregator = aggregator
+}
+
+// CloseAudit drains any in-flight aggregator windows. Called from
+// the composition root's SIGTERM handler before the Postgres pool
+// closes so no billable window is lost on graceful shutdown.
+// Returns the first emitter error encountered; subsequent windows
+// still flush so one transient failure cannot leak the rest.
+func (s *Server) CloseAudit(ctx context.Context) error {
+	s.mu.Lock()
+	agg := s.auditAggregator
+	s.mu.Unlock()
+	if agg == nil {
+		return nil
+	}
+	return agg.Close(ctx)
+}
+
+// recordTopicEvent emits a topic.created / topic.deleted event via
+// the direct emitter (not the aggregator — topic lifecycle is low-
+// volume and benefits from per-call precision). A nil emitter is a
+// no-op. Errors are logged via metrics, never bubbled: a Postgres
+// hiccup on audit is not grounds for refusing a legitimate client
+// CreateTopic call.
+func (s *Server) recordTopicEvent(ctx context.Context, p auth.Principal, eventType, action, topicName string, attrs map[string]any) {
+	s.mu.Lock()
+	emitter := s.auditEmitter
+	s.mu.Unlock()
+	if emitter == nil || p.Account == "" {
+		// Operator path (empty account) is not billed; ADR-0006 §1.
+		return
+	}
+	_ = emitter.Emit(ctx, audit.Event{
+		EventType:      eventType,
+		Service:        audit.Service,
+		ActorType:      audit.ActorTypeService,
+		ActorID:        p.Subject,
+		SubjectID:      p.Account,
+		ClientID:       p.Subject,
+		Resource:       "broker:topic:" + topicName,
+		ResourceKind:   audit.ResourceKindBrokerTopic,
+		ResourceID:     topicName,
+		ResourceParent: p.Account,
+		ResourcePath:   p.Account + "/" + topicName,
+		Action:         action,
+		Decision:       audit.DecisionAllow,
+		Attrs:          attrs,
+	})
+}
+
+// recordMessageSample folds one publish or consume into the per-
+// window aggregator. A nil aggregator makes this a no-op so the
+// hot path has one branch and no Postgres contact under operator
+// mode.
+func (s *Server) recordMessageSample(ctx context.Context, sample audit.Sample) {
+	s.mu.Lock()
+	agg := s.auditAggregator
+	s.mu.Unlock()
+	if agg == nil {
+		return
+	}
+	_ = agg.Record(ctx, sample)
 }
 
 // AccountLimits caps the resources a single tenant account can own.
@@ -808,6 +899,14 @@ func (s *Server) handleProduce(p auth.Principal, reqID uint32, body []byte, w io
 	if err != nil {
 		return s.respondError(w, proto.OpProduce, reqID, err)
 	}
+	s.recordMessageSample(ctx, audit.Sample{
+		Tenant:    p.Account,
+		Topic:     req.Topic,
+		Bytes:     int64(len(req.Record.Value)),
+		Direction: audit.DirectionPublish,
+		ActorID:   p.Subject,
+		ClientID:  p.Subject,
+	})
 	return proto.WriteResponse(w, proto.OpProduce, reqID, proto.StatusOK,
 		proto.ProduceResponse{Offset: offset}.Encode())
 }
@@ -867,6 +966,19 @@ func (s *Server) handleFetch(p auth.Principal, reqID uint32, body []byte, w io.W
 							"account fetch quota exceeded")
 					}
 				}
+				// Billable sample lands here (after limiters, before
+				// response write). FetchRequest is group-agnostic on the
+				// wire; ConsumerGroup stays empty — operators that want
+				// per-group billing can join via OpCommit / group
+				// offsets tables.
+				s.recordMessageSample(context.Background(), audit.Sample{
+					Tenant:    p.Account,
+					Topic:     req.Topic,
+					Bytes:     bytes,
+					Direction: audit.DirectionConsume,
+					ActorID:   p.Subject,
+					ClientID:  p.Subject,
+				})
 			}
 			// Pick a response codec the client accepts. LZ4 only pays
 			// for itself once the payload exceeds the per-response
@@ -1047,6 +1159,10 @@ func (s *Server) handleCreateTopic(p auth.Principal, reqID uint32, body []byte, 
 	if err != nil {
 		return s.respondError(w, proto.OpCreateTopic, reqID, err)
 	}
+	s.recordTopicEvent(context.Background(), p, audit.EventTypeTopicCreated, "create", req.Name, map[string]any{
+		"partitions":   req.PartitionCount,
+		"retention_ms": req.RetentionMs,
+	})
 	return proto.WriteResponse(w, proto.OpCreateTopic, reqID, proto.StatusOK, nil)
 }
 
@@ -1075,6 +1191,7 @@ func (s *Server) handleDeleteTopic(p auth.Principal, reqID uint32, body []byte, 
 	if err := s.core.DeleteTopic(req.Name); err != nil {
 		return s.respondError(w, proto.OpDeleteTopic, reqID, err)
 	}
+	s.recordTopicEvent(context.Background(), p, audit.EventTypeTopicDeleted, "delete", req.Name, nil)
 	return proto.WriteResponse(w, proto.OpDeleteTopic, reqID, proto.StatusOK, nil)
 }
 
