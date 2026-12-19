@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.150.0 (2026-12-19)
+
+### Features
+
+- **broker:** ADR-0018 audit emission at wire-protocol sites (ADR-0006 steps 1-3) (be61829)
+
 ## 0.149.1 (2026-12-17)
 
 ### Bug Fixes
