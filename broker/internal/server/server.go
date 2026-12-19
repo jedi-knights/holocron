@@ -30,6 +30,7 @@ import (
 	"github.com/jedi-knights/holocron/broker/internal/log"
 	"github.com/jedi-knights/holocron/broker/internal/metrics"
 	brokerqueue "github.com/jedi-knights/holocron/broker/internal/queue"
+	"github.com/jedi-knights/holocron/broker/internal/tenantstatus"
 	"github.com/jedi-knights/holocron/broker/internal/topic"
 	"github.com/jedi-knights/holocron/proto"
 )
@@ -138,6 +139,14 @@ type Server struct {
 	// Fly-side HOLOCRON_AUDIT_DSN envelope.
 	auditEmitter    audit.Emitter
 	auditAggregator *audit.Aggregator
+
+	// tenantStatus enforces the subscription-state side of
+	// connection authz (ADR-0006 §6). Nil disables the check — the
+	// operator path (empty account claim) and pre-portal deploys
+	// keep working. Wired via SetTenantStatusChecker at composition
+	// time from the HOLOCRON_PROVISIONING_LISTEN / audit pool
+	// envelope.
+	tenantStatus tenantstatus.Checker
 }
 
 // SetQueueManager wires the queue overlay into this server. Call
@@ -162,6 +171,18 @@ func (s *Server) SetAudit(emitter audit.Emitter, aggregator *audit.Aggregator) {
 	defer s.mu.Unlock()
 	s.auditEmitter = emitter
 	s.auditAggregator = aggregator
+}
+
+// SetTenantStatusChecker wires the ADR-0006 §6 grace/cancel gate
+// into the handshake path. Call once at startup before Listen.
+// A nil checker preserves pre-portal behavior — the gate is
+// skipped and the server admits every authenticated handshake as
+// before. Operator-mode connections (empty Principal.Account) also
+// bypass regardless; the gate only fires for non-empty tenants.
+func (s *Server) SetTenantStatusChecker(c tenantstatus.Checker) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.tenantStatus = c
 }
 
 // CloseAudit drains any in-flight aggregator windows. Called from
@@ -794,7 +815,39 @@ func (s *Server) handshake(r io.Reader, w io.Writer) (auth.Principal, proto.Hand
 		_ = proto.WriteErrorResponse(w, op, reqID, proto.StatusUnauthorized, err.Error())
 		return auth.Principal{}, proto.HandshakeRequest{}, fmt.Errorf("handshake: %w", err)
 	}
+	if err := s.gateTenantStatus(principal); err != nil {
+		_ = proto.WriteErrorResponse(w, op, reqID, proto.StatusPaymentRequired, err.Error())
+		return auth.Principal{}, proto.HandshakeRequest{}, fmt.Errorf("handshake: %w", err)
+	}
 	return principal, hs, proto.WriteResponse(w, op, reqID, proto.StatusOK, []byte{hs.Version})
+}
+
+// gateTenantStatus runs the ADR-0006 §6 subscription-state check.
+// Returns nil (admit) when:
+//   - no Checker is wired (pre-portal / operator deploys)
+//   - Principal.Account is empty (operator path, ADR-0006 §1)
+//   - the Checker returns nil
+//
+// Otherwise returns the Checker's error unchanged so the caller can
+// errors.Is against ErrCanceled / ErrPastGrace / ErrUnknownTenant
+// in tests. Split from handshake so the gocyclo budget stays flat.
+func (s *Server) gateTenantStatus(p auth.Principal) error {
+	s.mu.Lock()
+	checker := s.tenantStatus
+	s.mu.Unlock()
+	if checker == nil || p.Account == "" {
+		return nil
+	}
+	tenantID, err := tenantstatus.ParseTenantID(p.Account)
+	if err != nil {
+		return err
+	}
+	// A 2s budget caps the handshake-blocking lookup — on a slow
+	// Postgres the client sees a prompt StatusPaymentRequired with
+	// an operator-actionable error rather than a connection hang.
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	return checker.CheckAllowed(ctx, tenantID, time.Now().UTC())
 }
 
 func (s *Server) dispatch(op proto.OpCode, reqID uint32, p auth.Principal, body []byte, w io.Writer, connID uint64) error {
