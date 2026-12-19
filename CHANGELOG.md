@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.153.0 (2026-12-19)
+
+### Features
+
+- **broker:** gate handshake on broker_tenants grace/cancel (ADR-0006 §6) (66a3d75)
+
 ## 0.152.0 (2026-12-19)
 
 ### Features
