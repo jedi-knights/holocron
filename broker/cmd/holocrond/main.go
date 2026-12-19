@@ -29,6 +29,7 @@ import (
 	"github.com/jedi-knights/holocron/broker/embed"
 	"github.com/jedi-knights/holocron/broker/internal/audit"
 	"github.com/jedi-knights/holocron/broker/internal/auth"
+	"github.com/jedi-knights/holocron/broker/internal/portalauth"
 	"github.com/jedi-knights/holocron/broker/internal/provisioning"
 	"github.com/jedi-knights/holocron/broker/internal/subscriptionevent"
 	"github.com/jedi-knights/holocron/broker/internal/tenantstatus"
@@ -86,6 +87,8 @@ func run(args []string) error {
 	auditWindowMessages := fs.Int("audit-window-messages", intEnvOrDefault("HOLOCRON_AUDIT_WINDOW_MESSAGES", 10_000), "per-window message cap for broker.message.* aggregation (ADR-0006 §3)")
 	provisioningListen := fs.String("provisioning-listen", envOrDefault("HOLOCRON_PROVISIONING_LISTEN", ""), "TCP address for the portal /internal/provision endpoint on Fly 6PN (empty disables; conventional value is :9095)")
 	provisioningWireEndpoint := fs.String("provisioning-wire-endpoint", envOrDefault("HOLOCRON_PROVISIONING_WIRE_ENDPOINT", ""), "public wire endpoint returned to portal callers (e.g. jk-holocron.fly.dev:9092); required when --provisioning-listen is set")
+	provisioningJWKSURL := fs.String("provisioning-auth-jwks-url", envOrDefault("HOLOCRON_PROVISIONING_AUTH_JWKS_URL", ""), "JWKS URL for the portal:provision scope gate on /internal/* (required when --provisioning-listen is set)")
+	provisioningAudience := fs.String("provisioning-auth-audience", envOrDefault("HOLOCRON_PROVISIONING_AUTH_AUDIENCE", ""), "audience claim the portal:provision JWT must carry (required when --provisioning-listen is set)")
 	adminListen := fs.String("admin-listen", envOrDefault("HOLOCRON_ADMIN_LISTEN", ""), "TCP address to serve the read-only JSON inspection API on (empty disables; conventional value is :9094)")
 	adminTLSCert := fs.String("admin-tls-cert", envOrDefault("HOLOCRON_ADMIN_TLS_CERT", ""), "PEM cert chain for the inspection API (presence enables TLS)")
 	adminTLSKey := fs.String("admin-tls-key", envOrDefault("HOLOCRON_ADMIN_TLS_KEY", ""), "PEM private key matching --admin-tls-cert")
@@ -235,7 +238,13 @@ func run(args []string) error {
 	// the same pool audit uses — one DSN, one pool, two tables.
 	// Empty HOLOCRON_PROVISIONING_LISTEN disables; set-without-DSN
 	// is an operator error we fail loudly on.
-	provisioningSrv, err := setupProvisioning(*provisioningListen, *provisioningWireEndpoint, auditPool)
+	provisioningSrv, err := setupProvisioning(provisioningParams{
+		listenAddr:   *provisioningListen,
+		wireEndpoint: *provisioningWireEndpoint,
+		jwksURL:      *provisioningJWKSURL,
+		audience:     *provisioningAudience,
+		pool:         auditPool,
+	})
 	if err != nil {
 		_ = b.Close()
 		return fmt.Errorf("provisioning: %w", err)
@@ -818,35 +827,44 @@ func auditDescription(e audit.Emitter) string {
 	return "postgres"
 }
 
+// provisioningParams bundles the env-derived inputs to
+// setupProvisioning. Named struct keeps the call site legible as
+// the flag set grew past the three-arg threshold.
+type provisioningParams struct {
+	listenAddr   string
+	wireEndpoint string
+	jwksURL      string
+	audience     string
+	pool         *pgxpool.Pool
+}
+
 // setupProvisioning wires the portal /internal/provision listener
-// (ADR-0006 §5) when `--provisioning-listen` is set. Returns (nil, nil)
-// when the flag is empty so operators can run without the portal
-// wiring. A set listen flag without an audit pool is an operator
-// error — the handler needs Postgres for broker_tenants.
+// (ADR-0006 §5) when `--provisioning-listen` is set. Returns
+// (nil, nil) when the flag is empty so operators can run without
+// the portal wiring. A set listen flag without an audit pool /
+// wire endpoint / JWKS URL / audience is an operator error — the
+// handlers need Postgres for broker_tenants, and the JWT middleware
+// needs both a key source and an audience.
 //
 // The returned *http.Server is started by the caller on a goroutine.
 // Shutdown is the caller's responsibility, before the pool closes,
 // so a serving request cannot attempt an INSERT on a torn-down pool.
-func setupProvisioning(listenAddr, wireEndpoint string, pool *pgxpool.Pool) (*http.Server, error) {
-	if listenAddr == "" {
+func setupProvisioning(p provisioningParams) (*http.Server, error) {
+	if p.listenAddr == "" {
 		return nil, nil //nolint:nilnil // documented degradation path
 	}
-	if pool == nil {
-		return nil, errors.New("--provisioning-listen requires --audit-dsn to be set (one pool serves both audit_events and broker_tenants)")
-	}
-	if wireEndpoint == "" {
-		return nil, errors.New("--provisioning-listen requires --provisioning-wire-endpoint")
+	if err := validateProvisioningParams(p); err != nil {
+		return nil, err
 	}
 	migrationCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	if err := provisioning.Migrate(migrationCtx, pool); err != nil {
+	if err := provisioning.Migrate(migrationCtx, p.pool); err != nil {
 		return nil, fmt.Errorf("migrate broker_tenants: %w", err)
 	}
-	store := provisioning.NewPostgresTenantStore(pool)
 	logger := logging.New(logging.Config{})
-	handler, err := provisioning.New(provisioning.Config{
-		Store:        store,
-		WireEndpoint: wireEndpoint,
+	provisionHandler, err := provisioning.New(provisioning.Config{
+		Store:        provisioning.NewPostgresTenantStore(p.pool),
+		WireEndpoint: p.wireEndpoint,
 		Logger:       logger,
 	})
 	if err != nil {
@@ -856,20 +874,55 @@ func setupProvisioning(listenAddr, wireEndpoint string, pool *pgxpool.Pool) (*ht
 	// same Postgres pool — one JWT scope, one trust boundary, one
 	// mux. Updater reads/writes broker_tenants.grace_until +
 	// canceled_at (ADR-0006 §6).
-	lifecycleUpdater := subscriptionevent.NewPostgresTenantLifecycleUpdater(pool)
 	lifecycleHandler, err := subscriptionevent.New(subscriptionevent.Config{
-		Updater: lifecycleUpdater,
+		Updater: subscriptionevent.NewPostgresTenantLifecycleUpdater(p.pool),
 		Logger:  logger,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("build subscription-event handler: %w", err)
 	}
+	// Both handlers go behind the portal:provision scope gate
+	// before mux registration, so an unauthenticated request
+	// cannot reach the Postgres path even on a mis-routed URL.
+	ks, err := portalauth.NewJWKSKeySource(p.jwksURL, 1*time.Hour)
+	if err != nil {
+		return nil, fmt.Errorf("portal JWKS: %w", err)
+	}
+	gate, err := portalauth.New(portalauth.Config{
+		KeySource:        ks,
+		ExpectedAudience: p.audience,
+		Logger:           logger,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("portal middleware: %w", err)
+	}
+	wrap := gate.RequireScope(portalauth.RequiredScope)
 	mux := http.NewServeMux()
-	mux.Handle("POST /internal/provision", handler)
-	mux.Handle("POST /internal/subscription_event", lifecycleHandler)
+	mux.Handle("POST /internal/provision", wrap(provisionHandler))
+	mux.Handle("POST /internal/subscription_event", wrap(lifecycleHandler))
 	return &http.Server{
-		Addr:              listenAddr,
+		Addr:              p.listenAddr,
 		Handler:           mux,
 		ReadHeaderTimeout: 5 * time.Second,
 	}, nil
+}
+
+// validateProvisioningParams enforces the required-field invariants
+// for setupProvisioning. Split so setupProvisioning stays under the
+// gocyclo cap and each error message points at a single actionable
+// env var.
+func validateProvisioningParams(p provisioningParams) error {
+	if p.pool == nil {
+		return errors.New("--provisioning-listen requires --audit-dsn to be set (one pool serves both audit_events and broker_tenants)")
+	}
+	if p.wireEndpoint == "" {
+		return errors.New("--provisioning-listen requires --provisioning-wire-endpoint")
+	}
+	if p.jwksURL == "" {
+		return errors.New("--provisioning-listen requires --provisioning-auth-jwks-url")
+	}
+	if p.audience == "" {
+		return errors.New("--provisioning-listen requires --provisioning-auth-audience")
+	}
+	return nil
 }
