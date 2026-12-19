@@ -247,8 +247,15 @@ const (
 	StatusNotLeader        Status = 0x40
 	StatusUnauthorized     Status = 0x50
 	StatusForbidden        Status = 0x51
-	StatusRateLimited      Status = 0x60
-	StatusInternal         Status = 0xFF
+	// StatusPaymentRequired signals a tenant whose subscription is
+	// in a terminal or past-grace state (architecture ADR-0006 §6).
+	// Returned on the handshake response so the SDK can surface
+	// "subscription past due" directly rather than treating the
+	// close as a generic network error. In-flight connections are
+	// not torn down — only new handshakes are refused.
+	StatusPaymentRequired Status = 0x52
+	StatusRateLimited     Status = 0x60
+	StatusInternal        Status = 0xFF
 )
 
 // ProtocolError is returned by client code when the broker reports a

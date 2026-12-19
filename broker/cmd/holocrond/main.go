@@ -31,6 +31,7 @@ import (
 	"github.com/jedi-knights/holocron/broker/internal/auth"
 	"github.com/jedi-knights/holocron/broker/internal/provisioning"
 	"github.com/jedi-knights/holocron/broker/internal/subscriptionevent"
+	"github.com/jedi-knights/holocron/broker/internal/tenantstatus"
 	"github.com/jedi-knights/holocron/broker/internal/tlsconfig"
 )
 
@@ -263,6 +264,14 @@ func run(args []string) error {
 		}
 		if auditEmitter != nil || auditAgg != nil {
 			listenOpts = append(listenOpts, embed.WithAudit(auditEmitter, auditAgg))
+		}
+		// Tenant-status gate (ADR-0006 §6) reuses the audit pool —
+		// it reads the same broker_tenants rows the /internal/provision
+		// handler writes. Nil pool → no gate; operator-mode deploys
+		// and pre-portal setups keep their existing admit-every-
+		// handshake posture.
+		if auditPool != nil {
+			listenOpts = append(listenOpts, embed.WithTenantStatusChecker(tenantstatus.NewPostgresChecker(auditPool)))
 		}
 		addr, err := b.Listen(*listen, listenOpts...)
 		if err != nil {

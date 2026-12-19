@@ -31,6 +31,7 @@ import (
 	"github.com/jedi-knights/holocron/broker/internal/server"
 	"github.com/jedi-knights/holocron/broker/internal/session"
 	"github.com/jedi-knights/holocron/broker/internal/storage"
+	"github.com/jedi-knights/holocron/broker/internal/tenantstatus"
 	"github.com/jedi-knights/holocron/broker/internal/topic"
 	"github.com/jedi-knights/holocron/proto"
 	"github.com/jedi-knights/holocron/sdk"
@@ -873,6 +874,7 @@ type listenOpts struct {
 	accountLimits   map[string]server.AccountLimits
 	auditEmitter    audit.Emitter
 	auditAggregator *audit.Aggregator
+	tenantStatus    tenantstatus.Checker
 }
 
 // WithTLS wraps the broker's wire-protocol listener in TLS using the
@@ -955,6 +957,16 @@ func WithAudit(emitter audit.Emitter, aggregator *audit.Aggregator) ListenOption
 	}
 }
 
+// WithTenantStatusChecker wires the ADR-0006 §6 subscription-state
+// gate into the handshake path. A nil Checker is a no-op — the
+// server admits every authenticated handshake as before. Operator-
+// mode connections (empty Principal.Account) also bypass regardless.
+// Composition root derives the checker from the same pool as audit
+// + provisioning so one DSN drives every portal-adjacent surface.
+func WithTenantStatusChecker(c tenantstatus.Checker) ListenOption {
+	return func(o *listenOpts) { o.tenantStatus = c }
+}
+
 // WithAccountLimits caps how much capacity a tenant account can own.
 // Enforcement fires at CreateTopic: the server counts the caller
 // account's existing topics and sums their partitions, and rejects
@@ -1032,6 +1044,9 @@ func (b *Broker) Listen(addr string, opts ...ListenOption) (string, error) {
 	// no-aggregator cases gracefully.
 	if cfg.auditEmitter != nil || cfg.auditAggregator != nil {
 		srv.SetAudit(cfg.auditEmitter, cfg.auditAggregator)
+	}
+	if cfg.tenantStatus != nil {
+		srv.SetTenantStatusChecker(cfg.tenantStatus)
 	}
 	b.srv = srv
 	b.mu.Unlock()
