@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.154.0 (2026-12-19)
+
+### Features
+
+- **broker:** JWT portal:provision scope middleware for /internal/* (e0ba8d6)
+
 ## 0.153.0 (2026-12-19)
 
 ### Features
