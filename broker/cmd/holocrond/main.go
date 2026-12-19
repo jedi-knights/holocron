@@ -30,6 +30,7 @@ import (
 	"github.com/jedi-knights/holocron/broker/internal/audit"
 	"github.com/jedi-knights/holocron/broker/internal/auth"
 	"github.com/jedi-knights/holocron/broker/internal/provisioning"
+	"github.com/jedi-knights/holocron/broker/internal/subscriptionevent"
 	"github.com/jedi-knights/holocron/broker/internal/tlsconfig"
 )
 
@@ -833,16 +834,30 @@ func setupProvisioning(listenAddr, wireEndpoint string, pool *pgxpool.Pool) (*ht
 		return nil, fmt.Errorf("migrate broker_tenants: %w", err)
 	}
 	store := provisioning.NewPostgresTenantStore(pool)
+	logger := logging.New(logging.Config{})
 	handler, err := provisioning.New(provisioning.Config{
 		Store:        store,
 		WireEndpoint: wireEndpoint,
-		Logger:       logging.New(logging.Config{}),
+		Logger:       logger,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("build provisioning handler: %w", err)
 	}
+	// Subscription-event handler shares the same listener and the
+	// same Postgres pool — one JWT scope, one trust boundary, one
+	// mux. Updater reads/writes broker_tenants.grace_until +
+	// canceled_at (ADR-0006 §6).
+	lifecycleUpdater := subscriptionevent.NewPostgresTenantLifecycleUpdater(pool)
+	lifecycleHandler, err := subscriptionevent.New(subscriptionevent.Config{
+		Updater: lifecycleUpdater,
+		Logger:  logger,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("build subscription-event handler: %w", err)
+	}
 	mux := http.NewServeMux()
 	mux.Handle("POST /internal/provision", handler)
+	mux.Handle("POST /internal/subscription_event", lifecycleHandler)
 	return &http.Server{
 		Addr:              listenAddr,
 		Handler:           mux,
