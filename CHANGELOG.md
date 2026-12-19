@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.152.0 (2026-12-19)
+
+### Features
+
+- **broker:** accept portal subscription-lifecycle events via /internal/subscription_event (d3f364d)
+
 ## 0.151.0 (2026-12-19)
 
 ### Features
