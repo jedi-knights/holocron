@@ -81,6 +81,13 @@ type walRecord struct {
 	// keys stay as short as the rest of this struct's; proto is
 	// not given cbor tags for one storage backend's benefit.
 	Headers []walHeader `cbor:"h,omitempty"`
+	// Group carries the message group on walOpPublished and
+	// walOpDelivered. Empty means ungrouped — the pre-affinity
+	// behavior, so old WAL files replay unchanged. Losing this on
+	// recovery would silently downgrade an ordered queue to an
+	// unordered one, which is why it is persisted rather than
+	// reconstructed.
+	Group string `cbor:"g,omitempty"`
 	// DeliveryID + Consumer + DeadlineAt + DeliveryCount carry the
 	// Delivery on walOpDelivered.
 	DeliveryID    DeliveryID `cbor:"id,omitempty"`
@@ -362,6 +369,28 @@ func snapshotWAL(dir, name string, q *queueState) error {
 			return fmt.Errorf("queue wal: snapshot published: %w", err)
 		}
 	}
+	for _, g := range q.groupOrder {
+		gs, ok := q.groups[g]
+		if !ok {
+			continue
+		}
+		for _, pr := range gs.pending {
+			if err := write(walRecord{
+				Op:            walOpPublished,
+				Queue:         q.name,
+				Key:           pr.record.Key,
+				Value:         pr.record.Value,
+				Timestamp:     pr.record.Timestamp,
+				DeliveryCount: pr.deliveries,
+				Group:         g,
+				Headers:       headersToWAL(pr.record.Headers),
+			}); err != nil {
+				_ = f.Close()
+				_ = os.Remove(tmp)
+				return fmt.Errorf("queue wal: snapshot grouped published: %w", err)
+			}
+		}
+	}
 	for _, dr := range q.delayed {
 		if err := write(walRecord{
 			Op:            walOpPublished,
@@ -372,6 +401,7 @@ func snapshotWAL(dir, name string, q *queueState) error {
 			DeliveryCount: dr.deliveries,
 			VisibleAt:     dr.visibleAt,
 			Headers:       headersToWAL(dr.record.Headers),
+			Group:         dr.group,
 		}); err != nil {
 			_ = f.Close()
 			_ = os.Remove(tmp)
@@ -390,6 +420,7 @@ func snapshotWAL(dir, name string, q *queueState) error {
 			Timestamp:     d.Record.Timestamp,
 			DeliveryCount: d.DeliveryCount - 1,
 			Headers:       headersToWAL(d.Record.Headers),
+			Group:         d.MessageGroup,
 		}); err != nil {
 			_ = f.Close()
 			_ = os.Remove(tmp)
@@ -402,6 +433,7 @@ func snapshotWAL(dir, name string, q *queueState) error {
 			Consumer:      d.Consumer,
 			DeadlineAt:    d.DeadlineAt,
 			DeliveryCount: d.DeliveryCount,
+			Group:         d.MessageGroup,
 		}); err != nil {
 			_ = f.Close()
 			_ = os.Remove(tmp)

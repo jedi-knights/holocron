@@ -2049,6 +2049,18 @@ type QueueConsumeResponse struct {
 	DeliveryCount       int32
 	DeadlineAtUnixNanos int64 // zero when the queue has no visibility timeout
 	Record              Record
+	// MessageGroup is the delivery's message group, or "" when the
+	// record was published without one. Encoded as an elided
+	// optional trailer: an ungrouped response is byte-identical to
+	// the pre-affinity encoding, so pre-affinity decoders keep
+	// working and post-affinity decoders tolerate the absence.
+	//
+	// It is carried explicitly rather than read back off
+	// Record.Headers because the queue WAL does not persist
+	// headers — after a broker restart the inbound
+	// holocron.queue.group header is gone while the group itself,
+	// which the WAL does persist, is not.
+	MessageGroup string
 }
 
 func (r QueueConsumeResponse) Encode() []byte {
@@ -2062,7 +2074,10 @@ func (r QueueConsumeResponse) Encode() []byte {
 	b = binary.BigEndian.AppendUint32(b, uint32(r.DeliveryCount))
 	b = binary.BigEndian.AppendUint64(b, uint64(r.DeadlineAtUnixNanos))
 	b = encodeRecord(b, r.Record)
-	return b
+	if r.MessageGroup == "" {
+		return b
+	}
+	return encodeString(b, r.MessageGroup)
 }
 
 func DecodeQueueConsumeResponse(b []byte) (QueueConsumeResponse, error) {
@@ -2081,9 +2096,18 @@ func DecodeQueueConsumeResponse(b []byte) (QueueConsumeResponse, error) {
 	dc := int32(binary.BigEndian.Uint32(b[8:12]))
 	deadline := int64(binary.BigEndian.Uint64(b[12:20]))
 	b = b[20:]
-	rec, _, err := decodeRecord(b)
+	rec, n, err := decodeRecord(b)
 	if err != nil {
 		return QueueConsumeResponse{}, fmt.Errorf("proto: QueueConsumeResponse record: %w", err)
+	}
+	// Optional MessageGroup trailer. Absent (no bytes left) means
+	// ungrouped, which is the pre-affinity encoding.
+	group := ""
+	if rest := b[n:]; len(rest) > 0 {
+		group, _, err = decodeString(rest)
+		if err != nil {
+			return QueueConsumeResponse{}, fmt.Errorf("proto: QueueConsumeResponse message group: %w", err)
+		}
 	}
 	return QueueConsumeResponse{
 		HasMessage:          true,
@@ -2091,6 +2115,7 @@ func DecodeQueueConsumeResponse(b []byte) (QueueConsumeResponse, error) {
 		DeliveryCount:       dc,
 		DeadlineAtUnixNanos: deadline,
 		Record:              rec,
+		MessageGroup:        group,
 	}, nil
 }
 

@@ -22,6 +22,11 @@ type QueueDelivery struct {
 	// available for redelivery to another consumer. Zero value
 	// means the queue has no visibility timeout configured.
 	DeadlineAt time.Time
+	// MessageGroup is the group this delivery belongs to, or "" if
+	// the record was published without one. While it is non-empty
+	// and this delivery is outstanding, the broker withholds the
+	// rest of the group from every consumer.
+	MessageGroup string
 }
 
 // QueueCreateOptions configures a new queue at CreateQueue time.
@@ -100,6 +105,14 @@ type PublishOptions struct {
 	// The broker rejects negative delays and delays beyond its
 	// configured maximum (24h) rather than clamping them.
 	Delay time.Duration
+	// MessageGroup requests per-group delivery affinity: while any
+	// message of this group is in flight, the broker withholds the
+	// group's remaining messages from every consumer, so the group
+	// is delivered strictly in order even under competing
+	// consumers. Distinct groups still deliver in parallel, so
+	// ordering costs throughput only within a group. Empty means
+	// unordered competing-consumer delivery, which costs nothing.
+	MessageGroup string
 }
 
 // PublishOption configures one queue publish. Options are applied in
@@ -119,9 +132,43 @@ func WithDelay(d time.Duration) PublishOption {
 	return func(o *PublishOptions) { o.Delay = d }
 }
 
+// WithMessageGroup tags the record with a message group, giving the
+// SQS FIFO MessageGroupId guarantee: strict in-order delivery within
+// the group, parallel delivery across groups. This matches SQS's
+// semantics, not its throughput engineering — one group's rate is
+// bounded by round-trip ack latency, since only one of its messages
+// is in flight at a time. Scale ordered delivery by adding groups.
+//
+// Choosing between this and the log tier: if you need ordering and
+// nothing else, a log topic with a keyed partitioner is the better
+// tool (cheaper, replayable, higher throughput). Reach for a message
+// group when you need ordering AND the queue tier's visibility
+// timeout, delivery counts, and dead-letter routing in one primitive.
+//
+// Transports carry the group to the broker as the reserved
+// holocron.queue.group record header, so this works identically over
+// the in-process and network transports with no new opcode.
+func WithMessageGroup(id string) PublishOption {
+	return func(o *PublishOptions) { o.MessageGroup = id }
+}
+
 // ResolvePublishOptions applies opts in order and returns the result.
 // Exported for QueueTransport implementations, which need the resolved
 // values to build their wire request.
+// StampPublishOptions returns r with the reserved headers that carry
+// o's wire-visible options appended. Transports call it so the group
+// reaches the broker identically in-process and over the network;
+// without it the two transports would disagree on whether a consumer
+// sees the inbound group header.
+func StampPublishOptions(r proto.Record, o PublishOptions) proto.Record {
+	if o.MessageGroup == "" {
+		return r
+	}
+	r.Headers = append(r.Headers,
+		proto.Header{Key: proto.HeaderQueueGroup, Value: []byte(o.MessageGroup)})
+	return r
+}
+
 func ResolvePublishOptions(opts ...PublishOption) PublishOptions {
 	var o PublishOptions
 	for _, opt := range opts {

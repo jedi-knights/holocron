@@ -718,6 +718,66 @@ func buildExamples() []example {
 				"DelayMs":   900000,
 			},
 		},
+		{
+			name:  "QueuePublishRequest+MessageGroup",
+			about: "Same publish tagged with message group \"cust-7\" for per-group delivery affinity (SQS FIFO MessageGroupId parity). The group rides as the reserved holocron.queue.group record header, NOT as a request trailer — the DelayMs note above is why: a second bare trailer on this request would be ambiguous once the first one elides. Any SDK can request affinity by appending this header.",
+			bytes: proto.QueuePublishRequest{
+				Queue: "orders",
+				Record: proto.Record{
+					Key:     []byte("order-1"),
+					Value:   []byte("{\"id\":1}"),
+					Headers: []proto.Header{{Key: proto.HeaderQueueGroup, Value: []byte("cust-7")}},
+				},
+			}.Encode(),
+			fields: map[string]any{
+				"Queue":                        "orders",
+				"Key_b64":                      base64.StdEncoding.EncodeToString([]byte("order-1")),
+				"Value_b64":                    base64.StdEncoding.EncodeToString([]byte("{\"id\":1}")),
+				"Header[holocron.queue.group]": "cust-7",
+				"DelayMs":                      0,
+			},
+		},
+		{
+			name:  "QueueConsumeResponse",
+			about: "One delivery of an ungrouped record: HasMessage=1, then DeliveryID (u64), DeliveryCount (u32), DeadlineAtUnixNanos (u64), then the record. MessageGroup is empty and therefore elided, so these bytes are identical to a pre-affinity broker's frame.",
+			bytes: proto.QueueConsumeResponse{
+				HasMessage:          true,
+				DeliveryID:          42,
+				DeliveryCount:       1,
+				DeadlineAtUnixNanos: 1700000000000000000,
+				Record:              proto.Record{Key: []byte("order-1"), Value: []byte("{\"id\":1}")},
+			}.Encode(),
+			fields: map[string]any{
+				"HasMessage":          true,
+				"DeliveryID":          42,
+				"DeliveryCount":       1,
+				"DeadlineAtUnixNanos": int64(1700000000000000000),
+				"Key_b64":             base64.StdEncoding.EncodeToString([]byte("order-1")),
+				"Value_b64":           base64.StdEncoding.EncodeToString([]byte("{\"id\":1}")),
+				"MessageGroup":        "",
+			},
+		},
+		{
+			name:  "QueueConsumeResponse+MessageGroup",
+			about: "Same delivery, reporting the message group it belongs to. MessageGroup is a length-prefixed string trailer after the record, elided when empty — so, like DelayMs, it is NOT positional: a future field here must be tagged rather than appended as another bare trailer. The group is reported explicitly rather than read back off the record headers, which the queue WAL does not persist.",
+			bytes: proto.QueueConsumeResponse{
+				HasMessage:          true,
+				DeliveryID:          42,
+				DeliveryCount:       1,
+				DeadlineAtUnixNanos: 1700000000000000000,
+				Record:              proto.Record{Key: []byte("order-1"), Value: []byte("{\"id\":1}")},
+				MessageGroup:        "cust-7",
+			}.Encode(),
+			fields: map[string]any{
+				"HasMessage":          true,
+				"DeliveryID":          42,
+				"DeliveryCount":       1,
+				"DeadlineAtUnixNanos": int64(1700000000000000000),
+				"Key_b64":             base64.StdEncoding.EncodeToString([]byte("order-1")),
+				"Value_b64":           base64.StdEncoding.EncodeToString([]byte("{\"id\":1}")),
+				"MessageGroup":        "cust-7",
+			},
+		},
 	}
 }
 

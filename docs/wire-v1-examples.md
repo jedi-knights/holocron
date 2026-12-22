@@ -432,3 +432,39 @@ Same publish deferred by 15 minutes (SQS DelaySeconds parity). DelayMs is an 8-b
 00000030  7d 00 00 00 00 00 00 00  00 00 0d bb a0           |}............|
 ```
 
+## QueuePublishRequest+MessageGroup
+
+Same publish tagged with message group "cust-7" for per-group delivery affinity (SQS FIFO MessageGroupId parity). The group rides as the reserved holocron.queue.group record header, NOT as a request trailer — the DelayMs note above is why: a second bare trailer on this request would be ambiguous once the first one elides. Any SDK can request affinity by appending this header.
+
+```
+00000000  00 00 00 06 6f 72 64 65  72 73 00 00 00 00 00 00  |....orders......|
+00000010  00 00 00 00 00 00 00 00  00 00 00 00 00 07 6f 72  |..............or|
+00000020  64 65 72 2d 31 00 00 00  08 7b 22 69 64 22 3a 31  |der-1....{"id":1|
+00000030  7d 00 00 00 01 00 00 00  14 68 6f 6c 6f 63 72 6f  |}........holocro|
+00000040  6e 2e 71 75 65 75 65 2e  67 72 6f 75 70 00 00 00  |n.queue.group...|
+00000050  06 63 75 73 74 2d 37                              |.cust-7|
+```
+
+## QueueConsumeResponse
+
+One delivery of an ungrouped record: HasMessage=1, then DeliveryID (u64), DeliveryCount (u32), DeadlineAtUnixNanos (u64), then the record. MessageGroup is empty and therefore elided, so these bytes are identical to a pre-affinity broker's frame.
+
+```
+00000000  01 00 00 00 00 00 00 00  2a 00 00 00 01 17 97 9c  |........*.......|
+00000010  fe 36 2a 00 00 00 00 00  00 00 00 00 00 00 00 00  |.6*.............|
+00000020  00 00 00 00 00 00 00 00  07 6f 72 64 65 72 2d 31  |.........order-1|
+00000030  00 00 00 08 7b 22 69 64  22 3a 31 7d 00 00 00 00  |....{"id":1}....|
+```
+
+## QueueConsumeResponse+MessageGroup
+
+Same delivery, reporting the message group it belongs to. MessageGroup is a length-prefixed string trailer after the record, elided when empty — so, like DelayMs, it is NOT positional: a future field here must be tagged rather than appended as another bare trailer. The group is reported explicitly rather than read back off the record headers, which the queue WAL does not persist.
+
+```
+00000000  01 00 00 00 00 00 00 00  2a 00 00 00 01 17 97 9c  |........*.......|
+00000010  fe 36 2a 00 00 00 00 00  00 00 00 00 00 00 00 00  |.6*.............|
+00000020  00 00 00 00 00 00 00 00  07 6f 72 64 65 72 2d 31  |.........order-1|
+00000030  00 00 00 08 7b 22 69 64  22 3a 31 7d 00 00 00 00  |....{"id":1}....|
+00000040  00 00 00 06 63 75 73 74  2d 37                    |....cust-7|
+```
+

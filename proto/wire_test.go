@@ -586,3 +586,43 @@ func TestDecodeHandshakeRequest_ClientIDLengthBoundary(t *testing.T) {
 		})
 	}
 }
+
+// A grouped delivery must tell the consumer which group it belongs to.
+// The group cannot be read back off the record's headers (the queue WAL
+// does not persist them), so it rides as its own elided trailer —
+// absent and byte-identical to the pre-affinity encoding when empty.
+func TestQueueConsumeResponse_MessageGroupTrailer(t *testing.T) {
+	// Arrange
+	base := QueueConsumeResponse{
+		HasMessage:          true,
+		DeliveryID:          7,
+		DeliveryCount:       2,
+		DeadlineAtUnixNanos: 1234,
+		Record:              Record{Value: []byte("v")},
+	}
+	grouped := base
+	grouped.MessageGroup = "orders-42"
+
+	// Act
+	baseWire := base.Encode()
+	groupedWire := grouped.Encode()
+	gotBase, errBase := DecodeQueueConsumeResponse(baseWire)
+	gotGrouped, errGrouped := DecodeQueueConsumeResponse(groupedWire)
+
+	// Assert
+	if errBase != nil || errGrouped != nil {
+		t.Fatalf("Decode: base=%v grouped=%v", errBase, errGrouped)
+	}
+	if gotBase.MessageGroup != "" {
+		t.Errorf("ungrouped MessageGroup = %q, want empty", gotBase.MessageGroup)
+	}
+	if gotGrouped.MessageGroup != "orders-42" {
+		t.Errorf("MessageGroup = %q, want %q", gotGrouped.MessageGroup, "orders-42")
+	}
+	if !bytes.HasPrefix(groupedWire, baseWire) {
+		t.Error("grouped encoding is not the base encoding plus a trailer; the trailer is not append-only")
+	}
+	if len(baseWire) != len(groupedWire)-len("orders-42")-4 {
+		t.Errorf("empty MessageGroup is not elided: base=%d grouped=%d", len(baseWire), len(groupedWire))
+	}
+}
